@@ -24,9 +24,10 @@ echo "paperledger update - channel: $CHANNEL - installed version: $LOCAL_VER"
 PL_GH_TOKEN=""
 [ -f "$TOKEN_FILE" ] && PL_GH_TOKEN="$(cat "$TOKEN_FILE")"
 
-dl() { # $1 = file name in the repository -> $TMP/$1
+dl() { # $1 = file name; $2 = optional base URL; $3 = optional destination
+  local base="${2:-$BASE_URL}" dest="${3:-$TMP/$1}"
   echo "  downloading $1 ..."
-  BASE_URL="$BASE_URL" PL_GH_TOKEN="$PL_GH_TOKEN" DEST="$TMP/$1" FILE="$1" \
+  BASE_URL="$base" PL_GH_TOKEN="$PL_GH_TOKEN" DEST="$dest" FILE="$1" \
   python3 - <<'DLPYEOF' || return 1
 import os, socket, sys, urllib.request, urllib.error
 # IPv4 bevorzugen: ein kaputtes IPv6-Routing laesst urllib auf jeder
@@ -67,17 +68,38 @@ rollback() {
 
 dl VERSION || exit 1
 REMOTE_VER="$(tr -d '\r' < "$TMP/VERSION")"
+
+# Nightly darf niemals aelter sein als main: ist main aktueller, folgt der
+# Kanal nightly main (kein Downgrade ueber den nightly-Kanal).
+MAIN_URL="https://raw.githubusercontent.com/Athanasie/paperledger/main"
+if [ "$CHANNEL" = "nightly" ] && dl VERSION "$MAIN_URL" "$TMP/VERSION.main"; then
+  MAIN_VER="$(tr -d '\r' < "$TMP/VERSION.main")"
+  NEWEST="$(printf '%s\n%s\n' "$MAIN_VER" "$REMOTE_VER" | sort -V | tail -1)"
+  if [ "$NEWEST" != "$REMOTE_VER" ]; then
+    echo "  nightly ($REMOTE_VER) is behind main ($MAIN_VER) - using main."
+    REMOTE_VER="$MAIN_VER"
+    BASE_URL="$MAIN_URL"
+  fi
+fi
+
 if [ "$REMOTE_VER" = "$LOCAL_VER" ]; then
   echo "Already up to date ($LOCAL_VER, channel $CHANNEL)."
   exit 0
 fi
 echo "New version available: $LOCAL_VER -> $REMOTE_VER (channel $CHANNEL)"
 
-# Downgrade-Schutz: 0.0.4a (nightly) sortiert bei GNU sort -V korrekt nach
-# 0.0.4 und vor 0.0.4b; ein Wechsel auf main kann trotzdem gewollt sein und
-# wird deshalb nur nach Rueckfrage ausgefuehrt.
+# Downgrade-Schutz: 0.0.5a sortiert bei GNU sort -V korrekt nach 0.0.5 und
+# vor 0.0.5b. Der nightly-Kanal downgraded niemals (er folgt main, sobald
+# main aktueller ist); auf main nur nach ausdruecklicher Rueckfrage
+# (bewusster Wechsel zum stabilen Release).
 if [ "$LOCAL_VER" != "unknown" ] && \
    [ "$REMOTE_VER" != "$(printf '%s\n%s\n' "$LOCAL_VER" "$REMOTE_VER" | sort -V | tail -1)" ]; then
+  if [ "$CHANNEL" = "nightly" ]; then
+    echo "ERROR: channel nightly would downgrade $LOCAL_VER -> $REMOTE_VER - refusing."
+    echo "Nightly never installs older versions. To switch to the stable release,"
+    echo "set the update channel to 'Main' on the setup page and run 'update' again."
+    exit 1
+  fi
   echo "WARNING: $REMOTE_VER (channel $CHANNEL) is OLDER than the installed $LOCAL_VER."
   if [ -t 0 ]; then
     read -r -p "Downgrade anyway? [y/N] " ANS
