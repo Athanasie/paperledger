@@ -61,8 +61,9 @@ Usage: bash $0 [--env-file /path/to/.env] [--state-db /path/to/state.db]
                option: web-based setup page at http://<LXC-IP>:8081
   --state-db   import an existing idempotency database into the LXC
                (prevents duplicate bookings of already booked documents)
-Optional environment variables: CTID, CT_HOSTNAME, STORAGE, NET_BRIDGE,
-  NET_IP (e.g. 192.168.1.50/24), NET_GW, NET_DHCP=1
+Optional environment variables (used as defaults): CTID, CT_HOSTNAME,
+  STORAGE, NET_BRIDGE, NET_IP (e.g. 192.168.1.50/24), NET_GW, CT_DISK,
+  CT_CORES, CT_RAM (without NET_IP the container uses DHCP)
 USAGE
   exit 0
 }
@@ -185,17 +186,154 @@ if [ -n "$ENV_FILE_ARG" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 2) LXC parameters
+# 2) Settings: entry menu (Default / Advanced / User Defaults) + wizard
 # ---------------------------------------------------------------------------
-CTID="${CTID:-$(pvesh get /cluster/nextid 2>/dev/null || echo 100)}"
-CTID=$(ui_input "CTID (container ID)" "$CTID")
-CT_HOSTNAME="${CT_HOSTNAME:-$CT_HOSTNAME_DEFAULT}"
-CT_HOSTNAME=$(ui_input "Hostname of the container" "$CT_HOSTNAME")
-STORAGE="${STORAGE:-}"
-if [ -n "$STORAGE" ]; then
-  msg_ok "Storage preset via environment: $STORAGE"
-else
-  # detect storages that can hold container disks (content includes rootdir)
+USER_VARS="/usr/local/paperledger/default.vars"
+
+# --- wizard helpers (Next/Back navigation like the community scripts) ------
+WIZ_VALUE=""
+wiz_input(){ # $1=title $2=text $3=default -> WIZ_VALUE; rc 0=next 1=back
+  WIZ_VALUE=""
+  if [ "$HAS_WHIP" = 1 ]; then
+    if WIZ_VALUE=$(whiptail --backtitle "$APP_NAME installer [Step $WSTEP/$WMAX]" \
+      --title "$1" --ok-button "Next" --cancel-button "Back" \
+      --inputbox "\n$2" 12 62 "$3" 3>&1 1>&2 2>&3); then
+      return 0
+    else
+      return 1
+    fi
+  fi
+  echo "  [$1]" >&2
+  echo "  $2" >&2
+  local v=""
+  printf '  Value [%s] (b=Back): ' "$3" >&2
+  IFS= read -r v || return 1
+  if [ "$v" = "b" ] || [ "$v" = "B" ]; then return 1; fi
+  WIZ_VALUE="${v:-$3}"
+  return 0
+}
+wiz_menu(){ # $1=title $2=text, options... -> WIZ_VALUE (index); rc 0=next 1=back
+  WIZ_VALUE=""
+  local cnt=$(( $# - 2 ))
+  if [ "$HAS_WHIP" = 1 ]; then
+    local args=(--backtitle "$APP_NAME installer [Step $WSTEP/$WMAX]" --title "$1"
+      --menu "\n$2" 16 76 6 --ok-button "Next" --cancel-button "Back")
+    local i=0
+    local opt
+    for opt in "${@:3}"; do i=$((i+1)); args+=("$i" "$opt"); done
+    if WIZ_VALUE=$(whiptail "${args[@]}" 3>&1 1>&2 2>&3); then
+      return 0
+    fi
+    return 1
+  fi
+  echo "  [$1] $2" >&2
+  local i=0
+  local opt
+  for opt in "${@:3}"; do i=$((i+1)); echo "  $i) $opt" >&2; done
+  local n=""
+  while :; do
+    printf '  Choice [1-%d, b=Back]: ' "$cnt" >&2
+    IFS= read -r n || return 1
+    if [ "$n" = "b" ] || [ "$n" = "B" ]; then return 1; fi
+    case "$n" in ''|*[!0-9]*) continue ;; esac
+    [ "$n" -ge 1 ] && [ "$n" -le "$cnt" ] && break
+  done
+  WIZ_VALUE="$n"
+  return 0
+}
+wiz_yesno(){ # $1=title $2=text $3=yes|no (default) -> WIZ_VALUE yes/no; rc 1=back (ESC)
+  WIZ_VALUE=""
+  if [ "$HAS_WHIP" = 1 ]; then
+    local flag=""
+    [ "$3" = "no" ] && flag="--defaultno"
+    if whiptail --backtitle "$APP_NAME installer [Step $WSTEP/$WMAX]" \
+      --title "$1" $flag --yesno "\n$2" 12 62; then
+      WIZ_VALUE=yes; return 0
+    elif [ $? -eq 1 ]; then
+      WIZ_VALUE=no; return 0
+    else
+      return 1
+    fi
+  fi
+  echo "  [$1] $2" >&2
+  local a=""
+  printf '  [y/n, b=Back, default=%s]: ' "$3" >&2
+  IFS= read -r a || return 1
+  case "$a" in
+    b|B) return 1 ;;
+    j|J|y|Y) WIZ_VALUE=yes ;;
+    *) WIZ_VALUE=no ;;
+  esac
+  return 0
+}
+wiz_msg(){ # $1=text (validation error)
+  if [ "$HAS_WHIP" = 1 ]; then
+    whiptail --backtitle "$APP_NAME installer" --title "Invalid Input" --msgbox "\n$1" 12 62
+  else
+    echo "  INVALID: $1" >&2
+  fi
+}
+wiz_password(){ # $1=title $2=text -> WIZ_VALUE; rc 0=next 1=back
+  WIZ_VALUE=""
+  if [ "$HAS_WHIP" = 1 ]; then
+    if WIZ_VALUE=$(whiptail --backtitle "$APP_NAME installer [Step $WSTEP/$WMAX]" \
+      --title "$1" --ok-button "Next" --cancel-button "Back" \
+      --passwordbox "\n$2" 12 62 3>&1 1>&2 2>&3); then
+      return 0
+    fi
+    return 1
+  fi
+  echo "  [$1] $2" >&2
+  local v=""
+  printf '  Value (input hidden, b=Back): ' >&2
+  IFS= read -rs v; echo >&2
+  if [ "$v" = "b" ] || [ "$v" = "B" ]; then return 1; fi
+  WIZ_VALUE="$v"
+  return 0
+}
+
+# --- validators -------------------------------------------------------------
+valid_ipv4(){
+  local o
+  [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  for o in "${BASH_REMATCH[@]:1}"; do
+    [ "$o" -le 255 ] || return 1
+  done
+  return 0
+}
+valid_cidr4(){
+  [[ "$1" =~ ^(.+)/([0-9]{1,2})$ ]] || return 1
+  valid_ipv4 "${BASH_REMATCH[1]}" || return 1
+  [ "${BASH_REMATCH[2]}" -ge 1 ] && [ "${BASH_REMATCH[2]}" -le 32 ] || return 1
+  return 0
+}
+gw_in_subnet(){ # $1=cidr $2=gw -> prints ok|no
+  python3 -c '
+import sys, ipaddress
+try:
+    net = ipaddress.ip_network(sys.argv[1], strict=False)
+    print("ok" if ipaddress.ip_address(sys.argv[2]) in net else "no")
+except Exception:
+    print("no")
+' "$1" "$2" 2>/dev/null || echo no
+}
+next_free_id(){
+  pvesh get /cluster/nextid 2>/dev/null | tr -d '[:space:]'
+}
+id_in_use(){
+  pvesh get /cluster/resources --output json 2>/dev/null | python3 -c '
+import sys, json
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+ids = {str(r.get("vmid")) for r in data}
+sys.exit(0 if sys.argv[1] in ids else 1)
+' "$1" 2>/dev/null
+}
+
+# --- detection helpers ------------------------------------------------------
+detect_storages(){
   mapfile -t STORAGE_ARR < <(pvesh get /storage --output json 2>/dev/null | python3 -c '
 import sys, json
 try:
@@ -206,62 +344,504 @@ for s in data:
     if "rootdir" in (s.get("content") or []):
         print(s.get("storage"))
 ' 2>/dev/null)
+}
+detect_bridges(){
+  mapfile -t BRIDGE_ARR < <(pvesh get /nodes/"$(hostname)"/network --type bridge --output json 2>/dev/null | python3 -c '
+import sys, json
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+for n in data:
+    print(n.get("iface"))
+' 2>/dev/null)
+  [ "${#BRIDGE_ARR[@]}" -eq 0 ] && BRIDGE_ARR=("vmbr0")
+}
+ask_storage(){ # sets STORAGE (env preset honored)
+  if [ -n "${STORAGE:-}" ]; then
+    msg_ok "Storage preset via environment: $STORAGE"
+    return 0
+  fi
+  detect_storages
   if [ "${#STORAGE_ARR[@]}" -eq 0 ]; then
     STORAGE=$(ui_input "Storage for the container disk (none detected - enter name)" "$STORAGE_DEFAULT")
-  elif [ "${#STORAGE_ARR[@]}" -eq 1 ]; then
-    STORAGE="${STORAGE_ARR[0]}"
-    msg_ok "Only one suitable storage found: $STORAGE"
-  else
-    STORAGE_IDX=$(ui_menu "Storage" "Select the storage for the container disk:" "${STORAGE_ARR[@]}")
-    STORAGE="${STORAGE_ARR[$((STORAGE_IDX-1))]}"
-    msg_ok "Storage: $STORAGE"
+    return 0
   fi
-fi
-NET_BRIDGE="${NET_BRIDGE:-$BRIDGE_DEFAULT}"
-NET_BRIDGE=$(ui_input "Network bridge" "$NET_BRIDGE")
-
-NET_DHCP="${NET_DHCP:-}"
-NET_IP="${NET_IP:-}"
-NET_GW="${NET_GW:-}"
-if [ -z "$NET_IP" ] && [ -z "$NET_DHCP" ]; then
-  if ui_confirm "Obtain the IP address via DHCP?"; then
-    NET_DHCP=1
-  else
-    HOST_GW=$(ip -4 route | awk '/default/{print $3; exit}')
-    NET_IP=$(ui_input "Static IP with prefix (e.g. 192.168.1.60/24)" "")
-    NET_GW=$(ui_input "Gateway" "${HOST_GW}")
-    [ -n "$NET_IP" ] || die "No static IP provided."
+  local idx
+  idx=$(ui_menu "Storage" "Select the storage for the container disk:" "${STORAGE_ARR[@]}")
+  STORAGE="${STORAGE_ARR[$((idx-1))]}"
+  msg_ok "Storage: $STORAGE"
+}
+ask_gateway_dns(){ # after NET_IP is set (static); sets NET_GW + NET_DNS
+  while :; do
+    if wiz_input "GATEWAY" "Enter the gateway IP address" "${NET_GW:-$(ip -4 route | awk '/default/{print $3; exit}')}"; then
+      if valid_ipv4 "$WIZ_VALUE"; then
+        if [ "$(gw_in_subnet "$NET_IP" "$WIZ_VALUE")" = "ok" ]; then
+          NET_GW="$WIZ_VALUE"; break
+        fi
+        wiz_msg "Gateway is not in the same subnet as $NET_IP."
+      else
+        wiz_msg "Invalid gateway format. Example: 192.168.1.1"
+      fi
+    else
+      NET_GW=""; return 1
+    fi
+  done
+  if wiz_input "DNS SERVER" "Set the DNS server for the container\n(leave blank to use the gateway $NET_GW)" ""; then
+    if [ -z "$WIZ_VALUE" ]; then
+      NET_DNS="$NET_GW"
+    elif valid_ipv4 "$WIZ_VALUE"; then
+      NET_DNS="$WIZ_VALUE"
+    else
+      wiz_msg "Invalid DNS format - using the gateway ($NET_GW) as DNS."
+      NET_DNS="$NET_GW"
+    fi
   fi
-fi
+  return 0
+}
+scan_free_ip(){ # $1=range (a.b.c.d/24-e.f.g.h/24) -> echoes free CIDR or empty
+  python3 -c '
+import sys, ipaddress, subprocess, concurrent.futures
+try:
+    lo, hi = sys.argv[1].split("-")
+    lo = ipaddress.ip_network(lo, strict=False)
+    hi = ipaddress.ip_network(hi, strict=False)
+    lo_h = int(lo.network_address)
+    hi_h = int(hi.broadcast_address)
+except Exception:
+    sys.exit(1)
+def alive(ip):
+    r = subprocess.run(["ping", "-c", "1", "-W", "1", str(ip)],
+                        capture_output=True)
+    return r.returncode == 0
+with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ex:
+    for ip, is_alive in zip(range(lo_h + 1, hi_h),
+                            ex.map(alive, range(lo_h + 1, hi_h))):
+        if not is_alive:
+            print(str(ipaddress.ip_address(ip)) + "/" + str(lo.prefixlen))
+            break
+' "$1" 2>/dev/null || true
+}
 
-# ---------------------------------------------------------------------------
-# 2b) Setup page TLS certificate (web mode only; the login itself is
-#     created on the first visit of the setup page)
-# ---------------------------------------------------------------------------
-SETUP_SCHEME="http"
-SETUP_UNIT_TLS=""
-if [ "$WEB_MODE" = 1 ]; then
-  TLS_CHOICE=$(ui_menu "Setup page (TLS)" "How should the setup web page be served?" \
-    "HTTPS with an automatically generated self-signed certificate (recommended in the LAN)" \
-    "HTTPS with the certificate of this Proxmox host (/etc/pve/local/pve-ssl.pem)" \
-    "No HTTPS - plain HTTP (e.g. behind your own reverse proxy / Nginx Proxy Manager)")
+# --- settings summary -------------------------------------------------------
+echo_settings(){
+  local cttype_desc="Unprivileged"
+  [ "$CTTYPE" = "0" ] && cttype_desc="Privileged"
+  local net_desc="DHCP"
+  [ "$NET_MODE" = "static" ] && net_desc="$NET_IP gw $NET_GW"
+  local dns_desc=""
+  [ -n "$NET_DNS" ] && [ "$NET_MODE" = "static" ] && dns_desc=" DNS $NET_DNS"
+  local ipv6_desc="auto"
+  [ "$IPV6_MODE" = "static" ] && ipv6_desc="$IPV6_ADDR"
+  [ "$IPV6_MODE" = "none" ] && ipv6_desc="disabled"
+  local tls_desc="self-signed certificate"
+  [ "$TLS_CHOICE" = "2" ] && tls_desc="Proxmox host certificate"
+  [ "$TLS_CHOICE" = "3" ] && tls_desc="no HTTPS (HTTP)"
+  echo -e "${GN}Creating a PaperLedger LXC using the following settings:${RST}"
+  echo "  Container Type : $cttype_desc"
+  echo "  Container ID   : $CTID"
+  echo "  Hostname        : $HN"
+  echo "  Disk           : $CT_DISK GB on $STORAGE"
+  echo "  CPU / RAM      : $CT_CORES core(s) / $CT_RAM MiB"
+  echo "  Bridge / IPv4  : $NET_BRIDGE / $net_desc$dns_desc"
+  echo "  IPv6           : $ipv6_desc"
+  echo "  Setup page TLS  : $tls_desc"
+  echo ""
+}
+
+save_user_defaults(){
+  mkdir -p "$(dirname "$USER_VARS")"
+  cat > "$USER_VARS" <<UVAREOF
+# PaperLedger user defaults (saved $(date '+%Y-%m-%d %H:%M:%S'))
+CTTYPE=$CTTYPE
+HN=$HN
+CT_DISK=$CT_DISK
+CT_CORES=$CT_CORES
+CT_RAM=$CT_RAM
+STORAGE=$STORAGE
+NET_BRIDGE=$NET_BRIDGE
+NET_MODE=$NET_MODE
+NET_IP=$NET_IP
+NET_GW=$NET_GW
+NET_DNS=$NET_DNS
+IPV6_MODE=$IPV6_MODE
+IPV6_ADDR=$IPV6_ADDR
+IPV6_GW=$IPV6_GW
+TLS_CHOICE=$TLS_CHOICE
+UVAREOF
+  chmod 600 "$USER_VARS"
+  msg_ok "Settings saved as User Defaults ($USER_VARS)"
+}
+apply_tls_choice(){
+  SETUP_SCHEME="http"
+  SETUP_UNIT_TLS=""
   case "$TLS_CHOICE" in
     1) SETUP_SCHEME="https"; SETUP_TLS_SOURCE="selfsigned" ;;
-    2) SETUP_SCHEME="https"; SETUP_TLS_SOURCE="pve" ;;
-    *) SETUP_SCHEME="http";  SETUP_TLS_SOURCE="" ;;
+    2) SETUP_SCHEME="https"; SETUP_TLS_SOURCE="pve"
+       [ -f /etc/pve/local/pve-ssl.pem ] && [ -f /etc/pve/local/pve-ssl.key ] \
+         || die "Proxmox host certificate not found (/etc/pve/local/pve-ssl.pem)."
+       ;;
+    *) SETUP_SCHEME="http"; SETUP_TLS_SOURCE="" ;;
   esac
-  if [ "$SETUP_TLS_SOURCE" = "pve" ]; then
-    [ -f /etc/pve/local/pve-ssl.pem ] && [ -f /etc/pve/local/pve-ssl.key ] \
-      || die "Proxmox host certificate not found (/etc/pve/local/pve-ssl.pem)."
-    msg_ok "Using the certificate of the Proxmox host."
-  fi
   if [ "$SETUP_SCHEME" = "https" ]; then
     SETUP_UNIT_TLS="Environment=SETUP_TLS_CERT=$APP_DIR/setup-cert.pem
 Environment=SETUP_TLS_KEY=$APP_DIR/setup-key.pem"
   fi
-fi
+}
+default_install(){
+  CTTYPE=1
+  PW=""
+  CTID="${CTID:-$(next_free_id)}"
+  [ -z "$CTID" ] && CTID=100
+  HN="${CT_HOSTNAME:-$CT_HOSTNAME_DEFAULT}"
+  CT_DISK="${CT_DISK:-$CT_DISK_DEFAULT}"
+  CT_CORES="${CT_CORES:-$CT_CORES_DEFAULT}"
+  CT_RAM="${CT_RAM:-$CT_RAM_DEFAULT}"
+  NET_BRIDGE="${NET_BRIDGE:-$BRIDGE_DEFAULT}"
+  detect_bridges
+  local found=0 b
+  for b in "${BRIDGE_ARR[@]}"; do
+    [ "$b" = "$NET_BRIDGE" ] && found=1
+  done
+  [ "$found" = "0" ] && NET_BRIDGE="${BRIDGE_ARR[0]}"
+  NET_MODE="dhcp"
+  NET_IP=""; NET_GW=""; NET_DNS=""
+  if [ -n "${NET_IP:-}" ]; then NET_MODE="static"; NET_GW="${NET_GW:-$(ip -4 route | awk '/default/{print $3; exit}')}"; fi
+  IPV6_MODE="auto"; IPV6_ADDR=""; IPV6_GW=""
+  TLS_CHOICE=1
+  ask_storage
+  echo_settings
+}
+advanced_wizard(){
+  WMAX=13
+  local GO=1
+  CTTYPE=1
+  PW=""
+  CTID="${CTID:-$(next_free_id)}"
+  [ -z "$CTID" ] && CTID=100
+  HN="${CT_HOSTNAME:-$CT_HOSTNAME_DEFAULT}"
+  CT_DISK="${CT_DISK:-$CT_DISK_DEFAULT}"
+  CT_CORES="${CT_CORES:-$CT_CORES_DEFAULT}"
+  CT_RAM="${CT_RAM:-$CT_RAM_DEFAULT}"
+  NET_BRIDGE="${NET_BRIDGE:-$BRIDGE_DEFAULT}"
+  NET_MODE="dhcp"
+  NET_IP="${NET_IP:-}"; NET_GW="${NET_GW:-}"; NET_DNS=""
+  if [ -n "$NET_IP" ]; then NET_MODE="static"; fi
+  IPV6_MODE="auto"; IPV6_ADDR=""; IPV6_GW=""
+  TLS_CHOICE=1
+  while [ "$GO" -ge 1 ] && [ "$GO" -le "$WMAX" ]; do
+    WSTEP=$GO
+    case "$GO" in
+    1)
+      if wiz_yesno "CONTAINER TYPE" "Use an unprivileged container?\n(recommended for PaperLedger)" "yes"; then
+        [ "$WIZ_VALUE" = "yes" ] && CTTYPE=1 || CTTYPE=0
+        GO=$((GO+1))
+      else
+        GO=$((GO-1))
+      fi
+      ;;
+    2)
+      if wiz_password "ROOT PASSWORD" "Set a root password for the container\n(leave blank for automatic login without password)"; then
+        PW="$WIZ_VALUE"
+        if [ -n "$PW" ]; then
+          case "$PW" in *" "*) wiz_msg "Password cannot contain spaces."; continue ;; esac
+          if [ "${#PW}" -lt 5 ]; then wiz_msg "Password must be at least 5 characters."; continue; fi
+          if ! wiz_password "VERIFY PASSWORD" "Repeat the root password"; then continue; fi
+          if [ "$PW" != "$WIZ_VALUE" ]; then wiz_msg "Passwords do not match."; continue; fi
+        fi
+        GO=$((GO+1))
+      else
+        GO=$((GO-1))
+      fi
+      ;;
+    3)
+      if wiz_input "CONTAINER ID" "Set the container ID (next free: $CTID)" "$CTID"; then
+        case "$WIZ_VALUE" in
+          ''|*[!0-9]*) wiz_msg "Container ID must be a number (100 or higher)."; continue ;;
+        esac
+        [ "$WIZ_VALUE" -ge 100 ] || { wiz_msg "Container ID must be 100 or higher."; continue; }
+        if id_in_use "$WIZ_VALUE"; then
+          wiz_msg "ID $WIZ_VALUE is already in use. Next free ID: $(next_free_id)"
+          continue
+        fi
+        CTID="$WIZ_VALUE"
+        GO=$((GO+1))
+      else
+        GO=$((GO-1))
+      fi
+      ;;
+    4)
+      if wiz_input "HOSTNAME" "Set the hostname (e.g. host.example.com)" "$HN"; then
+        if printf '%s' "$WIZ_VALUE" | grep -qE '^[a-z0-9][a-z0-9.-]*$'; then
+          HN="$WIZ_VALUE"; GO=$((GO+1))
+        else
+          wiz_msg "Invalid hostname. Only lowercase letters, digits, dots and hyphens."
+        fi
+      else
+        GO=$((GO-1))
+      fi
+      ;;
+    5)
+      if wiz_input "DISK SIZE" "Set the disk size in GB" "$CT_DISK"; then
+        if printf '%s' "$WIZ_VALUE" | grep -qE '^[1-9][0-9]*$'; then
+          CT_DISK="$WIZ_VALUE"; GO=$((GO+1))
+        else
+          wiz_msg "Disk size must be a positive integer."
+        fi
+      else
+        GO=$((GO-1))
+      fi
+      ;;
+    6)
+      if wiz_input "CPU CORES" "Allocate CPU cores" "$CT_CORES"; then
+        if printf '%s' "$WIZ_VALUE" | grep -qE '^[1-9][0-9]*$'; then
+          CT_CORES="$WIZ_VALUE"; GO=$((GO+1))
+        else
+          wiz_msg "CPU core count must be a positive integer."
+        fi
+      else
+        GO=$((GO-1))
+      fi
+      ;;
+    7)
+      if wiz_input "RAM" "Allocate RAM in MiB" "$CT_RAM"; then
+        if printf '%s' "$WIZ_VALUE" | grep -qE '^[0-9]+$' && [ "$WIZ_VALUE" -ge 128 ]; then
+          CT_RAM="$WIZ_VALUE"; GO=$((GO+1))
+        else
+          wiz_msg "RAM must be a positive integer (MiB), at least 128."
+        fi
+      else
+        GO=$((GO-1))
+      fi
+      ;;
+    8)
+      if [ -n "${STORAGE:-}" ]; then
+        msg_ok "Storage preset via environment: $STORAGE"
+        GO=$((GO+1))
+        continue
+      fi
+      detect_storages
+      if [ "${#STORAGE_ARR[@]}" -eq 0 ]; then
+        if wiz_input "STORAGE" "No storage detected automatically.\nEnter the storage name" "$STORAGE_DEFAULT"; then
+          STORAGE="$WIZ_VALUE"; GO=$((GO+1))
+        else
+          GO=$((GO-1))
+        fi
+        continue
+      fi
+      if wiz_menu "STORAGE" "Select the storage for the container disk:" "${STORAGE_ARR[@]}"; then
+        STORAGE="${STORAGE_ARR[$((WIZ_VALUE-1))]}"
+        msg_ok "Storage: $STORAGE"
+        GO=$((GO+1))
+      else
+        GO=$((GO-1))
+      fi
+      ;;
+    9)
+      detect_bridges
+      local bdesc=()
+      local b
+      for b in "${BRIDGE_ARR[@]}"; do bdesc+=("$b"); done
+      if wiz_menu "NETWORK BRIDGE" "Select the network bridge:" "${bdesc[@]}"; then
+        NET_BRIDGE="${BRIDGE_ARR[$((WIZ_VALUE-1))]}"
+        GO=$((GO+1))
+      else
+        GO=$((GO-1))
+      fi
+      ;;
+    10)
+      if wiz_menu "IPV4 ADDRESS" "How should the container get its IPv4 address?" \
+          "DHCP (automatic from your router)" \
+          "Static IP (enter address, gateway and DNS)" \
+          "Scan an IP range for a free address"; then
+        case "$WIZ_VALUE" in
+        1)
+          NET_MODE="dhcp"; NET_IP=""; NET_GW=""; NET_DNS=""
+          GO=$((GO+1))
+          ;;
+        2)
+          if wiz_input "STATIC IPV4" "Enter the static IPv4 CIDR address\n(e.g. 192.168.1.60/24)" "${NET_IP:-}"; then
+            if valid_cidr4 "$WIZ_VALUE"; then
+              NET_IP="$WIZ_VALUE"; NET_MODE="static"
+              if ask_gateway_dns; then
+                GO=$((GO+1))
+              fi
+            else
+              wiz_msg "Invalid IPv4 CIDR format. Example: 192.168.1.60/24"
+            fi
+          else
+            GO=$((GO-1))
+          fi
+          ;;
+        3)
+          if wiz_input "IP RANGE SCAN" "Enter the IP range to scan for a free address\n(e.g. 192.168.1.100/24-192.168.1.200/24)" ""; then
+            local range="$WIZ_VALUE"
+            if ! printf '%s' "$range" | grep -qE '^[0-9./]+-[0-9./]+$'; then
+              wiz_msg "Invalid range format. Example: 192.168.1.100/24-192.168.1.200/24"
+              continue
+            fi
+            msg_info "Scanning $range for a free IP ..."
+            local free
+            free=$(scan_free_ip "$range")
+            if [ -z "$free" ]; then
+              wiz_msg "No free IP found in the range (all hosts answered ping)."
+              continue
+            fi
+            msg_ok "Free IP found: $free"
+            NET_IP="$free"; NET_MODE="static"
+            if ask_gateway_dns; then
+              GO=$((GO+1))
+            fi
+          else
+            GO=$((GO-1))
+          fi
+          ;;
+        esac
+      else
+        GO=$((GO-1))
+      fi
+      ;;
+    11)
+      if wiz_menu "IPV6 ADDRESS" "How should the container handle IPv6?" \
+          "Automatic (SLAAC, recommended if IPv6 is used)" \
+          "Static IPv6 address" \
+          "Disabled"; then
+        case "$WIZ_VALUE" in
+        1) IPV6_MODE="auto"; IPV6_ADDR=""; IPV6_GW=""; GO=$((GO+1)) ;;
+        2)
+          if wiz_input "STATIC IPV6" "Enter the IPv6 CIDR address\n(e.g. 2001:db8::10/64)" "${IPV6_ADDR:-}"; then
+            if printf '%s' "$WIZ_VALUE" | grep -qE '^[0-9a-fA-F:]+/[0-9]{1,3}$'; then
+              IPV6_MODE="static"; IPV6_ADDR="$WIZ_VALUE"
+              if wiz_input "IPV6 GATEWAY" "Enter the IPv6 gateway (leave blank for none)" "${IPV6_GW:-}"; then
+                IPV6_GW="$WIZ_VALUE"
+              fi
+              GO=$((GO+1))
+            else
+              wiz_msg "Invalid IPv6 CIDR format. Example: 2001:db8::10/64"
+            fi
+          else
+            GO=$((GO-1))
+          fi
+          ;;
+        3) IPV6_MODE="none"; IPV6_ADDR=""; IPV6_GW=""; GO=$((GO+1)) ;;
+        esac
+      else
+        GO=$((GO-1))
+      fi
+      ;;
+    12)
+      if wiz_menu "SETUP PAGE (TLS)" "How should the setup web page be served?" \
+          "HTTPS with an automatically generated self-signed certificate (recommended in the LAN)" \
+          "HTTPS with the certificate of this Proxmox host (/etc/pve/local/pve-ssl.pem)" \
+          "No HTTPS - plain HTTP (e.g. behind your own reverse proxy / Nginx Proxy Manager)"; then
+        TLS_CHOICE="$WIZ_VALUE"
+        GO=$((GO+1))
+      else
+        GO=$((GO-1))
+      fi
+      ;;
+    13)
+      local cttype_desc="Unprivileged"
+      [ "$CTTYPE" = "0" ] && cttype_desc="Privileged"
+      local net_desc="DHCP"
+      [ "$NET_MODE" = "static" ] && net_desc="$NET_IP gw $NET_GW (DNS $NET_DNS)"
+      local ipv6_desc="auto"
+      [ "$IPV6_MODE" = "static" ] && ipv6_desc="$IPV6_ADDR"
+      [ "$IPV6_MODE" = "none" ] && ipv6_desc="disabled"
+      local pw_desc="(none - automatic login)"
+      [ -n "$PW" ] && pw_desc="(set)"
+      local tls_desc="self-signed certificate"
+      [ "$TLS_CHOICE" = "2" ] && tls_desc="Proxmox host certificate"
+      [ "$TLS_CHOICE" = "3" ] && tls_desc="no HTTPS (HTTP)"
+      local summary="Container Type: $cttype_desc
+Container ID: $CTID
+Hostname: $HN
+Root Password: $pw_desc
 
-if [ -z "$STATE_DB_ARG" ]; then
+Resources:
+  Disk: $CT_DISK GB on $STORAGE
+  CPU: $CT_CORES core(s)
+  RAM: $CT_RAM MiB
+
+Network:
+  Bridge: $NET_BRIDGE
+  IPv4: $net_desc
+  IPv6: $ipv6_desc
+
+Setup page: $tls_desc"
+      if [ "$HAS_WHIP" = 1 ]; then
+        if whiptail --backtitle "$APP_NAME installer [Step $WSTEP/$WMAX]" \
+          --title "CONFIRM SETTINGS" --ok-button "Create LXC" --cancel-button "Back" \
+          --yesno "\n$summary\n\nCreate PaperLedger LXC with these settings?" 30 76; then
+          GO=$((GO+1))
+        else
+          GO=$((GO-1))
+        fi
+      else
+        echo "  [CONFIRM SETTINGS]"
+        echo "$summary"
+        if ui_confirm "Create PaperLedger LXC with these settings?"; then
+          GO=$((GO+1))
+        else
+          GO=$((GO-1))
+        fi
+      fi
+      ;;
+    esac
+  done
+  echo_settings
+  if ui_confirm "Save these settings as User Defaults for future installs?"; then
+    save_user_defaults
+  fi
+}
+user_defaults_install(){
+  # shellcheck disable=SC1090
+  . "$USER_VARS"
+  # values must still exist on this host; otherwise ask again
+  detect_storages
+  local present=0 s
+  for s in "${STORAGE_ARR[@]}"; do [ "$s" = "$STORAGE" ] && present=1; done
+  if [ "$present" = "0" ]; then
+    msg_err "Saved storage '$STORAGE' no longer exists on this host."
+    ask_storage
+  fi
+  detect_bridges
+  present=0
+  local b
+  for b in "${BRIDGE_ARR[@]}"; do [ "$b" = "$NET_BRIDGE" ] && present=1; done
+  if [ "$present" = "0" ]; then
+    NET_BRIDGE="${BRIDGE_ARR[0]}"
+    msg_ok "Saved bridge not found - using $NET_BRIDGE"
+  fi
+  PW=""
+  CTID="${CTID:-$(next_free_id)}"
+  [ -z "$CTID" ] && CTID=100
+  msg_ok "User Defaults loaded from $USER_VARS"
+  echo_settings
+}
+
+if [ "$WEB_MODE" = 1 ]; then
+  # entry menu: Default / Advanced / User Defaults (analogous to the
+  # community scripts; no "App Defaults" - the storage is always asked)
+  MENU_ITEMS=("Default Install (recommended settings, only the storage is asked)"
+              "Advanced Install (customize all settings step by step)")
+  if [ -f "$USER_VARS" ]; then
+    MENU_ITEMS+=("User Defaults (use the settings saved by a previous install)")
+  fi
+  MODE_IDX=$(ui_menu "PaperLedger Options" "Choose an option:" "${MENU_ITEMS[@]}")
+  case "$MODE_IDX" in
+    1) default_install ;;
+    2) advanced_wizard ;;
+    3) user_defaults_install ;;
+    *) die "Invalid option." ;;
+  esac
+else
+  # headless mode: defaults, only the storage question
+  default_install
+fi
+apply_tls_choice
+
+if [ -z "$STATE_DB_ARG" ] && [ "$WEB_MODE" = 1 ] && [ "$MODE_IDX" = "2" ]; then
   if ui_confirm "Import an existing state.db (prevents duplicate bookings of already booked documents)?"; then
     STATE_DB_ARG=$(ui_input "Path to state.db on this host" "")
     [ -f "$STATE_DB_ARG" ] || die "state.db not found: $STATE_DB_ARG"
@@ -286,20 +866,32 @@ msg_ok "Template: $TEMPLATE_FILE"
 # ---------------------------------------------------------------------------
 # 4) Create the LXC
 # ---------------------------------------------------------------------------
-CT_DISK="${CT_DISK:-$CT_DISK_DEFAULT}"; CT_RAM="${CT_RAM:-$CT_RAM_DEFAULT}"; CT_CORES="${CT_CORES:-$CT_CORES_DEFAULT}"
-if [ -n "$NET_DHCP" ]; then
+CT_HOSTNAME="$HN"
+if [ "$NET_MODE" = "dhcp" ]; then
   NET0="name=eth0,bridge=${NET_BRIDGE},ip=dhcp"
 else
   NET0="name=eth0,bridge=${NET_BRIDGE},ip=${NET_IP},gw=${NET_GW}"
+  [ -n "$NET_DNS" ] && NET0="$NET0,nameserver=$NET_DNS"
 fi
-msg_info "Creating LXC $CTID ($CT_HOSTNAME, ${CT_CORES} core(s), ${CT_RAM} MB RAM, ${CT_DISK} GB)..."
+case "$IPV6_MODE" in
+  static) NET0="$NET0,ip6=${IPV6_ADDR}"
+          [ -n "$IPV6_GW" ] && NET0="$NET0,gw6=${IPV6_GW}" ;;
+  auto)   NET0="$NET0,ip6=auto" ;;
+  none)   : ;;
+esac
+PCT_PW_ARGS=()
+if [ -n "$PW" ]; then
+  PCT_PW_ARGS=(--password "$PW")
+fi
+msg_info "Creating LXC $CTID ($HN, ${CT_CORES} core(s), ${CT_RAM} MiB RAM, ${CT_DISK} GB on $STORAGE)..."
 pct create "$CTID" "$TEMPLATE_FILE" \
-  --hostname "$CT_HOSTNAME" \
+  --hostname "$HN" \
   --cores "$CT_CORES" --memory "$CT_RAM" --swap 0 \
   --rootfs "${STORAGE}:${CT_DISK}" \
   --net0 "$NET0" \
-  --unprivileged 1 \
+  --unprivileged "$CTTYPE" \
   --onboot 1 \
+  "${PCT_PW_ARGS[@]}" \
   --start 1 >/dev/null || die "pct create failed."
 msg_ok "LXC $CTID created and started."
 

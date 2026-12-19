@@ -163,9 +163,15 @@ existieren (Unterkategorien werden einbezogen).
 Es legt einen kleinen unprivilegierten Debian-12-LXC an und installiert
 alles vollständig automatisch:
 
-- der Installer fragt nur die LXC-Details ab (ID, Storage, Netzwerk); die
-  gesamte Dienstkonfiguration erfolgt danach auf einer login-geschützten
-  Einrichtungsseite unter `http(s)://<LXC-IP>:8081` — das Login
+- Einstiegsmenü wie bei den Proxmox-VE-Community-Scripts:
+  **Default Install** (empfohlene Einstellungen — es wird nur das Storage
+  abgefragt), **Advanced Install** (Schritt-für-Schritt-Assistent mit
+  Zurück-Navigation: Containertyp, Root-Passwort, ID, Hostname, Disk,
+  CPU, RAM, Storage, Bridge, IPv4 inkl. freier-IP-Bereichsscan, IPv6,
+  TLS-Zertifikat) oder **User Defaults** (die bei einer früheren
+  Installation gespeicherten Einstellungen); alles Weitere wird danach
+  auf einer login-geschützten Einrichtungsseite unter
+  `http(s)://<LXC-IP>:8081` konfiguriert — das Login
   (E-Mail-Adresse + Passwort) wird beim **Erstaufruf** der Seite angelegt
   und liegt nur als PBKDF2-Hash im Container (Änderung später mit
   `setup_server.py --set-login`)

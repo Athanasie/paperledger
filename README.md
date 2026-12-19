@@ -152,12 +152,16 @@ The keywords are matched against correspondent name and document title
 `paperledger-installer.sh` is run as root on the Proxmox VE host. It creates a
 small unprivileged Debian 12 LXC and installs everything:
 
-- the installer only asks for LXC details (ID, storage, network); all
-  service configuration happens afterwards in a login-protected setup web
-  page at `http(s)://<LXC-IP>:8081` — the login (e-mail address and
-  password) is created on the **first visit** of the page and stored only
-  as a PBKDF2 hash in the container (change later with
-  `setup_server.py --set-login`)
+- entry menu like the Proxmox VE community scripts: **Default Install**
+  (recommended settings — only the storage is asked), **Advanced Install**
+  (step-by-step wizard with Next/Back navigation: container type, root
+  password, ID, hostname, disk, CPU, RAM, storage, bridge, IPv4 incl. a
+  free-IP range scan, IPv6, TLS certificate) or **User Defaults** (the
+  settings saved by a previous install); everything else is configured
+  afterwards in a login-protected setup web page at
+  `http(s)://<LXC-IP>:8081` — the login (e-mail address and password) is
+  created on the **first visit** of the page and stored only as a PBKDF2
+  hash in the container (change later with `setup_server.py --set-login`)
 - the setup page can be served with HTTPS: choose during installation
   between an automatically generated self-signed certificate (recommended
   in the LAN), the certificate of the Proxmox host, or plain HTTP behind
