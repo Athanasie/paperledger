@@ -15,6 +15,11 @@ and this project adheres to
   the default category, but the bridge matches plain sub-category names
   ("Andere Ausgaben"). The page now saves the plain name (the dropdown
   still shows the full path to keep duplicates apart).
+- Console logins in the LXC took ~20-25 seconds before the shell became
+  usable: pam_systemd waits for a systemd-logind session, which fails in
+  unprivileged containers. The installer now disables pam_systemd in
+  /etc/pam.d/common-session (with an explanatory comment) - the bridge
+  container does not use systemd sessions.
 - Installer: leaving the root password blank locked the root account
   (pct create without --password keeps the template's locked account), so
   the promised console login did not work at all. Without a password the

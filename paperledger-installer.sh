@@ -973,6 +973,15 @@ AUTOLOGINEOF
   msg_ok "Console autologin installed (the console opens a root shell directly)."
 fi
 
+# Login-Verzoegerung: pam_systemd wartet in (unprivilegierten) LXCs beim
+# Login ~25s auf eine systemd-logind-Session. Der Container braucht keine
+# systemd-Sessions - pam_systemd deaktivieren (Datei bekommt einen
+# Hinweiskommentar, nichts geht verloren).
+if pct exec "$CTID" -- grep -Eq '^session[[:space:]][^#]*pam_systemd' /etc/pam.d/common-session 2>/dev/null; then
+  pct exec "$CTID" -- sed -i 's|^\(session[[:space:]][^#]*pam_systemd\.so.*\)$|# paperledger installer: pam_systemd causes a ~25s login delay in LXC\n#\1|' /etc/pam.d/common-session
+  msg_ok "Console login delay fixed (pam_systemd disabled, see /etc/pam.d/common-session)."
+fi
+
 msg_info "Installing python3 in the container (waiting for network)..."
 APT_OK=""
 for i in $(seq 1 6); do
