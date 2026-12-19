@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.7b"
+VERSION="0.0.7c"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -130,6 +130,7 @@ for c in curl openssl ip; do
 done
 HAS_WHIP=0; command -v whiptail >/dev/null 2>&1 && HAS_WHIP=1
 TMP="$(mktemp -d)"
+mkdir -p "$TMP/stage"
 trap 'rm -rf "$TMP"' EXIT
 
 # ---------------------------------------------------------------------------
@@ -967,6 +968,8 @@ ExecStart=
 $exec_line
 Type=idle
 AUTOLOGINEOF
+    # pct push returns 0 even when the upload fails - check the staged file first
+    [ -f "$TMP/stage/autologin-$name.conf" ] || die "Writing the autologin override ($svc) failed."
     pct push "$CTID" "$TMP/stage/autologin-$name.conf" "/etc/systemd/system/${svc}.d/autologin.conf" >/dev/null || die "Upload of the autologin override ($svc) failed."
   done
   pct exec "$CTID" -- sh -c 'systemctl daemon-reload && { systemctl try-restart getty@tty1 console-getty 2>/dev/null || true; }' || true
@@ -4020,7 +4023,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.7b' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.7c' > "$TMP/stage/VERSION"
 
 
 cat > "$TMP/stage/update" <<'UPDATE_EOF'

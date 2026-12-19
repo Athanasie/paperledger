@@ -8,6 +8,18 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- Installer: the console autologin overrides were never uploaded. The
+  autologin block runs right after container creation (before the
+  "Staging files" step) and wrote to `$TMP/stage/` before that directory
+  existed - the heredoc failed, the staged file was missing and the three
+  `pct push` uploads failed (logged in the Proxmox task log). The stage
+  directory is now created together with the temp directory, and a staged
+  file check makes the installer fail loudly if writing an override ever
+  fails again (`pct push` returns 0 even when the upload fails). Only
+  installs without a root password are affected.
+
 ### Changed
 
 - README (EN/DE): the installation section now leads with a ready-to-copy
