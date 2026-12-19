@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + ALPHA notice - this project is in early testing
 # ---------------------------------------------------------------------------
-VERSION="0.0.1-alpha"
+VERSION="0.0.2"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -3388,6 +3388,109 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
+printf '%s\n' '0.0.2' > "$TMP/stage/VERSION"
+
+
+cat > "$TMP/stage/update" <<'UPDATE_EOF'
+#!/bin/bash
+# paperledger update - run in the container console (or: pct exec <ID> -- update)
+# Downloads the latest paperledger.py, setup_server.py and VERSION from
+# GitHub, backs up the current files, restarts the services and rolls
+# back automatically if anything fails.
+set -u
+APP_DIR="/opt/paperledger"
+BASE_URL="https://raw.githubusercontent.com/Athanasie/paperledger/main"
+TOKEN_FILE="/root/.paperledger_github_token"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+[ -d "$APP_DIR" ] || { echo "ERROR: $APP_DIR not found - is this the paperledger container?"; exit 1; }
+
+LOCAL_VER="$(cat "$APP_DIR/VERSION" 2>/dev/null || echo unknown)"
+echo "paperledger update - installed version: $LOCAL_VER"
+PL_GH_TOKEN=""
+[ -f "$TOKEN_FILE" ] && PL_GH_TOKEN="$(cat "$TOKEN_FILE")"
+
+dl() { # $1 = file name in the repository -> $TMP/$1
+  BASE_URL="$BASE_URL" PL_GH_TOKEN="$PL_GH_TOKEN" DEST="$TMP/$1" FILE="$1" \
+  python3 - <<'DLPYEOF' || return 1
+import os, sys, urllib.request, urllib.error
+url = os.environ["BASE_URL"] + "/" + os.environ["FILE"]
+req = urllib.request.Request(url)
+tok = os.environ.get("PL_GH_TOKEN", "").strip()
+if tok:
+    req.add_header("Authorization", "Bearer " + tok)
+try:
+    with urllib.request.urlopen(req, timeout=30) as r:
+        open(os.environ["DEST"], "wb").write(r.read())
+except urllib.error.HTTPError as e:
+    print("Download of %s failed (HTTP %s)." % (os.environ["FILE"], e.code))
+    if e.code in (403, 404):
+        print("If the repository is private, store a read-only GitHub token")
+        print("(fine-grained, 'Contents: Read') in /root/.paperledger_github_token")
+    sys.exit(1)
+except Exception as e:
+    print("Download of %s failed: %s" % (os.environ["FILE"], e))
+    sys.exit(1)
+DLPYEOF
+}
+
+rollback() {
+  echo "Rolling back to version $LOCAL_VER ..."
+  cp -a "$BAK/paperledger.py" "$BAK/setup_server.py" "$BAK/VERSION" "$APP_DIR/" 2>/dev/null
+  systemctl restart paperledger 2>/dev/null || true
+  systemctl restart paperledger-setup 2>/dev/null || true
+}
+
+dl VERSION || exit 1
+REMOTE_VER="$(cat "$TMP/VERSION")"
+if [ "$REMOTE_VER" = "$LOCAL_VER" ]; then
+  echo "Already up to date ($LOCAL_VER)."
+  exit 0
+fi
+echo "New version available: $LOCAL_VER -> $REMOTE_VER"
+
+for f in paperledger.py setup_server.py; do
+  dl "$f" || exit 1
+  if ! python3 -m py_compile "$TMP/$f" 2>/dev/null; then
+    echo "ERROR: downloaded $f failed the syntax check - aborting (nothing was changed)."
+    exit 1
+  fi
+done
+
+BAK="$APP_DIR/backup/$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$BAK"
+cp -a "$APP_DIR/paperledger.py" "$APP_DIR/setup_server.py" "$APP_DIR/VERSION" "$BAK/"
+
+install -m 0644 "$TMP/paperledger.py" "$APP_DIR/paperledger.py"
+install -m 0644 "$TMP/setup_server.py" "$APP_DIR/setup_server.py"
+install -m 0644 "$TMP/VERSION" "$APP_DIR/VERSION"
+
+systemctl daemon-reload 2>/dev/null || true
+systemctl restart paperledger || { rollback; echo "ERROR: service restart failed - rolled back to $LOCAL_VER."; exit 1; }
+systemctl restart paperledger-setup 2>/dev/null || true
+
+sleep 2
+if python3 - <<'HCPYEOF'
+import sys, urllib.request
+try:
+    with urllib.request.urlopen("http://127.0.0.1:8080/healthz", timeout=10) as r:
+        r.read()
+    sys.exit(0)
+except Exception:
+    sys.exit(1)
+HCPYEOF
+then
+  echo "Update complete: $LOCAL_VER -> $REMOTE_VER (bridge health check passed)."
+  echo "Backup of the previous version: $BAK"
+else
+  rollback
+  echo "ERROR: health check failed after the update - rolled back to $LOCAL_VER."
+  exit 1
+fi
+UPDATE_EOF
+chmod +x "$TMP/stage/update"
+
 if [ "$SETUP_SCHEME" = "https" ]; then
   if [ "$SETUP_TLS_SOURCE" = "selfsigned" ]; then
     msg_info "Generating a self-signed certificate for $CT_HOSTNAME ($CT_IP)..."
@@ -3492,6 +3595,10 @@ msg_info "Transferring files..."
 pct exec "$CTID" -- mkdir -p "$APP_DIR"
 pct push "$CTID" "$TMP/stage/paperledger.py" "$APP_DIR/paperledger.py" || die "Upload of the service failed."
 pct push "$CTID" "$TMP/stage/setup_server.py" "$APP_DIR/setup_server.py" || die "Upload of the setup server failed."
+pct push "$CTID" "$TMP/stage/VERSION" "$APP_DIR/VERSION" >/dev/null || die "Upload of VERSION failed."
+pct push "$CTID" "$TMP/stage/update" "/usr/local/bin/update" >/dev/null || die "Upload of the update command failed."
+pct exec "$CTID" -- chmod 755 /usr/local/bin/update
+msg_ok "Update command installed (run 'update' in the container console)."
 
 if [ "$WEB_MODE" = 1 ]; then
   msg_info "The setup page login is created on the first visit in the browser."
@@ -3716,9 +3823,13 @@ if [ "$WEB_MODE" = 1 ]; then
   echo ""
   echo " Show bridge logs:"
   echo "   pct exec $CTID -- journalctl -u $SERVICE_NAME -f"
+  echo ""
+  echo " Update the app later (from the container console):"
+  echo "   pct exec $CTID -- update"
 else
   echo " DRY_RUN in the container: ${DRY_NOW:-not set}"
   echo " Show logs     : pct exec $CTID -- journalctl -u $SERVICE_NAME -f"
+  echo " Update later  : pct exec $CTID -- update"
   echo ""
   echo " The setup web page is installed but disabled. To use it later,"
   echo " start it and create the login directly in the browser:"
@@ -3733,7 +3844,7 @@ else
   echo " 3. Action  : Webhook with the following values:"
   echo "      URL    : http://$CT_IP:8080/webhook/paperless"
   echo "      Body (JSON, parameters):"
-  echo '        {"event":"document_added","id":"{{ id }}","title":"{{ title }}","correspondent":"{{ correspondent }}","doc_url":"{{ doc_url }}"}'
+  echo '        {"event":"document_added","id":"{{ doc_id }}","title":"{{ doc_title }}","correspondent":"{{ correspondent }}","doc_url":"{{ doc_url }}"}'
   echo "      Header : X-Webhook-Token = value of WEBHOOK_TOKEN from the .env"
   echo "               inside the container (show with):"
   echo "               pct exec $CTID -- grep ^WEBHOOK_TOKEN= $APP_DIR/.env"

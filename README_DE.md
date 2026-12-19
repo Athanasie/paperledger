@@ -1,4 +1,4 @@
-> **STATUS: ALPHA (v0.0.1) — NOCH NICHT FERTIG.** Dieses Projekt befindet
+> **STATUS: ALPHA (v0.0.2) — NOCH NICHT FERTIG.** Dieses Projekt befindet
 > sich in der frühen Testphase. Es kann unvollständig oder fehlerhaft sein
 > und die Brücke kann falsche, fehlende oder doppelte Buchungen erzeugen.
 > **Nicht** mit echten Buchhaltungsdaten verwenden. Keine Gewährleistung —
@@ -232,6 +232,23 @@ Idempotenz-Datenbank übernehmen, damit bereits gebuchte Dokumente nicht ein
 zweites Mal gebucht werden. Die Einrichtungsseite bleibt für spätere
 Anpassungen verfügbar (bei Bedarf im Container mit
 `systemctl stop paperledger-setup` anhalten).
+
+### Installiertes LXC aktualisieren
+
+Der Installer legt im Container einen Befehl `update` ab. Er lädt die
+aktuellsten `paperledger.py`, `setup_server.py` und `VERSION` aus diesem
+Repository, prüft ihre Syntax, sichert die vorherige Version nach
+`/opt/paperledger/backup/`, startet die Dienste neu und macht bei einem
+fehlgeschlagenen Gesundheitscheck automatisch ein Rollback:
+
+```bash
+pct exec <CTID> -- update          # oder 'update' in der Container-Konsole
+```
+
+Die `.env`, das Login-Konto und die Idempotenz-Datenbank bleiben
+unangetastet. Ist das Repository privat, vorher einen schreibgeschützten
+Fine-grained-Token („Contents: Read") im Container in
+`/root/.paperledger_github_token` ablegen.
 
 ### Direkt
 

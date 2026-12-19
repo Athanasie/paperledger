@@ -1,4 +1,4 @@
-> **STATUS: ALPHA (v0.0.1) — NOT READY FOR USE.** This project is in early
+> **STATUS: ALPHA (v0.0.2) — NOT READY FOR USE.** This project is in early
 > testing. It may be incomplete or broken and the bridge may create wrong,
 > missing or duplicate bookings. Do **not** use it with real bookkeeping
 > data. No warranty — see `LICENSE` and `NOTICE`.
@@ -217,6 +217,23 @@ that already booked documents are not booked a second time. The setup page
 stays available for later adjustments (stop it with
 `systemctl stop paperledger-setup` inside the container if you really
 want to).
+
+### Updating an installed LXC
+
+The installer places an `update` command inside the container. It
+downloads the latest `paperledger.py`, `setup_server.py` and `VERSION`
+from this repository, verifies their syntax, backs up the previous
+version to `/opt/paperledger/backup/`, restarts the services and rolls
+back automatically if the health check fails:
+
+```bash
+pct exec <CTID> -- update          # or run 'update' in the container console
+```
+
+The `.env`, the login account and the idempotency database are not
+touched. If the repository is private, store a read-only fine-grained
+GitHub token ("Contents: Read") in `/root/.paperledger_github_token`
+inside the container first.
 
 ### Direct
 
