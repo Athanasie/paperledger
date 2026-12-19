@@ -1722,7 +1722,7 @@ def do_finish():
 # HTML
 # ---------------------------------------------------------------------------
 
-PAGE = """<!DOCTYPE html>
+PAGE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -2379,8 +2379,8 @@ if [ "$WEB_MODE" = 1 ]; then
   pct exec "$CTID" -- systemctl enable --now "$SETUP_SERVICE" >/dev/null 2>&1 \
     || die "Could not start the setup server."
   SETUP_OK=""
-  SETUP_CURL_OPTS="-sm3"
-  [ "$SETUP_SCHEME" = "https" ] && SETUP_CURL_OPTS="-sm3k"
+  SETUP_CURL_OPTS="-s -m 3"
+  [ "$SETUP_SCHEME" = "https" ] && SETUP_CURL_OPTS="-s -m 3 -k"
   for i in $(seq 1 20); do
     curl $SETUP_CURL_OPTS -o /dev/null "$SETUP_SCHEME://$CT_IP:8081/" && SETUP_OK=1 && break
     sleep 2

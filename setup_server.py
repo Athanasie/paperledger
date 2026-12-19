@@ -643,7 +643,7 @@ def do_finish():
 # HTML
 # ---------------------------------------------------------------------------
 
-PAGE = """<!DOCTYPE html>
+PAGE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
