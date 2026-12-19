@@ -8,6 +8,15 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.0.3] - 2026-12-19
+
+### Changed
+
+- Yes/no questions in the installer wizard (container type, verbose mode)
+  are now radio lists with **Next** and **Back** buttons, matching the other
+  wizard steps. A plain whiptail yes/no dialog only offers fixed Yes/No
+  buttons, so these two steps could not be navigated backwards.
+
 ## [0.0.2] - 2026-12-19
 
 ### Added
@@ -74,6 +83,7 @@ and this project adheres to
   light/dark/system theme.
 - README (EN/DE), `env.example`, LICENSE, NOTICE, alpha disclaimer.
 
-[Unreleased]: https://github.com/Athanasie/paperledger/compare/v0.0.2...HEAD
+[Unreleased]: https://github.com/Athanasie/paperledger/compare/v0.0.3...HEAD
+[0.0.3]: https://github.com/Athanasie/paperledger/compare/v0.0.2...v0.0.3
 [0.0.2]: https://github.com/Athanasie/paperledger/compare/v0.0.1...v0.0.2
 [0.0.1]: https://github.com/Athanasie/paperledger/releases/tag/v0.0.1

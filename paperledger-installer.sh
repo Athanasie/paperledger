@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + ALPHA notice - this project is in early testing
 # ---------------------------------------------------------------------------
-VERSION="0.0.2"
+VERSION="0.0.3"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -253,19 +253,22 @@ wiz_menu(){ # $1=title $2=text, options... -> WIZ_VALUE (index); rc 0=next 1=bac
   WIZ_VALUE="$n"
   return 0
 }
-wiz_yesno(){ # $1=title $2=text $3=yes|no (default) -> WIZ_VALUE yes/no; rc 1=back (ESC)
+wiz_yesno(){ # $1=title $2=text $3=yes|no (default) -> WIZ_VALUE yes/no; rc 1=back
+  # Radiolist with Next/Back buttons (like the community scripts); a plain
+  # whiptail --yesno has fixed Yes/No buttons and therefore no Back.
   WIZ_VALUE=""
   if [ "$HAS_WHIP" = 1 ]; then
-    local flag=""
-    [ "$3" = "no" ] && flag="--defaultno"
-    if whiptail --backtitle "$APP_NAME installer [Step $WSTEP/$WMAX]" \
-      --title "$1" $flag --yesno "\n$2" 12 62; then
-      WIZ_VALUE=yes; return 0
-    elif [ $? -eq 1 ]; then
-      WIZ_VALUE=no; return 0
-    else
-      return 1
+    local s_yes="on" s_no="off"
+    [ "$3" = "no" ] && { s_yes="off"; s_no="on"; }
+    if WIZ_VALUE=$(whiptail --backtitle "$APP_NAME installer [Step $WSTEP/$WMAX]" \
+      --title "$1" --ok-button "Next" --cancel-button "Back" \
+      --radiolist "\n$2\n\nUse SPACE to select, ENTER for Next." 14 62 2 \
+      "Yes" "" "$s_yes" \
+      "No"  "" "$s_no" 3>&1 1>&2 2>&3); then
+      WIZ_VALUE="$(printf '%s' "$WIZ_VALUE" | tr '[:upper:]' '[:lower:]')"
+      return 0
     fi
+    return 1
   fi
   echo "  [$1] $2" >&2
   local a=""
@@ -3388,7 +3391,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.2' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.3' > "$TMP/stage/VERSION"
 
 
 cat > "$TMP/stage/update" <<'UPDATE_EOF'
