@@ -29,6 +29,7 @@ Endpoints (JSON, session cookie unless noted):
   POST /api/log            the bridge's own service journal
                            (journalctl -u paperledger)
   POST /api/channel        set the update channel (main|nightly)
+  POST /api/updatecheck    installed vs. remote version (read-only)
   POST /api/finish         completes the setup; the server keeps running
 """
 
@@ -432,11 +433,92 @@ def app_version():
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "VERSION"), "r", encoding="utf-8") as fh:
             v = fh.read().strip()
-        if re.match(r"^\d+\.\d+\.\d+$", v):
+        if re.match(r"^\d+\.\d+\.\d+[a-z]?$", v):
             return v
     except OSError:
         pass
     return "0.0.0"
+
+
+def version_key(v):
+    """Sortierbarer Schluessel fuer Versionen mit optionalem Buchstaben."""
+    m = re.match(r"^(\d+).(\d+).(\d+)([a-z]?)$", v or "")
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4))
+
+
+def do_updatecheck():
+    """
+    Update check (read-only): installed version vs. the VERSION file of
+    the configured update channel on GitHub. On nightly, main is checked
+    as well and the newer one wins - exactly like the update command.
+    Nothing is installed here.
+    """
+    out = {"ok": False, "installed": app_version(),
+           "channel": env_read("UPDATE_CHANNEL") or "main",
+           "remote": "", "remote_channel": "", "update_available": None,
+           "note": ""}
+    tok = ""
+    try:
+        with open("/root/.paperledger_github_token", "r", encoding="utf-8") as fh:
+            tok = fh.read().strip()
+    except OSError:
+        pass
+
+    def fetch(branch):
+        url = ("https://raw.githubusercontent.com/Athanasie/paperledger/"
+               "%s/VERSION" % branch)
+        req = urllib.request.Request(url)
+        if tok:
+            req.add_header("Authorization", "Bearer " + tok)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.read().decode("utf-8", "replace").strip()
+
+    orig_getaddrinfo = socket.getaddrinfo
+
+    def _ipv4_first(*a, **k):
+        res = orig_getaddrinfo(*a, **k)
+        res.sort(key=lambda x: 0 if x[0] == socket.AF_INET else 1)
+        return res
+
+    socket.getaddrinfo = _ipv4_first
+    try:
+        try:
+            remote = fetch(out["channel"])
+        except urllib.error.HTTPError as e:
+            if e.code in (403, 404):
+                out["error"] = ("GitHub returned HTTP %s - if the repository is"
+                                " private, store a read-only token in"
+                                " /root/.paperledger_github_token") % e.code
+            else:
+                out["error"] = "GitHub returned HTTP %s" % e.code
+            return out
+        except Exception as e:
+            out["error"] = "could not reach GitHub: %s" % e
+            return out
+        out["remote"] = remote
+        out["remote_channel"] = out["channel"]
+        if out["channel"] == "nightly":
+            try:
+                main_v = fetch("main")
+            except Exception:
+                main_v = ""
+            km, kr = version_key(main_v), version_key(remote)
+            if main_v and (kr is None or (km is not None and km > kr)):
+                out["remote"] = main_v
+                out["remote_channel"] = "main"
+                out["note"] = ("nightly is behind main - the update command"
+                               " would use main as well.")
+    finally:
+        socket.getaddrinfo = orig_getaddrinfo
+    ki, kr = version_key(out["installed"]), version_key(out["remote"])
+    if ki is not None and kr is not None:
+        out["update_available"] = kr > ki
+    else:
+        out["update_available"] = out["remote"] not in ("", out["installed"])
+    out["ok"] = True
+    return out
 
 
 def env_write(cfg):
@@ -985,6 +1067,12 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <select id="selChan"><option value="main"></option><option value="nightly"></option></select></div>
   </div>
   <div class="hint" id="chanHint"></div>
+  <div class="row">
+    <div><label id="lblVer"></label>
+      <span id="verOut" class="mono"></span></div>
+    <div><button class="sec" id="verBtn"></button></div>
+  </div>
+  <div class="hint" id="verRes"></div>
 </div>
 <div id="app"></div>
 </div>
@@ -1007,6 +1095,11 @@ de: {
   chan_main: "Main (stabile Versionen)",
   chan_nightly: "Nightly (Test-Versionen)",
   chan_hint: "Bestimmt, aus welchem Branch der Befehl 'update' im Container die neue Version l\u00e4dt.",
+  ver_label: "Version",
+  ver_check: "Nach Updates suchen",
+  ver_checking: "Pr\u00fcfe GitHub ...",
+  ver_current: "Kein Update verf\u00fcgbar: {i} ist aktuell (Kanal {c}).",
+  ver_available: "Neue Version verf\u00fcgbar: {i} -> {r}. 'update' in der Container-Konsole ausf\u00fchren.",
   login_title: "Anmelden",
   email: "E-Mail-Adresse",
   password: "Passwort",
@@ -1102,6 +1195,11 @@ en: {
   chan_main: "Main (stable releases)",
   chan_nightly: "Nightly (test builds)",
   chan_hint: "Chooses the branch the in-container 'update' command pulls new versions from.",
+  ver_label: "Version",
+  ver_check: "Check for updates",
+  ver_checking: "Checking GitHub ...",
+  ver_current: "No update available: {i} is up to date (channel {c}).",
+  ver_available: "New version available: {i} -> {r}. Run 'update' in the container console.",
   login_title: "Log in",
   email: "E-mail address",
   password: "Password",
@@ -1227,6 +1325,8 @@ function applyI18n(){
   ch.options[0].textContent = t("chan_main");
   ch.options[1].textContent = t("chan_nightly");
   document.getElementById("chanHint").textContent = t("chan_hint");
+  document.getElementById("lblVer").textContent = t("ver_label");
+  document.getElementById("verBtn").textContent = t("ver_check");
 }
 
 document.getElementById("settingsBtn").onclick = () => {
@@ -1251,6 +1351,21 @@ document.getElementById("selChan").onchange = async function(){
   if ((data.state || {}).configured){
     try { await api("/api/channel", {channel: this.value}); } catch (e) { /* Login-Fehler zeigt init() */ }
   }
+};
+document.getElementById("verBtn").onclick = async function(){
+  const btn = this, res = document.getElementById("verRes");
+  btn.disabled = true;
+  res.textContent = t("ver_checking");
+  try {
+    const r = await api("/api/updatecheck", {});
+    if (!r.ok){ res.textContent = r.error || ""; return; }
+    let msg = r.update_available
+      ? tf("ver_available", {i: r.installed, r: r.remote})
+      : tf("ver_current", {i: r.installed, c: r.channel});
+    if (r.note) msg += " " + r.note;
+    res.textContent = msg;
+  } catch (e) { res.textContent = String(e); }
+  finally { btn.disabled = false; }
 };
 
 function showLogin(errMsg){
@@ -1676,6 +1791,8 @@ function prefillForm(){
   // Nach einem Seiten-Reload das Formular aus der gespeicherten
   // Konfiguration fuellen. Geheimnisse (Tokens) kommen nie zurueck -
   // ihre Felder zeigen einen Hinweis und leer = gespeicherten Wert behalten.
+  if ((data.state || {}).version)
+    document.getElementById("verOut").textContent = data.state.version;
   const c = (data.state || {}).config;
   if (!c) return;
   if (c.paperless_url) document.getElementById("ppUrl").value = c.paperless_url;
@@ -1804,6 +1921,7 @@ class Handler(BaseHTTPRequestHandler):
                     "update_channel": env_read("UPDATE_CHANNEL") or "main",
                 }
             self._json(200, {"configured": configured,
+                             "version": app_version(),
                              "bridge_running": service_active(BRIDGE_SERVICE),
                              "dry_run": (env_read("DRY_RUN") or "true").lower() != "false"
                                         if configured else None,
@@ -1917,6 +2035,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, {"ok": True, "channel": ch})
             else:
                 self._json(500, {"error": "could not write the .env"})
+        elif self.path == "/api/updatecheck":
+            self._json(200, do_updatecheck())
         elif self.path == "/api/finish":
             self._json(200, do_finish())
         elif self.path == "/api/log":

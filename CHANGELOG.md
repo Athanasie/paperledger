@@ -8,6 +8,15 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- Setup page / options: the installed version is shown and a "check for
+  updates" button compares it against the configured update channel
+  (read-only, nothing is installed). On the nightly channel main is
+  checked as well and the newer one wins - exactly like the update
+  command. The check uses the optional read-only GitHub token from
+  /root/.paperledger_github_token when the repository is private.
+
 ### Changed
 
 - Setup page / activity log: the log no longer lists bookings read from
@@ -18,6 +27,10 @@ and this project adheres to
   Paperless-ngx or ezBookkeeping for the log.
 
 ### Fixed
+
+- The setup page banner showed "0.0.0" on nightly builds: the version
+  check rejected the letter suffix (0.0.5a, 0.0.5b, ...) and fell back
+  to the placeholder. Letter versions now display correctly everywhere.
 
 - Update command / channel nightly: nightly never offers or installs an
   older version anymore. If the main branch is newer than nightly (e.g. a
