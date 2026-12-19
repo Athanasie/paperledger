@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Attribution sharpened in README (EN/DE), NOTICE and the GitHub release:
+  the entire code and documentation were written by Mistral Vibe (an AI
+  coding agent by Mistral AI); the repository owner contributed the ideas,
+  requirements and real-world testing, not code.
+
 ## [0.0.7] - 2026-12-20
 
 ### Changed
@@ -277,7 +286,7 @@ and this project adheres to
   light/dark/system theme.
 - README (EN/DE), `env.example`, LICENSE, NOTICE, alpha disclaimer.
 
-[Unreleased]: https://github.com/Athanasie/paperledger/compare/v0.0.5...HEAD
+[Unreleased]: https://github.com/Athanasie/paperledger/compare/v0.0.7...HEAD
 [0.0.7]: https://github.com/Athanasie/paperledger/compare/v0.0.6...v0.0.7
 [0.0.6]: https://github.com/Athanasie/paperledger/compare/v0.0.5...v0.0.6
 [0.0.5]: https://github.com/Athanasie/paperledger/compare/v0.0.4...v0.0.5

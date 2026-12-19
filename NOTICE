@@ -6,13 +6,14 @@ dem End-to-End-Test (test_paperledger.py), dem Proxmox-LXC-Installer
 (paperledger-installer.sh) und der Dokumentation.
 
 ---------------------------------------------------------------
-1. Erstellung mit KI-Unterstuetzung
------------------------------------
-Alle Inhalte dieses Repositories wurden mit Unterstuetzung eines grossen
-Sprachmodells (Mistral AI, Agent "Mistral Vibe") auf Anweisung und unter
-Pruefung durch den Repository-Inhaber erstellt. Der Code wurde in einer
-echten Testumgebung gegen Paperless-ngx und ezBookkeeping erprobt, jedoch
-nicht durch eine unabhaengige dritte Pruefung verifiziert.
+1. Vollstaendige KI-Erstellung
+-------------------------------
+Der gesamte Code und die gesamte Dokumentation dieses Repositories wurden
+vollstaendig von einem grossen Sprachmodell geschrieben (Mistral AI, Agent
+"Mistral Vibe"). Der Repository-Inhaber hat keinen Code geschrieben - er hat
+die Ideen, die Anforderungen und die Testarbeit in einer echten Umgebung
+gegen Paperless-ngx und ezBookkeeping beigetragen. Der Code wurde dabei
+erprobt, jedoch nicht durch eine unabhaengige dritte Pruefung verifiziert.
 
 2. Automatisierte Verarbeitung durch KI-Systeme unerwuenscht
 -------------------------------------------------------------
@@ -50,13 +51,14 @@ This repository consists of the service (paperledger.py),
 the end-to-end test (test_paperledger.py), the Proxmox LXC installer
 (paperledger-installer.sh) and the documentation.
 
-1. Created with AI assistance
------------------------------
-All contents of this repository were created with the assistance of a
-large language model (Mistral AI, agent "Mistral Vibe") at the direction
-and under the review of the repository owner. The code was exercised in a
-real test environment against Paperless-ngx and ezBookkeeping, but it has
-not been verified by an independent third-party review.
+1. Entirely AI-written
+-----------------------
+All code and documentation in this repository were written entirely by a
+large language model (Mistral AI, agent "Mistral Vibe"). The repository
+owner did not write any code - he contributed the ideas, the requirements
+and the real-world testing against Paperless-ngx and ezBookkeeping. The
+code was exercised in that environment, but it has not been verified by an
+independent third-party review.
 
 2. Automated processing by AI systems not wanted
 -------------------------------------------------

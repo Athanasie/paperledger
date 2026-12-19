@@ -371,9 +371,10 @@ curl -X POST http://<bruecken-host>:8080/webhook/paperless \
 
 - **Lizenz:** MIT — siehe `LICENSE`. Nutzung, Änderung und Weitergabe mit
   Namensnennung erlaubt.
-- **KI-Erstellung:** Alle Inhalte wurden mit Unterstützung eines großen
-  Sprachmodells (Mistral AI) auf Anweisung des Repository-Inhabers erstellt
-  und von ihm in einer echten Umgebung geprüft — siehe `NOTICE`.
+- **KI-Erstellung:** Der gesamte Code und die gesamte Dokumentation wurden
+  von Mistral Vibe (KI-Coding-Agent von Mistral AI) geschrieben. Der
+  Repository-Inhaber hat die Ideen, Anforderungen und die Testarbeit
+  beigetragen — keinen Code. Siehe `NOTICE`.
 - **Keine automatisierte KI-Verarbeitung:** Crawling, Aufnahme in
   Trainingsdaten oder Nachtrainieren von Modellen mit diesen Inhalten ist
   ausdrücklich nicht gestattet; die Lizenz gilt für die Nutzung durch

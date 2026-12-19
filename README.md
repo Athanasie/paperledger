@@ -365,9 +365,10 @@ curl -X POST http://<bridge-host>:8080/webhook/paperless \
 
 - **License:** MIT – see `LICENSE`. Use, modification and distribution with
   attribution permitted.
-- **AI creation:** all contents were created with the assistance of a
-  large language model (Mistral AI) at the direction of the repository
-  owner and reviewed by him in a real environment – see `NOTICE`.
+- **AI creation:** all code and documentation were written entirely by
+  Mistral Vibe (an AI coding agent by Mistral AI). The repository owner
+  contributed the ideas, requirements and real-world testing – not code.
+  See `NOTICE`.
 - **No automated AI processing:** crawling, ingestion into training data
   or model fine-tuning with these contents is expressly not permitted;
   the license applies to use by natural persons (details: `NOTICE`).
