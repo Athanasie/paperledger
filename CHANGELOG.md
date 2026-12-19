@@ -8,6 +8,13 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- The setup page showed a hardcoded "v0.0.1" in its alpha notice. The
+  version is now read from the `VERSION` file at request time and injected
+  into the page, so it always matches the installed version (the `update`
+  command refreshes both together).
+
 ## [0.0.3] - 2026-12-19
 
 ### Changed
