@@ -2,26 +2,26 @@
 # ============================================================================
 #  paperless-ebk-bridge  |  Proxmox VE LXC-Installer
 # ----------------------------------------------------------------------------
-#  Lizenz: MIT (siehe LICENSE im Repository) | Nutzung durch natuerliche
-#  Personen. Crawling/Training durch KI-Systeme nicht gestattet (siehe NOTICE).
-#  Erstellt mit Unterstuetzung eines LLM (Mistral AI) auf Anweisung des
-#  Repository-Inhabers. Keine Gewaehrleistung - erst DRY_RUN testen.
+#  License: MIT (see LICENSE in the repository) | use by natural persons.
+#  Crawling/training by AI systems not permitted (see NOTICE). Created with
+#  the assistance of an LLM (Mistral AI) at the direction of the repository
+#  owner. No warranty - test with DRY_RUN first.
 # ----------------------------------------------------------------------------
 #  Legt einen kleinen unprivilegierten LXC an und installiert den
 #  Brueckendienst Paperless-ngx -> ezBookkeeping
 #  (paperless_ebk_bridge.py, nur Python-Standardbibliothek).
 #
-#  Aufruf auf dem PVE-Host als root:
+#  Run on the PVE host as root:
 #      bash create-bridge-lxc.sh
-#      bash create-bridge-lxc.sh --env-file /pfad/zu/.env
+#      bash create-bridge-lxc.sh --env-file /path/to/.env
 #      bash create-bridge-lxc.sh --env-file .env --state-db state.db
 #
-#  - Ohne --env-file werden alle Werte interaktiv abgefragt; optional mit
-#    Netzwerk-Scan nach Paperless-ngx (Port 8000/80/443, /api/) und
+#  - Without --env-file all values are requested interactively; optional
+#    network scan for Paperless-ngx (ports 8000/80/443, /api/) and
 #    ezBookkeeping (/server_settings.js).
-#  - Geheimnisse landen ausschliesslich in /opt/paperless-ebk-bridge/.env
-#    im Container (chmod 600). Der Installer gibt sie nie aus.
-#  - Der Paperless-Webhook muss danach auf den neuen LXC zeigen:
+#  - Secrets only end up in /opt/paperless-ebk-bridge/.env inside the
+#    container (chmod 600). The installer never prints them.
+#  - Afterwards the Paperless webhook must point to the new LXC:
 #      http://<LXC-IP>:8080/webhook/paperless
 # ============================================================================
 set -uo pipefail
@@ -49,12 +49,12 @@ ENV_FILE_ARG=""
 STATE_DB_ARG=""
 usage(){
   cat <<USAGE
-Aufruf: bash $0 [--env-file /pfad/zu/.env] [--state-db /pfad/zu/state.db]
-  --env-file   fertige .env-Datei verwenden (statt interaktiver Abfrage)
-  --state-db   bestehende Idempotenz-Datenbank mit in den LXC uebernehmen
-               (verhindert Doppelbuchungen bereits gebuchter Dokumente)
-Optionale Umgebungsvariablen: CTID, CT_HOSTNAME, STORAGE, NET_BRIDGE,
-  NET_IP (z. B. 192.168.1.50/24), NET_GW, NET_DHCP=1
+Usage: bash $0 [--env-file /path/to/.env] [--state-db /path/to/state.db]
+  --env-file   use an existing .env file (instead of interactive prompts)
+  --state-db   import an existing idempotency database into the LXC
+               (prevents duplicate bookings of already booked documents)
+Optional environment variables: CTID, CT_HOSTNAME, STORAGE, NET_BRIDGE,
+  NET_IP (e.g. 192.168.1.50/24), NET_GW, NET_DHCP=1
 USAGE
   exit 0
 }
@@ -63,17 +63,17 @@ while [ $# -gt 0 ]; do
     --env-file) ENV_FILE_ARG="$2"; shift 2 ;;
     --state-db) STATE_DB_ARG="$2"; shift 2 ;;
     -h|--help) usage ;;
-    *) die "Unbekannte Option: $1 (--help zeigt die Verwendung)" ;;
+    *) die "Unknown option: $1 (see --help for usage)" ;;
   esac
 done
 
 # ---------------------------------------------------------------------------
 # Vorpruefungen
 # ---------------------------------------------------------------------------
-[ "$(id -u)" -eq 0 ] || die "Bitte als root auf dem Proxmox-Host ausfuehren."
-command -v pct >/dev/null 2>&1 || die "pct nicht gefunden - dies ist kein Proxmox-Host?"
+[ "$(id -u)" -eq 0 ] || die "Please run as root on the Proxmox host."
+command -v pct >/dev/null 2>&1 || die "pct not found - is this a Proxmox host?"
 for c in curl openssl ip; do
-  command -v "$c" >/dev/null 2>&1 || die "Benötigtes Werkzeug fehlt: $c"
+  command -v "$c" >/dev/null 2>&1 || die "Required tool missing: $c"
 done
 HAS_WHIP=0; command -v whiptail >/dev/null 2>&1 && HAS_WHIP=1
 TMP="$(mktemp -d)"
@@ -82,7 +82,7 @@ trap 'rm -rf "$TMP"' EXIT
 # ---------------------------------------------------------------------------
 # UI-Helfer (whiptail, sonst einfache Eingabe)
 # ---------------------------------------------------------------------------
-abort(){ msg_err "Abgebrochen."; exit 1; }
+abort(){ msg_err "Aborted."; exit 1; }
 ui_input(){ # $1=Text $2=Vorgabe -> Wert auf stdout
   local v=""
   if [ "$HAS_WHIP" = 1 ]; then
@@ -148,25 +148,25 @@ CATEGORY_MAP_DEFAULT='[{"category": "Abonnements", "match": ["twitch", "gift sub
 CATEGORY_MAP=""; WEBHOOK_TOKEN=""; DRY_RUN="false"; AMOUNT_STRICT="true"
 
 if [ -n "$ENV_FILE_ARG" ]; then
-  [ -f "$ENV_FILE_ARG" ] || die "Datei nicht gefunden: $ENV_FILE_ARG"
+  [ -f "$ENV_FILE_ARG" ] || die "File not found: $ENV_FILE_ARG"
   cp "$ENV_FILE_ARG" "$STAGE_ENV"
-  msg_ok "Vorhandene .env uebernommen: $ENV_FILE_ARG"
+  msg_ok "Existing .env imported: $ENV_FILE_ARG"
   PAPERLESS_URL=$(grep -m1 '^PAPERLESS_URL=' "$STAGE_ENV" | cut -d= -f2-)
   EBK_URL=$(grep -m1 '^EBK_URL=' "$STAGE_ENV" | cut -d= -f2-)
 else
-  msg_info "Konfiguration des Brueckendienstes."
+  msg_info "Configuring the bridge service."
 
   # --- optionaler Netzwerk-Scan ---
   PP_CANDIDATES=(); EBK_CANDIDATES=()
-  if ui_confirm "Netzwerk nach Paperless-ngx und ezBookkeeping durchsuchen?"; then
+  if ui_confirm "Scan the network for Paperless-ngx and ezBookkeeping?"; then
     HOST_SRC=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1)}}' | head -1)
     DEF_24="${HOST_SRC%.*}.0/24"
-    SUBNET=$(ui_input "Zu scannendes Subnetz (nur /24, z. B. $DEF_24)" "$DEF_24")
+    SUBNET=$(ui_input "Subnet to scan (/24 only, e.g. $DEF_24)" "$DEF_24")
     case "$SUBNET" in
       *.0/24) BASE="${SUBNET%.*}" ;;
-      *) die "Nur /24-Subnetze werden unterstuetzt (z. B. 192.168.1.0/24)." ;;
+      *) die "Only /24 subnets are supported (e.g. 192.168.1.0/24)." ;;
     esac
-    msg_info "Scanne $BASE.1-254 (Dauer: wenige Sekunden bis ~1 Minute)..."
+    msg_info "Scanning $BASE.1-254 (takes a few seconds up to ~1 minute)..."
     scan_one(){
       ip="$1"; out="$2"
       for p in $PAPERLESS_SCAN_PORTS; do
@@ -185,40 +185,40 @@ else
     while read -r app hip hport hproto; do
       [ -n "${app:-}" ] || continue
       case "$app" in
-        paperless) PP_CANDIDATES+=("$hproto://$hip:$hport|Paperless-ngx auf $hip:$hport ($hproto)") ;;
-        ebk)       EBK_CANDIDATES+=("$hproto://$hip:$hport|ezBookkeeping auf $hip:$hport ($hproto)") ;;
+        paperless) PP_CANDIDATES+=("$hproto://$hip:$hport|Paperless-ngx at $hip:$hport ($hproto)") ;;
+        ebk)       EBK_CANDIDATES+=("$hproto://$hip:$hport|ezBookkeeping at $hip:$hport ($hproto)") ;;
       esac
     done < "$TMP/scan.sorted"
-    msg_ok "Scan fertig: ${#PP_CANDIDATES[@]} Paperless-Treffer, ${#EBK_CANDIDATES[@]} ezBookkeeping-Treffer."
+    msg_ok "Scan complete: ${#PP_CANDIDATES[@]} Paperless matches, ${#EBK_CANDIDATES[@]} ezBookkeeping matches."
   fi
 
   # --- Paperless ---
   DEF_PP="${PP_CANDIDATES[0]:-}"
   if [ "${#PP_CANDIDATES[@]}" -gt 1 ]; then
-    PAPERLESS_URL=$(ui_menu "Welche Instanz ist Paperless-ngx?" "${#PP_CANDIDATES[@]}" "${PP_CANDIDATES[@]}")
+    PAPERLESS_URL=$(ui_menu "Which instance is Paperless-ngx?" "${#PP_CANDIDATES[@]}" "${PP_CANDIDATES[@]}")
   else
-    PAPERLESS_URL=$(ui_input "PAPERLESS_URL (z. B. http://192.168.1.10:8000)" "$DEF_PP")
+    PAPERLESS_URL=$(ui_input "PAPERLESS_URL (e.g. http://192.168.1.10:8000)" "$DEF_PP")
   fi
-  ui_msgbox "PAPERLESS_TOKEN benoetigt" "Falls Sie den API-Token noch nicht haben, erstellen Sie ihn jetzt in Paperless-ngx:
+  ui_msgbox "PAPERLESS_TOKEN required" "If you do not have the API token yet, create it now in Paperless-ngx:\n\n  Settings > API Access > Create Token\n\nThe token is shown only once. Copy it and continue."
 
   Einstellungen > API-Zugriff > Token erstellen
 
 Das Token wird nur einmal angezeigt. Kopieren Sie es und fahren Sie fort."
-  PAPERLESS_TOKEN=$(ui_secret "PAPERLESS_TOKEN (API-Token aus Paperless: Einstellungen > API-Zugriff)")
+  PAPERLESS_TOKEN=$(ui_secret "PAPERLESS_TOKEN (API token from Paperless: Settings > API Access)")
   CODE=$(curl -sm8 -o /dev/null -w '%{http_code}' -H "Authorization: Token $PAPERLESS_TOKEN" "$PAPERLESS_URL/api/documents/?page_size=1" || true)
   if [ "$CODE" != "200" ]; then
-    die "Paperless-Validierung fehlgeschlagen (HTTP $CODE).
- Pruefen Sie URL und Token (Einstellungen > API-Zugriff > Token erstellen)."
+    die "Paperless validation failed (HTTP $CODE).
+ Check URL and token (Settings > API Access > Create Token)."
   fi
 
   # --- ezBookkeeping ---
   DEF_EBK="${EBK_CANDIDATES[0]:-}"
   if [ "${#EBK_CANDIDATES[@]}" -gt 1 ]; then
-    EBK_URL=$(ui_menu "Welche Instanz ist ezBookkeeping?" "${#EBK_CANDIDATES[@]}" "${EBK_CANDIDATES[@]}")
+    EBK_URL=$(ui_menu "Which instance is ezBookkeeping?" "${#EBK_CANDIDATES[@]}" "${EBK_CANDIDATES[@]}")
   else
-    EBK_URL=$(ui_input "EBK_URL (z. B. https://192.168.1.20 oder https://ezbookkeeping.example.com)" "$DEF_EBK")
+    EBK_URL=$(ui_input "EBK_URL (e.g. https://192.168.1.20 or https://ezbookkeeping.example.com)" "$DEF_EBK")
   fi
-  ui_msgbox "EBK_TOKEN benoetigt" "Der ezBookkeeping-API-Token muss vorab manuell erzeugt werden:
+  ui_msgbox "EBK_TOKEN required" "The ezBookkeeping API token must be created manually beforehand:\n\n1. Server configuration (prerequisite, otherwise the function is missing in the UI):\n   - LXC installation: /opt/ezbookkeeping/conf/ezbookkeeping.ini,\n     section [security]: enable_generate_api_token = true\n   - Docker: environment variable EBK_SECURITY_ENABLE_API_TOKEN=true\n   Then restart ezBookkeeping.\n\n2. In the web UI: User Settings > Security > 'Generate API Token'. The token is shown ONLY ONCE - copy it immediately.\n\n3. Paste the token here at the prompt (or put it into a .env file beforehand and run the installer with --env-file)."
 
 1. Server-Konfiguration (Voraussetzung, sonst fehlt die Funktion in der UI):
    - LXC-Installation: /opt/ezbookkeeping/conf/ezbookkeeping.ini,
@@ -232,14 +232,14 @@ Das Token wird nur einmal angezeigt. Kopieren Sie es und fahren Sie fort."
 
 3. Token hier bei der Abfrage einfuegen (oder vorab in eine .env
    schreiben und den Installer mit --env-file starten)."
-  EBK_TOKEN=$(ui_secret "EBK_TOKEN (API-Token aus ezBookkeeping: Benutzer-Einstellungen > Sicherheit)")
+  EBK_TOKEN=$(ui_secret "EBK_TOKEN (API token from ezBookkeeping: User Settings > Security)")
   CODE=$(curl -ksm8 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $EBK_TOKEN" "$EBK_URL/api/v1/users/profile/get.json" || true)
   if [ "$CODE" != "200" ]; then
     case "$CODE" in
-      400|401) die "ezBookkeeping-Token ungueltig (HTTP $CODE). Token erneut erzeugen: Benutzer-Einstellungen > Sicherheit > API-Token generieren." ;;
-      403) die "ezBookkeeping verweigert API-Tokens (HTTP 403). Aktivieren Sie enable_generate_api_token in der Server-Konfiguration und starten Sie ezBookkeeping neu." ;;
-      404) die "ezBookkeeping-URL fehlerhaft oder API nicht erreichbar (HTTP 404). EBK_URL pruefen." ;;
-      *)   die "ezBookkeeping-Validierung fehlgeschlagen (HTTP $CODE). URL und Erreichbarkeit pruefen." ;;
+      400|401) die "ezBookkeeping token invalid (HTTP $CODE). Generate a new token: User Settings > Security > Generate API Token." ;;
+      403) die "ezBookkeeping refuses API tokens (HTTP 403). Enable enable_generate_api_token in the server configuration and restart ezBookkeeping." ;;
+      404) die "ezBookkeeping URL invalid or API unreachable (HTTP 404). Check EBK_URL." ;;
+      *)   die "ezBookkeeping validation failed (HTTP $CODE). Check URL and reachability." ;;
     esac
   fi
 
@@ -257,30 +257,30 @@ for a in data:
     print("%s|%s (ID %s)" % (a.get("id"), a.get("name"), a.get("id")))
 ')
     if [ "${#ACC_MENU[@]}" -gt 0 ]; then
-      EBK_ACCOUNT_ID=$(ui_menu "Auf welches Konto sollen Ausgaben gebucht werden? (EBK_ACCOUNT_ID)" "${#ACC_MENU[@]}" "${ACC_MENU[@]}")
+      EBK_ACCOUNT_ID=$(ui_menu "Which account should expenses be booked to? (EBK_ACCOUNT_ID)" "${#ACC_MENU[@]}" "${ACC_MENU[@]}")
     fi
   fi
   [ -n "$EBK_ACCOUNT_ID" ] && msg_ok "EBK_ACCOUNT_ID: $EBK_ACCOUNT_ID"
   while [ -z "$EBK_ACCOUNT_ID" ]; do
-    EBK_ACCOUNT_ID=$(ui_input "EBK_ACCOUNT_ID (ID des Buchungskontos)" "")
+    EBK_ACCOUNT_ID=$(ui_input "EBK_ACCOUNT_ID (ID of the booking account)" "")
   done
 
   # --- Verbuchung ---
-  EBK_DEFAULT_CATEGORY=$(ui_input "EBK_DEFAULT_CATEGORY (Kategorie fuer nicht zugeordnete Absender)" "Andere Ausgaben")
-  CATEGORY_MAP=$(ui_input "CATEGORY_MAP (JSON: Schluesselwoerter -> Kategorie)" "$CATEGORY_MAP_DEFAULT")
-  EBK_TAG_NAME=$(ui_input "EBK_TAG_NAME (Tag fuer Auto-Buchungen)" "Paperless")
-  REQUIRED_DOCUMENT_TYPE=$(ui_input "REQUIRED_DOCUMENT_TYPE (zusaetzliche Typ-Pruefung)" "Rechnung")
+  EBK_DEFAULT_CATEGORY=$(ui_input "EBK_DEFAULT_CATEGORY (category for unmatched senders)" "Andere Ausgaben")
+  CATEGORY_MAP=$(ui_input "CATEGORY_MAP (JSON: keywords -> category)" "$CATEGORY_MAP_DEFAULT")
+  EBK_TAG_NAME=$(ui_input "EBK_TAG_NAME (tag for automatic transactions)" "Paperless")
+  REQUIRED_DOCUMENT_TYPE=$(ui_input "REQUIRED_DOCUMENT_TYPE (additional document type check)" "Rechnung")
   EBK_TIMEZONE=$(ui_input "EBK_TIMEZONE" "Europe/Berlin")
-  ui_confirm "Ersten Betrieb mit DRY_RUN=true starten (nur loggen, nicht buchen)?" && DRY_RUN="true" || DRY_RUN="false"
-  if ui_confirm "WEBHOOK_TOKEN automatisch generieren (empfohlen)?"; then
+  ui_confirm "Start first operation with DRY_RUN=true (log only, do not book)?" && DRY_RUN="true" || DRY_RUN="false"
+  if ui_confirm "Generate WEBHOOK_TOKEN automatically (recommended)?"; then
     WEBHOOK_TOKEN=$(openssl rand -hex 32)
   else
-    WEBHOOK_TOKEN=$(ui_secret "WEBHOOK_TOKEN (Geheimnis fuer den Paperless-Webhook)")
+    WEBHOOK_TOKEN=$(ui_secret "WEBHOOK_TOKEN (secret for the Paperless webhook)")
   fi
   [ -n "$WEBHOOK_TOKEN" ] || WEBHOOK_TOKEN=$(openssl rand -hex 32)
 
   cat > "$STAGE_ENV" <<ENVEOF
-# von create-bridge-lxc.sh erzeugt - enthaelt Geheimnisse, nicht weitergeben
+# generated by create-bridge-lxc.sh - contains secrets, do not share
 BRIDGE_HOST=0.0.0.0
 BRIDGE_PORT=8080
 WEBHOOK_TOKEN=$WEBHOOK_TOKEN
@@ -307,43 +307,43 @@ DRY_RUN=$DRY_RUN
 AMOUNT_STRICT=$AMOUNT_STRICT
 ENVEOF
   chmod 600 "$STAGE_ENV"
-  msg_ok ".env erstellt (Werte werden nicht angezeigt)."
+  msg_ok ".env created (values are not displayed)."
 fi
 
 # Sicherheits-Check: verwende niemals Exemplare mit Platzhaltern
-grep -q "^EBK_TOKEN=PENDING" "$STAGE_ENV" && die "Die .env enthaelt noch einen Platzhalter fuer EBK_TOKEN."
+grep -q "^EBK_TOKEN=PENDING" "$STAGE_ENV" && die "The .env still contains a placeholder for EBK_TOKEN."
 
 # ---------------------------------------------------------------------------
 # 2) LXC-Parameter
 # ---------------------------------------------------------------------------
 CTID="${CTID:-$(pvesh get /cluster/nextid 2>/dev/null || echo 100)}"
-CTID=$(ui_input "CTID (Container-ID)" "$CTID")
+CTID=$(ui_input "CTID (container ID)" "$CTID")
 CT_HOSTNAME="${CT_HOSTNAME:-$CT_HOSTNAME_DEFAULT}"
-CT_HOSTNAME=$(ui_input "Hostname des Containers" "$CT_HOSTNAME")
+CT_HOSTNAME=$(ui_input "Hostname of the container" "$CT_HOSTNAME")
 STORAGE="${STORAGE:-$STORAGE_DEFAULT}"
-STORAGE=$(ui_input "Storage fuer die Container-Festplatte" "$STORAGE")
+STORAGE=$(ui_input "Storage for the container disk" "$STORAGE")
 NET_BRIDGE="${NET_BRIDGE:-$BRIDGE_DEFAULT}"
-NET_BRIDGE=$(ui_input "Netzwerk-Bridge" "$NET_BRIDGE")
+NET_BRIDGE=$(ui_input "Network bridge" "$NET_BRIDGE")
 
 NET_DHCP="${NET_DHCP:-}"
 NET_IP="${NET_IP:-}"
 NET_GW="${NET_GW:-}"
 if [ -z "$NET_IP" ] && [ -z "$NET_DHCP" ]; then
-  if ui_confirm "IP-Adresse per DHCP beziehen?"; then
+  if ui_confirm "Obtain the IP address via DHCP?"; then
     NET_DHCP=1
   else
     HOST_GW=$(ip -4 route | awk '/default/{print $3; exit}')
-    NET_IP=$(ui_input "Statische IP mit Praefix (z. B. 192.168.1.60/24)" "")
+    NET_IP=$(ui_input "Static IP with prefix (e.g. 192.168.1.60/24)" "")
     NET_GW=$(ui_input "Gateway" "${HOST_GW}")
-    [ -n "$NET_IP" ] || die "Keine statische IP angegeben."
+    [ -n "$NET_IP" ] || die "No static IP provided."
   fi
 fi
 
 # Bestehende state.db?
 if [ -z "$STATE_DB_ARG" ]; then
-  if ui_confirm "Bestehende state.db uebernehmen (verhindert Doppelbuchungen bereits gebuchter Dokumente)?"; then
-    STATE_DB_ARG=$(ui_input "Pfad zur state.db auf diesem Host" "")
-    [ -f "$STATE_DB_ARG" ] || die "state.db nicht gefunden: $STATE_DB_ARG"
+  if ui_confirm "Import an existing state.db (prevents duplicate bookings of already booked documents)?"; then
+    STATE_DB_ARG=$(ui_input "Path to state.db on this host" "")
+    [ -f "$STATE_DB_ARG" ] || die "state.db not found: $STATE_DB_ARG"
   fi
 fi
 
@@ -353,13 +353,13 @@ fi
 pveam update >/dev/null 2>&1 || true
 TEMPLATE_FILE=$(pveam list local 2>/dev/null | grep -E "$TEMPLATE" | grep -oE '[^ ]*vztmpl/[^ ]*' | sort -V | tail -1)
 if [ -z "$TEMPLATE_FILE" ]; then
-  msg_info "Lade Template $TEMPLATE herunter..."
+  msg_info "Downloading template $TEMPLATE..."
   AVAIL=$(pveam available 2>/dev/null | grep -E "$TEMPLATE" | grep -oE '[^ ]*debian-12-standard[^ ]*' | sort -V | tail -1)
-  [ -n "$AVAIL" ] || die "Kein Debian-Template gefunden. Bitte manuell mit 'pveam download local <template>' laden."
-  pveam download local "$AVAIL" >/dev/null 2>&1 || die "Template-Download fehlgeschlagen."
+  [ -n "$AVAIL" ] || die "No Debian template found. Please download one manually with 'pveam download local <template>'."
+  pveam download local "$AVAIL" >/dev/null 2>&1 || die "Template download failed."
   TEMPLATE_FILE=$(pveam list local 2>/dev/null | grep -E "$TEMPLATE" | grep -oE '[^ ]*vztmpl/[^ ]*' | sort -V | tail -1)
 fi
-[ -n "$TEMPLATE_FILE" ] || die "Template konnte nicht ermittelt werden."
+[ -n "$TEMPLATE_FILE" ] || die "Could not determine the template."
 msg_ok "Template: $TEMPLATE_FILE"
 
 # ---------------------------------------------------------------------------
@@ -371,7 +371,7 @@ if [ -n "$NET_DHCP" ]; then
 else
   NET0="name=eth0,bridge=${NET_BRIDGE},ip=${NET_IP},gw=${NET_GW}"
 fi
-msg_info "Erstelle LXC $CTID ($CT_HOSTNAME, ${CT_CORES} Kern/e, ${CT_RAM} MB RAM, ${CT_DISK} GB)..."
+msg_info "Creating LXC $CTID ($CT_HOSTNAME, ${CT_CORES} core(s), ${CT_RAM} MB RAM, ${CT_DISK} GB)..."
 pct create "$CTID" "$TEMPLATE_FILE" \
   --hostname "$CT_HOSTNAME" \
   --cores "$CT_CORES" --memory "$CT_RAM" --swap 0 \
@@ -379,27 +379,27 @@ pct create "$CTID" "$TEMPLATE_FILE" \
   --net0 "$NET0" \
   --unprivileged 1 \
   --onboot 1 \
-  --start 1 >/dev/null || die "pct create fehlgeschlagen."
-msg_ok "LXC $CTID erstellt und gestartet."
+  --start 1 >/dev/null || die "pct create failed."
+msg_ok "LXC $CTID created and started."
 
-msg_info "Warte auf Netzwerk im Container..."
+msg_info "Waiting for container network..."
 CT_IP=""
 for i in $(seq 1 60); do
   CT_IP=$(pct exec "$CTID" -- sh -c 'ip -4 -o addr show dev eth0 2>/dev/null' | awk '{print $4}' | cut -d/ -f1 | head -1)
   [ -n "$CT_IP" ] && break
   sleep 2
 done
-[ -n "$CT_IP" ] || die "Container hat keine IP erhalten."
-msg_ok "Container-IP: $CT_IP"
+[ -n "$CT_IP" ] || die "Container did not get an IP address."
+msg_ok "Container IP: $CT_IP"
 
-msg_info "Installiere python3 im Container (mit Warteschleife auf Netzwerk)..."
+msg_info "Installing python3 in the container (waiting for network)..."
 APT_OK=""
 for i in $(seq 1 6); do
   if pct exec "$CTID" -- sh -c 'apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq python3 >/dev/null 2>&1'; then APT_OK=1; break; fi
-  msg_info "apt noch nicht bereit, warte..."; sleep 10
+  msg_info "apt not ready yet, waiting..."; sleep 10
 done
-[ -n "$APT_OK" ] || die "Installation von python3 im Container fehlgeschlagen."
-msg_ok "python3 im Container bereit."
+[ -n "$APT_OK" ] || die "python3 installation in the container failed."
+msg_ok "python3 ready in the container."
 
 # ---------------------------------------------------------------------------
 # 5) TLS-Zertifikat der ezBookkeeping-Instanz (falls https)
@@ -415,7 +415,7 @@ if grep -q "^EBK_URL=https" "$STAGE_ENV"; then
     RESOLVED=$(getent hosts "$EBK_HOST" 2>/dev/null | awk '{print $1; exit}')
     EBK_ADDR=$(ui_input "LAN-IP von ezBookkeeping (fuer Zertifikatsabholung/hosts-Eintrag)" "${RESOLVED:-}")
   fi
-  msg_info "Hole Server-Zertifikat von $EBK_ADDR:$EBK_PORT..."
+  msg_info "Fetching server certificate from $EBK_ADDR:$EBK_PORT..."
   if echo | openssl s_client -connect "$EBK_ADDR:$EBK_PORT" -servername "$EBK_HOST" 2>/dev/null \
        | openssl x509 -outform PEM > "$TMP/ebk-server.pem" 2>/dev/null && [ -s "$TMP/ebk-server.pem" ]; then
     SSL_ENV_LINE="Environment=SSL_CERT_FILE=$APP_DIR/ebk-server.pem"
@@ -426,24 +426,24 @@ if grep -q "^EBK_URL=https" "$STAGE_ENV"; then
        || printf '%s' "$SAN_TEXT" | grep -q ",DNS:$EBK_HOST\$" \
        || printf '%s' "$SAN_TEXT" | grep -q "DNS:$EBK_HOST\$" \
        || printf '%s' "$SAN_TEXT" | grep -q "IPAddress:$EBK_HOST"; then
-      msg_ok "Zertifikat passt zum Hostnamen ($EBK_HOST)."
+      msg_ok "Certificate matches the hostname ($EBK_HOST)."
     else
       DNS_SAN=$(printf '%s' "$SAN_TEXT" | grep -oE 'DNS:[^,]+' | head -1 | cut -d: -f2)
       if [ -n "$DNS_SAN" ]; then
-        if ui_confirm "Zertifikat deckt '$EBK_HOST' nicht ab, aber '$DNS_SAN'. Hostnamen-Zuordnung per /etc/hosts im Container vornehmen (empfohlen)?"; then
+        if ui_confirm "Certificate does not cover '$EBK_HOST', but '$DNS_SAN'. Add a hostname mapping via /etc/hosts in the container (recommended)?"; then
           NEW_EBK_URL=$(printf '%s' "$EBK_URL_LIVE" | sed "s#$EBK_HOST#$DNS_SAN#")
           sed -i "s#^EBK_URL=.*#EBK_URL=$NEW_EBK_URL#" "$STAGE_ENV"
           echo "$EBK_ADDR $DNS_SAN" > "$TMP/hosts-addition"
-          msg_ok "EBK_URL im Container wird $NEW_EBK_URL (mit /etc/hosts-Eintrag)."
+          msg_ok "EBK_URL in the container will be $NEW_EBK_URL (with /etc/hosts entry)."
         else
-          msg_info "Ohne Anpassung schlaegt die TLS-Pruefung des Dienstes vermutlich fehl."
+          msg_info "Without this change the TLS validation of the service will likely fail."
         fi
       else
-        msg_err "Zertifikat enthaelt keinen DNS-Namen im SAN - TLS-Pruefung des Dienstes wird fehlschlagen."
+        msg_err "Certificate contains no DNS name in its SAN - the TLS validation of the service will fail."
       fi
     fi
   else
-    msg_err "Zertifikat konnte nicht geholt werden (openssl). HTTPS-Verbindung des Dienstes pruefen!"
+    msg_err "Could not fetch the certificate (openssl). Check the HTTPS connection of the service!"
   fi
 fi
 
@@ -451,7 +451,7 @@ fi
 # 6) Dateien im Container ablegen
 # ---------------------------------------------------------------------------
 pct exec "$CTID" -- mkdir -p "$APP_DIR"
-msg_info "Uebertrage paperless_ebk_bridge.py..."
+msg_info "Transferring paperless_ebk_bridge.py..."
 cat > "$TMP/paperless_ebk_bridge.py" <<'BRIDGE_PY_EOF'
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
@@ -1173,31 +1173,31 @@ if __name__ == "__main__":
     sys.exit(main())
 BRIDGE_PY_EOF
 
-pct push "$CTID" "$TMP/paperless_ebk_bridge.py" "$APP_DIR/paperless_ebk_bridge.py" || die "Upload des Dienstes fehlgeschlagen."
+pct push "$CTID" "$TMP/paperless_ebk_bridge.py" "$APP_DIR/paperless_ebk_bridge.py" || die "Upload of the service failed."
 
-msg_info "Uebertrage .env (chmod 600)..."
-pct push "$CTID" "$STAGE_ENV" "$APP_DIR/.env" || die "Upload der .env fehlgeschlagen."
+msg_info "Transferring .env (chmod 600)..."
+pct push "$CTID" "$STAGE_ENV" "$APP_DIR/.env" || die "Upload of the .env failed."
 pct exec "$CTID" -- chmod 600 "$APP_DIR/.env"
 
 if [ -s "$TMP/ebk-server.pem" ]; then
   pct push "$CTID" "$TMP/ebk-server.pem" "$APP_DIR/ebk-server.pem" >/dev/null
 fi
 if [ -n "${STATE_DB_ARG:-}" ]; then
-  msg_info "Uebertrage bestehende state.db..."
-  pct push "$CTID" "$STATE_DB_ARG" "$APP_DIR/state.db" || die "Upload der state.db fehlgeschlagen."
+  msg_info "Transferring existing state.db..."
+  pct push "$CTID" "$STATE_DB_ARG" "$APP_DIR/state.db" || die "Upload of state.db failed."
 fi
 
 if [ -s "$TMP/hosts-addition" ]; then
   pct push "$CTID" "$TMP/hosts-addition" "$APP_DIR/hosts-addition.tmp" >/dev/null
   pct exec "$CTID" -- sh -c "cat '$APP_DIR/hosts-addition.tmp' >> /etc/hosts && rm -f '$APP_DIR/hosts-addition.tmp'" \
-    || die "/etc/hosts-Eintrag im Container fehlgeschlagen."
-  msg_ok "/etc/hosts-Eintrag im Container ergaenzt."
+    || die "Adding the /etc/hosts entry in the container failed."
+  msg_ok "/etc/hosts entry added in the container."
 fi
 
 # ---------------------------------------------------------------------------
 # 7) systemd-Dienst
 # ---------------------------------------------------------------------------
-msg_info "Installiere systemd-Dienst..."
+msg_info "Installing systemd service..."
 cat > "$TMP/$SERVICE_NAME.service" <<UNITEOF
 [Unit]
 Description=Paperless-ngx zu ezBookkeeping Bruecke
@@ -1214,36 +1214,36 @@ $SSL_ENV_LINE
 [Install]
 WantedBy=multi-user.target
 UNITEOF
-pct push "$CTID" "$TMP/$SERVICE_NAME.service" "/etc/systemd/system/$SERVICE_NAME.service" || die "Upload der Unit fehlgeschlagen."
+pct push "$CTID" "$TMP/$SERVICE_NAME.service" "/etc/systemd/system/$SERVICE_NAME.service" || die "Upload of the unit failed."
 pct exec "$CTID" -- systemctl daemon-reload
-pct exec "$CTID" -- systemctl enable --now "$SERVICE_NAME" >/dev/null 2>&1 || die "Dienst konnte nicht gestartet werden."
+pct exec "$CTID" -- systemctl enable --now "$SERVICE_NAME" >/dev/null 2>&1 || die "Service could not be started."
 
 # ---------------------------------------------------------------------------
 # 8) Health-Check und Zusammenfassung
 # ---------------------------------------------------------------------------
-msg_info "Warte auf /healthz auf http://$CT_IP:8080 ..."
+msg_info "Waiting for /healthz on http://$CT_IP:8080 ..."
 HEALTH=""; for i in $(seq 1 30); do
   HEALTH=$(curl -sm3 "http://$CT_IP:8080/healthz" 2>/dev/null || true)
   printf '%s' "$HEALTH" | grep -q '"ok"' && break
   sleep 2
 done
-printf '%s' "$HEALTH" | grep -q '"ok"' && msg_ok "/healthz meldet: $HEALTH" || msg_err "Dienst antwortet nicht auf /healthz - Log pruefen (siehe unten)."
+printf '%s' "$HEALTH" | grep -q '"ok"' && msg_ok "/healthz reports: $HEALTH" || msg_err "Service does not answer on /healthz - check the log (see below)."
 
 # ---------------------------------------------------------------------------
 # 8b) Automatischer Verbindungstest
 #     - Lesezugriff auf Paperless (API)
 #     - Testbuchung 0,01 EUR auf das Buchungskonto (optional automatisch loeschen)
 # ---------------------------------------------------------------------------
-if ui_confirm "Verbindungstest ausfuehren (Paperless-Lesezugriff + Testbuchung 0,01 EUR)?"; then
+if ui_confirm "Run connection test (Paperless read access + test booking of 0.01 EUR)?"; then
   KEEP_ARG="--keep"
-  if ui_confirm "Testbuchung nach dem Test automatisch wieder entfernen (empfohlen)?"; then
+  if ui_confirm "Remove the test booking automatically after the test (recommended)?"; then
     KEEP_ARG=""
   fi
   cat > "$TMP/connection-test.py" <<'CT_EOF'
 #!/usr/bin/env python3
-# Verbindungstest im Container: liest die Werte aus der .env (Pfad als Arg 1),
-# prueft Paperless-Lesezugriff, legt eine Testbuchung von 0,01 EUR auf dem
-# Buchungskonto an und loescht sie optional wieder (ohne --keep).
+# Connection test inside the container: reads the values from the .env (path
+# as arg 1), checks Paperless read access, creates a test booking of 0.01 EUR
+# on the booking account and optionally deletes it again (unless --keep).
 import sys, os, re, ssl, json, time, urllib.request, urllib.error
 
 envfile = sys.argv[1]
@@ -1282,7 +1282,7 @@ def call(method, url, headers=None, payload=None):
         except Exception:
             return e.code, {}
 
-# 1. Paperless-Lesezugriff
+# 1. Paperless read access
 try:
     st, body = call('GET', pp_url + '/api/documents/?page_size=1',
                     {'Authorization': 'Token ' + pp_tok})
@@ -1290,7 +1290,7 @@ try:
 except Exception:
     print('PAPERLESS_READ:0')
 
-# 2. Kategorie-ID der Standardkategorie ermitteln
+# 2. Resolve the default category ID
 cat_id = None
 st, body = call('GET', ebk_url + '/api/v1/transaction/categories/list.json',
                 {'Authorization': 'Bearer ' + ebk_tok, 'X-Timezone-Name': tz})
@@ -1309,7 +1309,7 @@ if st == 200:
 else:
     print('EBK_CATEGORY_ERROR:%d' % st)
 
-# 3. Testbuchung 0,01 EUR (1 Cent) auf das Buchungskonto
+# 3. Test booking of 0.01 EUR (1 cent) to the booking account
 if st == 200:
     now = int(time.time())
     try:
@@ -1318,7 +1318,7 @@ if st == 200:
         off = 0
     payload = {'type': 3, 'time': now, 'utcOffset': off,
                'sourceAccountId': acc, 'sourceAmount': 1,
-               'comment': 'Verbindungstest paperless-ebk-bridge'}
+               'comment': 'connection test paperless-ebk-bridge'}
     if cat_id:
         payload['categoryId'] = cat_id
     st2, body = call('POST', ebk_url + '/api/v1/transactions/add.json',
@@ -1337,27 +1337,27 @@ CT_EOF
   pct push "$CTID" "$TMP/connection-test.py" "$APP_DIR/connection-test.py" >/dev/null
   SSL_PRE=""
   [ -s "$TMP/ebk-server.pem" ] && SSL_PRE="SSL_CERT_FILE=$APP_DIR/ebk-server.pem "
-  msg_info "Fuehre Verbindungstest im Container aus..."
+  msg_info "Running connection test in the container..."
   CT_OUT=$(pct exec "$CTID" -- sh -c "$SSL_PRE python3 $APP_DIR/connection-test.py $APP_DIR/.env $KEEP_ARG" 2>&1 || true)
   PP_CODE=$(printf '%s\n' "$CT_OUT" | sed -n 's/^PAPERLESS_READ://p')
   EBK_TX=$(printf '%s\n' "$CT_OUT" | sed -n 's/^EBK_BOOKED://p')
   EBK_DEL=$(printf '%s\n' "$CT_OUT" | sed -n 's/^EBK_DELETED://p')
   if [ "$PP_CODE" = "200" ]; then
-    msg_ok "Paperless-Lesezugriff: OK"
+    msg_ok "Paperless read access: OK"
   else
-    msg_err "Paperless-Lesezugriff fehlgeschlagen (HTTP ${PP_CODE:-keine Antwort})."
+    msg_err "Paperless read access failed (HTTP ${PP_CODE:-no response})."
   fi
   if [ -n "$EBK_TX" ]; then
-    msg_ok "EBK-Testbuchung erstellt (0,01 EUR, Transaktions-ID $EBK_TX)."
+    msg_ok "EBK test booking created (0.01 EUR, transaction ID $EBK_TX)."
     if [ -z "$KEEP_ARG" ]; then
       if [ "$EBK_DEL" = "1" ]; then
-        msg_ok "Testbuchung wurde wieder entfernt."
+        msg_ok "Test booking removed again."
       else
-        msg_err "Testbuchung konnte nicht entfernt werden - bitte in ezBookkeeping manuell loeschen."
+        msg_err "Could not remove the test booking - please delete it manually in ezBookkeeping."
       fi
     fi
   else
-    msg_err "EBK-Testbuchung fehlgeschlagen. Ausgabe des Tests:"
+    msg_err "EBK test booking failed. Test output:"
     printf '%s\n' "$CT_OUT" | sed 's/^/    /'
   fi
 fi
@@ -1365,47 +1365,47 @@ fi
 DRY_NOW=$(pct exec "$CTID" -- sh -c "grep -m1 '^DRY_RUN=' $APP_DIR/.env | cut -d= -f2")
 echo
 echo "==============================================================="
-echo " $APP_NAME ist installiert (LXC $CTID, IP $CT_IP)"
+echo " $APP_NAME installed (LXC $CTID, IP $CT_IP)"
 echo "==============================================================="
-echo " DRY_RUN im Container: $DRY_NOW"
-echo " Logs anzeigen : pct exec $CTID -- journalctl -u $SERVICE_NAME -f"
+echo " DRY_RUN in the container: $DRY_NOW"
+echo " Show logs     : pct exec $CTID -- journalctl -u $SERVICE_NAME -f"
 echo ""
 echo "---------------------------------------------------------------"
-echo " Naechster Schritt: Workflow in Paperless-ngx anlegen"
+echo " Next step: create the workflow in Paperless-ngx"
 echo "---------------------------------------------------------------"
-echo " 1. Paperless-ngx oeffnen: Einstellungen > Workflows > Neu"
+echo " 1. Open Paperless-ngx: Settings > Workflows > New"
 echo " 2. Trigger : 'Document Added'"
-echo "    Filter   : Dokumenttyp 'Rechnung' (oder passendes Tag)"
-echo " 3. Aktion   : Webhook mit folgenden Werten:"
+echo "    Filter  : document type (e.g. 'Rechnung') or a matching tag"
+echo " 3. Action  : Webhook with the following values:"
 echo "      URL    : http://$CT_IP:8080/webhook/paperless"
 echo "      Body (JSON, Parameter):"
 echo '        {"event":"document_added","id":"{{ id }}","title":"{{ title }}","correspondent":"{{ correspondent }}","doc_url":"{{ doc_url }}"}'
-echo "      Header : X-Webhook-Token = Wert aus WEBHOOK_TOKEN in der .env"
-echo "               im Container (anzeigen mit):"
+echo "      Header : X-Webhook-Token = value of WEBHOOK_TOKEN from the .env"
+echo "               inside the container (show with):"
 echo "               pct exec $CTID -- grep ^WEBHOOK_TOKEN= $APP_DIR/.env"
-echo " 4. Workflow speichern. Der Webhook feuert fuer JEDES NEUE Dokument"
-echo "    mit dem gewaehlten Filter ('Document Added' feuert nicht fuer"
-echo "    bereits vorhandene Dokumente)."
-echo " 5. Test von Hand (bestehende Dokumente nachziehen):"
+echo " 4. Save the workflow. It fires for EVERY NEW document matching"
+echo "    the filter ('Document Added' does not fire for existing"
+echo "    documents)."
+echo " 5. Manual test (process existing documents):"
 echo "      curl -X POST http://$CT_IP:8080/webhook/paperless \\"
 echo "        -H 'Content-Type: application/json' \\"
-echo "        -H 'X-Webhook-Token: <WEBHOOK_TOKEN aus der .env>' \\"
-echo "        -d '{\"event\":\"document_added\",\"id\":\"<DOKUMENT-ID>\"}'"
-echo "    Dokument-IDs erhaelt man in Paperless ueber die Suche oder die"
-echo "    Dokument-URL (Zahl am Ende)."
-echo " 6. Danach im Container-Log beobachten:"
+echo "        -H 'X-Webhook-Token: <WEBHOOK_TOKEN from the .env>' \\"
+echo "        -d '{\"event\":\"document_added\",\"id\":\"<DOCUMENT-ID>\"}'"
+echo "    Document IDs can be found in Paperless via search or from the"
+echo "    document URL (the number at the end)."
+echo " 6. Watch the container log afterwards:"
 echo "      pct exec $CTID -- journalctl -u $SERVICE_NAME -f"
 echo "---------------------------------------------------------------"
 if [ "$DRY_NOW" != "false" ] 2>/dev/null; then
-  echo " Hinweis: Der Dienst startet im Dry-Run. Nach erfolgreichen"
-  echo " Probelaufen in der .env DRY_RUN=false setzen und neu starten:"
+  echo " Note: The service starts in dry-run mode. After successful test"
+  echo " runs set DRY_RUN=false in the .env and restart:"
   echo "   pct exec $CTID -- sed -i 's/^DRY_RUN=.*/DRY_RUN=false/' $APP_DIR/.env"
   echo "   pct exec $CTID -- systemctl restart $SERVICE_NAME"
 fi
 if [ -z "${STATE_DB_ARG:-}" ]; then
-  echo " Hinweis: Keine bestehende state.db uebernommen. Bereits in"
-  echo " ezBookkeeping gebuchte Dokumente wuerden erneut gebucht, wenn"
-  echo " der Workflow dafuer erneut feuert. Trigger 'Document Added'"
-  echo " verwenden oder state.db nachtragen."
+  echo " Note: No existing state.db was imported. Documents already"
+  echo " booked in ezBookkeeping would be booked again if the workflow"
+  echo " fires for them again. Use the trigger 'Document Added'"
+  echo " or import a state.db."
 fi
 echo "==============================================================="

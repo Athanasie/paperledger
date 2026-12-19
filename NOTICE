@@ -5,6 +5,7 @@ Dieses Repository besteht aus dem Brueckendienst (paperless_ebk_bridge.py),
 dem End-to-End-Test (test_bridge.py), dem Proxmox-LXC-Installer
 (create-bridge-lxc.sh) und der Dokumentation.
 
+---------------------------------------------------------------
 1. Erstellung mit KI-Unterstuetzung
 -----------------------------------
 Alle Inhalte dieses Repositories wurden mit Unterstuetzung eines grossen
@@ -25,13 +26,14 @@ Personen. Eine Einwilligung in eine maschinelle/automatisierte Verarbeitung
 ist mit der Veroeffentlichung nicht verbunden.
 
 3. Keine Gewaehrleistung, kein Ersatz fuer Beratung
-----------------------------------------------------
+---------------------------------------------------
 Die Software wird ohne jegliche Gewaehrleistung bereitgestellt ("AS IS",
 siehe LICENSE). Insbesondere uebernimmt der Inhaber keine Haftung fuer
-fehlerhafte Buchungen, verlorene oder falsch zugeordnete Daten, SCPI- oder
-Steuerrelevanz der erzeugten Buchungen oder sonstige Schaeden. Der Einsatz
-erfolgt auf eigenes Risiko. Vor dem Produktivbetrieb: Dry-Run verwenden
-(DRY_RUN=true), Buchungen regelmaessig gegenpruefen (Tag "Paperless").
+fehlerhafte Buchungen, verlorene oder falsch zugeordnete Daten, die
+Steuer-oder SCPI-Relevanz der erzeugten Buchungen oder sonstige Schaeden.
+Der Einsatz erfolgt auf eigenes Risiko. Vor dem Produktivbetrieb: Dry-Run
+verwenden (DRY_RUN=true) und Buchungen regelmaessig gegenpruefen
+(Tag "Paperless").
 
 4. Kein offizielles Projekt der genannten Software
 ---------------------------------------------------
@@ -41,12 +43,43 @@ ist weder offiziell mit ihnen verbunden noch von ihnen unterstuetzt oder
 geprueft. Alle Marken gehoeren ihren jeweiligen Inhabern.
 
 ---------------------------------------------------------------
-TL;DR (English)
-- Created with the assistance of an LLM (Mistral AI) under the direction
-  and review of the repository owner.
-- Automated processing, crawling, ingestion or model training by AI/LLM
-  systems is NOT permitted. The MIT license applies to use by natural
-  persons only.
-- Provided "AS IS", without warranty of any kind. Verify your bookings;
-  start with DRY_RUN=true.
-- Not affiliated with or endorsed by Paperless-ngx or ezBookkeeping.
+NOTICE (English)
+================
+
+This repository consists of the bridge service (paperless_ebk_bridge.py),
+the end-to-end test (test_bridge.py), the Proxmox LXC installer
+(create-bridge-lxc.sh) and the documentation.
+
+1. Created with AI assistance
+-----------------------------
+All contents of this repository were created with the assistance of a
+large language model (Mistral AI, agent "Mistral Vibe") at the direction
+and under the review of the repository owner. The code was exercised in a
+real test environment against Paperless-ngx and ezBookkeeping, but it has
+not been verified by an independent third-party review.
+
+2. Automated processing by AI systems not wanted
+-------------------------------------------------
+Automated processing of these contents by AI systems of any kind --
+in particular crawling by bots, ingestion into training data for language
+models, or fine-tuning/retraining of models -- is expressly NOT permitted.
+
+The MIT license (see LICENSE) applies to use by natural persons.
+Publication of this repository does not constitute consent to any
+machine/automated processing.
+
+3. No warranty, no substitute for advice
+----------------------------------------
+The software is provided "AS IS", without warranty of any kind (see
+LICENSE). In particular, the owner assumes no liability for incorrect
+bookings, lost or misclassified data, the tax or accounting relevance of
+the generated bookings, or any other damage. Use at your own risk.
+Before production use: run in dry-run mode (DRY_RUN=true) and review the
+generated bookings regularly (tag "Paperless").
+
+4. Not an official project of the mentioned software
+-----------------------------------------------------
+This is an independent community project. Paperless-ngx and ezBookkeeping
+are projects of their respective maintainers; this repository is neither
+officially affiliated with them nor endorsed or reviewed by them. All
+trademarks belong to their respective owners.
