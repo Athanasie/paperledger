@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + ALPHA notice - this project is in early testing
 # ---------------------------------------------------------------------------
-VERSION="0.0.4a"
+VERSION="0.0.4"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -3680,7 +3680,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.4a' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.4' > "$TMP/stage/VERSION"
 
 
 cat > "$TMP/stage/update" <<'UPDATE_EOF'
