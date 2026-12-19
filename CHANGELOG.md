@@ -19,6 +19,15 @@ and this project adheres to
 
 ### Changed
 
+- Setup page: the CATEGORY_MAP JSON textarea is gone. Instead the page
+  loads all correspondents from Paperless-ngx (new endpoint
+  /api/correspondents), lists them in a table and offers a category
+  dropdown per correspondent. Categories are auto-suggested by matching
+  the category name inside the correspondent name; existing manual rules
+  from the stored map are applied automatically when loading. The
+  CATEGORY_MAP is generated from the selection on save - correspondents
+  without a selection fall back to the default category. Users who
+  never load the table keep their stored map unchanged.
 - Setup page / activity log: the log no longer lists bookings read from
   ezBookkeeping (tagged transactions). It now shows the bridge service's
   own journal (journalctl -u paperledger): webhooks received, documents

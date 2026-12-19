@@ -22,6 +22,8 @@ Endpoints (JSON, session cookie unless noted):
   GET  /api/state          configured? bridge running? token expiry?
   POST /api/scan           optional /24 network scan for both services
   POST /api/check/paperless
+  POST /api/correspondents  correspondents from Paperless (for the
+                           per-correspondent category assignment)
   POST /api/check/ebk      returns accounts + expense sub-categories
   POST /api/save           write .env, enable+start bridge, health check
   POST /api/test           connection test incl. 0.01 EUR test booking
@@ -705,6 +707,45 @@ def do_check_paperless(url, token):
             "error": "Unexpected HTTP %d" % st}
 
 
+def do_correspondents():
+    """
+    Correspondents from Paperless-ngx. The setup page uses them for
+    the per-correspondent category assignment: categories are
+    auto-suggested by name and adjustable via dropdown - the
+    CATEGORY_MAP is generated from the selection, so nobody has to
+    write JSON anymore.
+    """
+    url = env_read("PAPERLESS_URL")
+    tok = env_read("PAPERLESS_TOKEN")
+    if not url or not tok:
+        return {"ok": False, "error": "not configured yet"}
+    url, notes = resolve_tls(url.rstrip("/"))
+    items = []
+    page = 1
+    while page <= 10:
+        st, body = call_api(
+            "GET", "%s/api/correspondents/?page=%d&page_size=200" % (url, page),
+            {"Authorization": "Token " + tok})
+        if st != 200:
+            if st in (401, 403):
+                return {"ok": False, "notes": notes,
+                        "error": "Token rejected (HTTP %d)" % st}
+            if st == 0:
+                return {"ok": False, "notes": notes,
+                        "error": "Unreachable: %s" % body.get("error", "")}
+            return {"ok": False, "notes": notes,
+                    "error": "Unexpected HTTP %d" % st}
+        for it in body.get("results") or []:
+            name = str(it.get("name", "")).strip()
+            if name:
+                items.append({"id": str(it.get("id", "")), "name": name})
+        if not body.get("next"):
+            break
+        page += 1
+    items.sort(key=lambda x: x["name"].lower())
+    return {"ok": True, "notes": notes, "items": items}
+
+
 def do_check_ebk(url, token):
     # Leere URL/Token (Seiten-Reload): gespeicherte Werte aus der .env
     # verwenden, damit die Dropdowns ohne erneute Eingabe gefuellt werden.
@@ -1137,8 +1178,14 @@ de: {
   no_cat: "-",
   acc_lbl: "Konto f\u00fcr Ausgaben (EBK_ACCOUNT_ID)",
   defcat_lbl: "Standardkategorie f\u00fcr nicht zugeordnete Absender",
-  catmap_lbl: "CATEGORY_MAP (JSON, Schl\u00fcsselw\u00f6rter &#8594; Kategorie)",
-  catmap_hint: "Schl\u00fcsselw\u00f6rter werden gegen Absender und Titel gepr\u00fcft (Gro\u00df-/Kleinschreibung egal). Kategorienamen m\u00fcssen Unterkategorien in ezBookkeeping sein - nur der reine Name (z. B. <code>Abonnements</code>), nicht der volle Pfad.",
+  cat_lbl: "Kategorie je Absender (statt CATEGORY_MAP-JSON)",
+  cat_load: "Absender aus Paperless-ngx laden",
+  cat_hint2: "Die Absender werden aus Paperless-ngx geladen; die Kategorie wird anhand des Namens automatisch vorgeschlagen und kann je Absender umgestellt werden. Absender ohne Auswahl erhalten die Standardkategorie. (Bestehende manuelle Regeln aus der gespeicherten Kategorie-Zuordnung werden beim Laden automatisch angewendet.)",
+  cat_std: "(Standardkategorie)",
+  cat_col_corr: "Absender",
+  cat_col_cat: "Kategorie",
+  cat_none: "Keine Absender in Paperless-ngx gefunden.",
+  cat_need: "Zuerst beide Verbindungen testen (Schritt 1), dann die Absender laden.",
   tag_lbl: "Tag f\u00fcr automatische Buchungen",
   reqtype_lbl: "Erforderlicher Dokumenttyp (optional)",
   tz_lbl: "Zeitzone",
@@ -1237,8 +1284,14 @@ en: {
   no_cat: "-",
   acc_lbl: "Account for expenses (EBK_ACCOUNT_ID)",
   defcat_lbl: "Default category for unmatched senders",
-  catmap_lbl: "CATEGORY_MAP (JSON, keywords &#8594; category)",
-  catmap_hint: "Keywords are matched against correspondent and title (case-insensitive). Category names must be sub-categories in ezBookkeeping - the plain name only (e.g. <code>Subscriptions</code>), not the full path.",
+  cat_lbl: "Category per correspondent (instead of the CATEGORY_MAP JSON)",
+  cat_load: "Load correspondents from Paperless-ngx",
+  cat_hint2: "The correspondents are loaded from Paperless-ngx; the category is suggested automatically by name and can be changed per correspondent. Correspondents without a selection get the default category. (Existing manual rules from the stored category map are applied automatically when loading.)",
+  cat_std: "(default category)",
+  cat_col_corr: "Correspondent",
+  cat_col_cat: "Category",
+  cat_none: "No correspondents found in Paperless-ngx.",
+  cat_need: "Test both connections first (step 1), then load the correspondents.",
   tag_lbl: "Tag for automatic bookings",
   reqtype_lbl: "Required document type (optional)",
   tz_lbl: "Timezone",
@@ -1453,9 +1506,10 @@ function render(){
    '<div class="row"><div><label>' + t("acc_lbl") + '</label><select id="acc"></select></div>' +
    '<div><label>' + t("defcat_lbl") + '</label><select id="defcat"></select></div></div>' +
    '<div class="hint">' + t("cat_hint") + '</div>' +
-   '<label>' + t("catmap_lbl") + '</label>' +
-   '<textarea id="catmap">[{"category": "Abonnements", "match": ["twitch", "gift sub"]}]</textarea>' +
-   '<div class="hint">' + t("catmap_hint") + '</div>' +
+   '<label>' + t("cat_lbl") + '</label>' +
+   '<button class="sec" id="catLoad">' + t("cat_load") + '</button>' +
+   '<div id="catRows" class="status"></div>' +
+   '<div class="hint">' + t("cat_hint2") + '</div>' +
    '<div class="row"><div><label>' + t("tag_lbl") + '</label><input type="text" id="tag" value="Paperless"></div>' +
    '<div><label>' + t("reqtype_lbl") + '</label><input type="text" id="reqtype" placeholder="Rechnung"></div>' +
    '<div><label>' + t("tz_lbl") + '</label><input type="text" id="tz" value="Europe/Berlin"></div></div>' +
@@ -1505,6 +1559,7 @@ function render(){
   document.getElementById("scan").onclick = scanNet;
   document.getElementById("ppTest").onclick = testPp;
   document.getElementById("ebkTest").onclick = testEbk;
+  document.getElementById("catLoad").onclick = loadCorrespondents;
   document.getElementById("wgen").onclick = genTok;
   document.getElementById("save").onclick = save;
   document.getElementById("ctest").onclick = ctest;
@@ -1524,7 +1579,7 @@ function render(){
   }
   renderExpiry();
   updateSummary();
-  ["ppUrl","ppTok","ebkUrl","ebkTok","tokExp","acc","defcat","catmap","tag","reqtype","tz","wtok","dry","strict"]
+  ["ppUrl","ppTok","ebkUrl","ebkTok","tokExp","acc","defcat","tag","reqtype","tz","wtok","dry","strict"]
     .forEach(id => { const el = document.getElementById(id); if (el) el.onchange = updateSummary; });
   const te = document.getElementById("tokExp");
   if (te) te.oninput = renderExpiry;
@@ -1625,6 +1680,7 @@ async function testEbk(){
     const misc = data.categories.find(c =>
       (c.name || "").trim().toLowerCase() === "verschiedenes > andere ausgaben");
     if (misc) defcat.value = misc.id;
+    if (data.correspondents) renderCatRows();
     st.className = "status ok";
     st.textContent = tf("ebk_ok", {a: data.accounts.length, c: data.categories.length}) +
       (r.notes && r.notes.length ? " " + r.notes.join(" ") : "");
@@ -1635,6 +1691,84 @@ async function testEbk(){
   }
   updateSummary();
 }
+async function loadCorrespondents(){
+  const out = document.getElementById("catRows");
+  if (!(data.categories || []).length){
+    out.className = "status"; out.textContent = t("cat_need"); return;
+  }
+  out.className = "status"; out.textContent = t("testing");
+  try {
+    const r = await api("/api/correspondents", {});
+    if (!r.ok){ out.className = "status err"; out.textContent = r.error || ""; return; }
+    data.correspondents = r.items || [];
+    if (!data.correspondents.length){ out.className = "status"; out.textContent = t("cat_none"); return; }
+    renderCatRows();
+  } catch (e) { out.className = "status err"; out.textContent = String(e); }
+}
+
+function suggestCat(corrName){
+  // Heuristik: Kategoriename im Absendernamen (laengster Treffer gewinnt)
+  const n = corrName.toLowerCase();
+  let best = "", bestLen = 0;
+  for (const c of data.categories || []){
+    const b = (c.bare || "").trim().toLowerCase();
+    if (b && n.includes(b) && b.length > bestLen){ best = String(c.id); bestLen = b.length; }
+  }
+  return best;
+}
+
+function renderCatRows(){
+  const out = document.getElementById("catRows");
+  if (!out || !data.correspondents) return;
+  data.catAssign = {};
+  let html = '<table class="log"><tr><th>' + t("cat_col_corr") + '</th><th>' + t("cat_col_cat") + '</th></tr>';
+  data.correspondents.forEach((c, i) => {
+    let sel = suggestCat(c.name);
+    for (const rule of data.savedCatMap || []){
+      if ((rule.match || []).some(m => c.name.toLowerCase().includes(String(m).toLowerCase()))){
+        const cat = (data.categories || []).find(x => x.bare === rule.category);
+        if (cat){ sel = String(cat.id); break; }
+      }
+    }
+    data.catAssign[c.name] = sel;
+    html += '<tr><td>' + esc(c.name) + '</td><td>' +
+      '<select class="catSel" data-idx="' + i + '">' +
+      "<option value=''>" + esc(t("cat_std")) + "</option>" +
+      (data.categories || []).map(x =>
+        "<option value='" + esc(String(x.id)) + "'"
+        + (String(x.id) === String(sel) ? " selected" : "")
+        + ">" + esc(x.name) + "</option>").join("") +
+      '</select></td></tr>';
+  });
+  html += '</table>';
+  out.className = "status";
+  out.innerHTML = html;
+  out.querySelectorAll("select.catSel").forEach(s => {
+    s.onchange = function(){
+      data.catAssign[data.correspondents[+this.dataset.idx].name] = this.value;
+      updateSummary();
+    };
+  });
+  updateSummary();
+}
+
+function buildCatMap(){
+  // Kategorie-Zuordnung aus der Tabelle; solange keine Absender
+  // geladen sind, bleibt die gespeicherte CATEGORY_MAP unveraendert.
+  if (!data.correspondents){
+    return (data.savedCatMap && data.savedCatMap.length)
+      ? JSON.stringify(data.savedCatMap) : "[]";
+  }
+  const rules = [];
+  for (const corr of data.correspondents){
+    const id = data.catAssign[corr.name];
+    if (!id) continue;
+    const cat = (data.categories || []).find(x => String(x.id) === String(id));
+    if (cat) rules.push({category: cat.bare, match: [corr.name]});
+  }
+  return JSON.stringify(rules);
+}
+
 
 function genTok(){
   const a = new Uint8Array(32);
@@ -1656,7 +1790,7 @@ function cfg(){
     // nicht den vollen Pfad aus der Anzeige
     default_category: ((data.categories || []).find(c =>
       String(c.id) === String(document.getElementById("defcat").value)) || {}).bare || "",
-    category_map: document.getElementById("catmap").value.trim() || "[]",
+    category_map: buildCatMap(),
     tag_name: document.getElementById("tag").value.trim() || "Paperless",
     required_document_type: document.getElementById("reqtype").value.trim(),
     timezone: document.getElementById("tz").value.trim() || "Europe/Berlin",
@@ -1800,7 +1934,7 @@ function prefillForm(){
   document.getElementById("tag").value = c.tag_name || "Paperless";
   document.getElementById("reqtype").value = c.required_document_type || "";
   document.getElementById("tz").value = c.timezone || "Europe/Berlin";
-  document.getElementById("catmap").value = c.category_map || "[]";
+  try { data.savedCatMap = JSON.parse(c.category_map || "[]"); } catch (e) { data.savedCatMap = []; }
   if (data.state.dry_run !== null && data.state.dry_run !== undefined)
     document.getElementById("dry").checked = !!data.state.dry_run;
   if (c.amount_strict !== undefined) document.getElementById("strict").checked = !!c.amount_strict;
@@ -2015,6 +2149,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, do_scan(subnet))
         elif self.path == "/api/check/paperless":
             self._json(200, do_check_paperless(payload.get("url", ""), payload.get("token", "")))
+        elif self.path == "/api/correspondents":
+            self._json(200, do_correspondents())
         elif self.path == "/api/check/ebk":
             self._json(200, do_check_ebk(payload.get("url", ""), payload.get("token", "")))
         elif self.path == "/api/save":
