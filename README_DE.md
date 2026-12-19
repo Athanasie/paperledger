@@ -165,9 +165,9 @@ alles vollständig automatisch:
 
 - der Installer fragt nur die LXC-Details ab (ID, Storage, Netzwerk); die
   gesamte Dienstkonfiguration erfolgt danach auf einer login-geschützten
-  Einrichtungsseite unter `http(s)://<LXC-IP>:8081` — E-Mail-Adresse und
-  Passwort für das Login werden bei der Installation gewählt, das Passwort
-  liegt nur als PBKDF2-Hash im Container (Änderung später mit
+  Einrichtungsseite unter `http(s)://<LXC-IP>:8081` — das Login
+  (E-Mail-Adresse + Passwort) wird beim **Erstaufruf** der Seite angelegt
+  und liegt nur als PBKDF2-Hash im Container (Änderung später mit
   `setup_server.py --set-login`)
 - die Einrichtungsseite kann per HTTPS ausgeliefert werden: bei der
   Installation wählen zwischen einem automatisch erzeugten selbstsignierten

@@ -7,13 +7,16 @@ Serves a single setup page and a small JSON API that validates the user
 input against Paperless-ngx and ezBookkeeping, writes the .env, starts the
 bridge service and runs a connection test. Python standard library only.
 
-The page requires a login (e-mail + password). The credentials are stored
-only as a PBKDF2 hash in setup.auth, created by the installer or with
+The page requires a login (e-mail + password). On the first visit (no
+credentials yet) the page offers to create the account; afterwards it is
+stored only as a PBKDF2 hash in setup.auth. It can be replaced with
   python3 setup_server.py --set-login
 A successful login creates a server-side session (HttpOnly cookie).
 Failed attempts are rate limited (5 tries, then 15 minutes lockout).
 
-Endpoints (JSON, guarded by the session cookie):
+Endpoints (JSON, session cookie unless noted):
+  GET  /api/authmode       public: does an account exist?
+  POST /api/firstuser      first run only: create the account
   POST /api/login          e-mail + password -> session cookie
   POST /api/logout         invalidate the session
   GET  /api/state          configured? bridge running? token expiry?
@@ -164,6 +167,17 @@ def read_password():
     return os.environ.get("SETUP_PASS") or ""
 
 
+def write_auth(email, password):
+    """Store login credentials (PBKDF2) in setup.auth."""
+    salt = secrets.token_hex(16)
+    rec = {"email": email, "salt": salt,
+           "hash": hash_password(password, salt),
+           "iterations": PBKDF2_ITERATIONS}
+    with open(AUTH_PATH, "w", encoding="utf-8") as fh:
+        json.dump(rec, fh)
+    os.chmod(AUTH_PATH, 0o600)
+
+
 def cmd_set_login():
     """Create or replace the login credentials (setup.auth)."""
     import getpass
@@ -189,13 +203,7 @@ def cmd_set_login():
     if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
         print("Invalid e-mail address.")
         return 1
-    salt = secrets.token_hex(16)
-    rec = {"email": email, "salt": salt,
-           "hash": hash_password(password, salt),
-           "iterations": PBKDF2_ITERATIONS}
-    with open(AUTH_PATH, "w", encoding="utf-8") as fh:
-        json.dump(rec, fh)
-    os.chmod(AUTH_PATH, 0o600)
+    write_auth(email, password)
     print("Login credentials written to %s" % AUTH_PATH)
     return 0
 
@@ -869,7 +877,11 @@ de: {
   password: "Passwort",
   login_btn: "Anmelden",
   login_wrong: "E-Mail oder Passwort ist falsch.",
-  login_hint: "E-Mail-Adresse und Passwort wurden bei der Installation festgelegt. Nach 5 fehlgeschlagenen Versuchen sperrt die Anmeldung f\u00fcr 15 Minuten.",
+  login_hint: "Melde dich mit deiner E-Mail-Adresse und deinem Passwort an. Nach 5 fehlgeschlagenen Versuchen sperrt die Anmeldung f\u00fcr 15 Minuten.",
+  create_title: "Konto erstellen (Erstaufruf)",
+  create_hint: "Dies ist der erste Aufruf der Einrichtungsseite. Lege hier das Login-Konto an (E-Mail-Adresse + Passwort). Das Passwort wird nur als Hash im Container gespeichert; ein zweiter Faktor ist f\u00fcr eine sp\u00e4tere Version geplant.",
+  pw_repeat: "Passwort wiederholen",
+  create_btn: "Konto anlegen",
   logout: "Abmelden",
   steps: ["Dienste", "Buchung", "Speichern", "Test &amp; Arbeitsablauf"],
   scan_btn: "Netzwerk durchsuchen (optional)",
@@ -955,7 +967,11 @@ en: {
   password: "Password",
   login_btn: "Log in",
   login_wrong: "E-mail or password is wrong.",
-  login_hint: "Use the e-mail address and password chosen during the installation. After 5 failed attempts the login locks for 15 minutes.",
+  login_hint: "Log in with your e-mail address and password. After 5 failed attempts the login locks for 15 minutes.",
+  create_title: "Create account (first run)",
+  create_hint: "This is the first visit of the setup page. Create the login account here (e-mail address + password). The password is stored only as a hash inside the container; two-factor authentication is planned for a later version.",
+  pw_repeat: "Repeat password",
+  create_btn: "Create account",
   logout: "Log out",
   steps: ["Services", "Booking", "Save", "Test &amp; workflow"],
   scan_btn: "Scan network (optional)",
@@ -1073,7 +1089,7 @@ document.getElementById("settingsBtn").onclick = () => {
 document.getElementById("selLang").onchange = function(){
   localStorage.setItem("pl_lang", this.value); LANG = this.value;
   applyI18n();
-  if (data.logged) render(); else showLogin("");
+  init();
 };
 document.getElementById("selTheme").onchange = function(){
   localStorage.setItem("pl_theme", this.value); applyTheme();
@@ -1106,6 +1122,32 @@ function showLogin(errMsg){
     else { showLogin(t("login_wrong")); }
   };
   document.getElementById("lemail").focus();
+}
+
+function showCreateAccount(errMsg){
+  app.innerHTML =
+  '<div class="card"><h2>' + t("create_title") + '</h2>' +
+  (errMsg ? '<div class="status err">' + esc(errMsg) + '</div>' : '') +
+  '<label>' + t("email") + '</label>' +
+  '<input type="text" id="cemail" autocomplete="username">' +
+  '<label>' + t("password") + '</label>' +
+  '<input type="password" id="cpass" autocomplete="new-password">' +
+  '<label>' + t("pw_repeat") + '</label>' +
+  '<input type="password" id="cpass2" autocomplete="new-password">' +
+  '<button id="cgo">' + t("create_btn") + '</button>' +
+  '<div class="hint">' + t("create_hint") + '</div></div>';
+  document.getElementById("cgo").onclick = async () => {
+    const res = await fetch("/api/firstuser", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({email: document.getElementById("cemail").value.trim(),
+                            password: document.getElementById("cpass").value,
+                            password2: document.getElementById("cpass2").value})
+    });
+    if (res.status === 200) { data.logged = true; init(); }
+    else { showCreateAccount((await res.json()).error); }
+  };
+  document.getElementById("cemail").focus();
 }
 
 async function logout(){
@@ -1427,6 +1469,9 @@ document.getElementById("selTheme").value = localStorage.getItem("pl_theme") || 
 document.getElementById("warnDays").value = warnDays();
 
 async function init(){
+  let mode = {account: true};
+  try { mode = await (await fetch("/api/authmode")).json(); } catch (e) {}
+  if (!mode.account) { showCreateAccount(""); return; }
   try {
     data.state = await api("/api/state");
     data.logged = true;
@@ -1484,6 +1529,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif self.path == "/api/authmode":
+            # public: tells the page whether to show the first-run account
+            # creation or the login form
+            self._json(200, {"account": load_auth() is not None})
         elif self.path == "/api/state":
             if not self._authed():
                 self._json(401, {"error": "not logged in"})
@@ -1499,6 +1548,39 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not found"})
 
     def do_POST(self):
+        if self.path == "/api/firstuser":
+            # first run: create the login account; only possible while no
+            # account exists (fail-closed afterwards)
+            if load_auth() is not None:
+                self._json(409, {"error": "An account already exists."})
+                return
+            payload = self._body()
+            email = norm_email(payload.get("email", ""))
+            password = payload.get("password", "")
+            if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+                self._json(400, {"error": "Please enter a valid e-mail address."})
+                return
+            if len(password) < 8:
+                self._json(400, {"error": "Password too short (min. 8 characters)."})
+                return
+            if password != payload.get("password2", ""):
+                self._json(400, {"error": "Passwords do not match."})
+                return
+            write_auth(email, password)
+            LOG("Setup login account created (first run)")
+            tok = create_session()
+            body = json.dumps({"ok": True}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            cookie = "%s=%s; HttpOnly; SameSite=Lax; Path=/" % (SESSION_COOKIE, tok)
+            if TLS_ON:
+                cookie += "; Secure"
+            self.send_header("Set-Cookie", cookie)
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/api/login":
             ip = self.client_address[0]
             left = fail_lockout_left(ip)
@@ -1569,9 +1651,8 @@ def main():
         sys.exit(cmd_set_login())
     global TLS_ON
     if load_auth() is None:
-        LOG("No login credentials found (%s)." % AUTH_PATH)
-        LOG("Create them first: python3 setup_server.py --set-login")
-        sys.exit(1)
+        LOG("No login account yet (%s missing)." % AUTH_PATH)
+        LOG("The setup page will offer to create the account on first visit.")
     host = os.environ.get("SETUP_HOST", "0.0.0.0")
     cert = os.environ.get("SETUP_TLS_CERT") or ""
     key = os.environ.get("SETUP_TLS_KEY") or ""

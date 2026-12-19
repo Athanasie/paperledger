@@ -17,11 +17,11 @@
 #      bash paperledger-installer.sh --env-file .env --state-db state.db
 #
 #  Default flow (no --env-file): the installer sets up the container and
-#  starts a login-protected setup web page (e-mail + password, chosen
-#  during installation; the password is stored only as a PBKDF2 hash).
-#  HTTPS is optional: provide a certificate + key from this host, or leave
-#  the page on HTTP behind your own reverse proxy (e.g. Nginx Proxy
-#  Manager).
+#  starts a login-protected setup web page. The login (e-mail + password)
+#  is created on the first visit of the page and stored only as a PBKDF2
+#  hash. HTTPS is optional: choose a self-signed certificate generated
+#  automatically, the certificate of the Proxmox host, or plain HTTP
+#  behind your own reverse proxy (e.g. Nginx Proxy Manager).
 #      http(s)://<LXC-IP>:8081
 #  All URLs, API tokens and booking options are entered there, validated
 #  live against both services, and saved to the .env inside the container.
@@ -141,15 +141,6 @@ ui_confirm(){ # $1=text -> 0=yes 1=no
   local a=""; printf '%s [y/N]: ' "$1" >&2; IFS= read -r a
   case "$a" in j|J|y|Y) return 0 ;; *) return 1 ;; esac
 }
-ui_password(){ # $1=text -> value on stdout (hidden input)
-  local v=""
-  if [ "$HAS_WHIP" = 1 ]; then
-    v=$(whiptail --backtitle "$APP_NAME installer" --passwordbox "$1" 12 76 3>&1 1>&2 2>&3) || abort
-  else
-    printf '%s' "$1" >&2; IFS= read -rs v; echo >&2
-  fi
-  printf '%s' "$v"
-}
 ui_menu(){ # $1=title $2=description, then options -> chosen index on stdout
   local title="$1"; shift
   local desc="$1"; shift
@@ -244,29 +235,12 @@ if [ -z "$NET_IP" ] && [ -z "$NET_DHCP" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 2b) Setup page login + optional TLS certificate (web mode only)
+# 2b) Setup page TLS certificate (web mode only; the login itself is
+#     created on the first visit of the setup page)
 # ---------------------------------------------------------------------------
 SETUP_SCHEME="http"
 SETUP_UNIT_TLS=""
 if [ "$WEB_MODE" = 1 ]; then
-  SETUP_EMAIL=""
-  while [ -z "$SETUP_EMAIL" ]; do
-    SETUP_EMAIL=$(ui_input "E-mail address for the setup page login" "")
-    if ! printf '%s' "$SETUP_EMAIL" | grep -qE '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$'; then
-      msg_err "Please enter a valid e-mail address."
-      SETUP_EMAIL=""
-    fi
-  done
-  SETUP_PASS=""
-  while [ ${#SETUP_PASS} -lt 8 ]; do
-    SETUP_PASS=$(ui_password "Password for the setup page login (min. 8 characters)")
-    if [ ${#SETUP_PASS} -lt 8 ]; then
-      msg_err "Password too short (min. 8 characters)."
-    fi
-  done
-  SETUP_PASS2=$(ui_password "Repeat the password")
-  [ "$SETUP_PASS" = "$SETUP_PASS2" ] || die "Passwords do not match."
-
   TLS_CHOICE=$(ui_menu "Setup page (TLS)" "How should the setup web page be served?" \
     "HTTPS with an automatically generated self-signed certificate (recommended in the LAN)" \
     "HTTPS with the certificate of this Proxmox host (/etc/pve/local/pve-ssl.pem)" \
@@ -1086,13 +1060,16 @@ Serves a single setup page and a small JSON API that validates the user
 input against Paperless-ngx and ezBookkeeping, writes the .env, starts the
 bridge service and runs a connection test. Python standard library only.
 
-The page requires a login (e-mail + password). The credentials are stored
-only as a PBKDF2 hash in setup.auth, created by the installer or with
+The page requires a login (e-mail + password). On the first visit (no
+credentials yet) the page offers to create the account; afterwards it is
+stored only as a PBKDF2 hash in setup.auth. It can be replaced with
   python3 setup_server.py --set-login
 A successful login creates a server-side session (HttpOnly cookie).
 Failed attempts are rate limited (5 tries, then 15 minutes lockout).
 
-Endpoints (JSON, guarded by the session cookie):
+Endpoints (JSON, session cookie unless noted):
+  GET  /api/authmode       public: does an account exist?
+  POST /api/firstuser      first run only: create the account
   POST /api/login          e-mail + password -> session cookie
   POST /api/logout         invalidate the session
   GET  /api/state          configured? bridge running? token expiry?
@@ -1243,6 +1220,17 @@ def read_password():
     return os.environ.get("SETUP_PASS") or ""
 
 
+def write_auth(email, password):
+    """Store login credentials (PBKDF2) in setup.auth."""
+    salt = secrets.token_hex(16)
+    rec = {"email": email, "salt": salt,
+           "hash": hash_password(password, salt),
+           "iterations": PBKDF2_ITERATIONS}
+    with open(AUTH_PATH, "w", encoding="utf-8") as fh:
+        json.dump(rec, fh)
+    os.chmod(AUTH_PATH, 0o600)
+
+
 def cmd_set_login():
     """Create or replace the login credentials (setup.auth)."""
     import getpass
@@ -1268,13 +1256,7 @@ def cmd_set_login():
     if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
         print("Invalid e-mail address.")
         return 1
-    salt = secrets.token_hex(16)
-    rec = {"email": email, "salt": salt,
-           "hash": hash_password(password, salt),
-           "iterations": PBKDF2_ITERATIONS}
-    with open(AUTH_PATH, "w", encoding="utf-8") as fh:
-        json.dump(rec, fh)
-    os.chmod(AUTH_PATH, 0o600)
+    write_auth(email, password)
     print("Login credentials written to %s" % AUTH_PATH)
     return 0
 
@@ -1948,7 +1930,11 @@ de: {
   password: "Passwort",
   login_btn: "Anmelden",
   login_wrong: "E-Mail oder Passwort ist falsch.",
-  login_hint: "E-Mail-Adresse und Passwort wurden bei der Installation festgelegt. Nach 5 fehlgeschlagenen Versuchen sperrt die Anmeldung f\u00fcr 15 Minuten.",
+  login_hint: "Melde dich mit deiner E-Mail-Adresse und deinem Passwort an. Nach 5 fehlgeschlagenen Versuchen sperrt die Anmeldung f\u00fcr 15 Minuten.",
+  create_title: "Konto erstellen (Erstaufruf)",
+  create_hint: "Dies ist der erste Aufruf der Einrichtungsseite. Lege hier das Login-Konto an (E-Mail-Adresse + Passwort). Das Passwort wird nur als Hash im Container gespeichert; ein zweiter Faktor ist f\u00fcr eine sp\u00e4tere Version geplant.",
+  pw_repeat: "Passwort wiederholen",
+  create_btn: "Konto anlegen",
   logout: "Abmelden",
   steps: ["Dienste", "Buchung", "Speichern", "Test &amp; Arbeitsablauf"],
   scan_btn: "Netzwerk durchsuchen (optional)",
@@ -2034,7 +2020,11 @@ en: {
   password: "Password",
   login_btn: "Log in",
   login_wrong: "E-mail or password is wrong.",
-  login_hint: "Use the e-mail address and password chosen during the installation. After 5 failed attempts the login locks for 15 minutes.",
+  login_hint: "Log in with your e-mail address and password. After 5 failed attempts the login locks for 15 minutes.",
+  create_title: "Create account (first run)",
+  create_hint: "This is the first visit of the setup page. Create the login account here (e-mail address + password). The password is stored only as a hash inside the container; two-factor authentication is planned for a later version.",
+  pw_repeat: "Repeat password",
+  create_btn: "Create account",
   logout: "Log out",
   steps: ["Services", "Booking", "Save", "Test &amp; workflow"],
   scan_btn: "Scan network (optional)",
@@ -2152,7 +2142,7 @@ document.getElementById("settingsBtn").onclick = () => {
 document.getElementById("selLang").onchange = function(){
   localStorage.setItem("pl_lang", this.value); LANG = this.value;
   applyI18n();
-  if (data.logged) render(); else showLogin("");
+  init();
 };
 document.getElementById("selTheme").onchange = function(){
   localStorage.setItem("pl_theme", this.value); applyTheme();
@@ -2185,6 +2175,32 @@ function showLogin(errMsg){
     else { showLogin(t("login_wrong")); }
   };
   document.getElementById("lemail").focus();
+}
+
+function showCreateAccount(errMsg){
+  app.innerHTML =
+  '<div class="card"><h2>' + t("create_title") + '</h2>' +
+  (errMsg ? '<div class="status err">' + esc(errMsg) + '</div>' : '') +
+  '<label>' + t("email") + '</label>' +
+  '<input type="text" id="cemail" autocomplete="username">' +
+  '<label>' + t("password") + '</label>' +
+  '<input type="password" id="cpass" autocomplete="new-password">' +
+  '<label>' + t("pw_repeat") + '</label>' +
+  '<input type="password" id="cpass2" autocomplete="new-password">' +
+  '<button id="cgo">' + t("create_btn") + '</button>' +
+  '<div class="hint">' + t("create_hint") + '</div></div>';
+  document.getElementById("cgo").onclick = async () => {
+    const res = await fetch("/api/firstuser", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({email: document.getElementById("cemail").value.trim(),
+                            password: document.getElementById("cpass").value,
+                            password2: document.getElementById("cpass2").value})
+    });
+    if (res.status === 200) { data.logged = true; init(); }
+    else { showCreateAccount((await res.json()).error); }
+  };
+  document.getElementById("cemail").focus();
 }
 
 async function logout(){
@@ -2506,6 +2522,9 @@ document.getElementById("selTheme").value = localStorage.getItem("pl_theme") || 
 document.getElementById("warnDays").value = warnDays();
 
 async function init(){
+  let mode = {account: true};
+  try { mode = await (await fetch("/api/authmode")).json(); } catch (e) {}
+  if (!mode.account) { showCreateAccount(""); return; }
   try {
     data.state = await api("/api/state");
     data.logged = true;
@@ -2563,6 +2582,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif self.path == "/api/authmode":
+            # public: tells the page whether to show the first-run account
+            # creation or the login form
+            self._json(200, {"account": load_auth() is not None})
         elif self.path == "/api/state":
             if not self._authed():
                 self._json(401, {"error": "not logged in"})
@@ -2578,6 +2601,39 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not found"})
 
     def do_POST(self):
+        if self.path == "/api/firstuser":
+            # first run: create the login account; only possible while no
+            # account exists (fail-closed afterwards)
+            if load_auth() is not None:
+                self._json(409, {"error": "An account already exists."})
+                return
+            payload = self._body()
+            email = norm_email(payload.get("email", ""))
+            password = payload.get("password", "")
+            if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+                self._json(400, {"error": "Please enter a valid e-mail address."})
+                return
+            if len(password) < 8:
+                self._json(400, {"error": "Password too short (min. 8 characters)."})
+                return
+            if password != payload.get("password2", ""):
+                self._json(400, {"error": "Passwords do not match."})
+                return
+            write_auth(email, password)
+            LOG("Setup login account created (first run)")
+            tok = create_session()
+            body = json.dumps({"ok": True}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            cookie = "%s=%s; HttpOnly; SameSite=Lax; Path=/" % (SESSION_COOKIE, tok)
+            if TLS_ON:
+                cookie += "; Secure"
+            self.send_header("Set-Cookie", cookie)
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/api/login":
             ip = self.client_address[0]
             left = fail_lockout_left(ip)
@@ -2648,9 +2704,8 @@ def main():
         sys.exit(cmd_set_login())
     global TLS_ON
     if load_auth() is None:
-        LOG("No login credentials found (%s)." % AUTH_PATH)
-        LOG("Create them first: python3 setup_server.py --set-login")
-        sys.exit(1)
+        LOG("No login account yet (%s missing)." % AUTH_PATH)
+        LOG("The setup page will offer to create the account on first visit.")
     host = os.environ.get("SETUP_HOST", "0.0.0.0")
     cert = os.environ.get("SETUP_TLS_CERT") or ""
     key = os.environ.get("SETUP_TLS_KEY") or ""
@@ -2784,16 +2839,7 @@ pct push "$CTID" "$TMP/stage/paperledger.py" "$APP_DIR/paperledger.py" || die "U
 pct push "$CTID" "$TMP/stage/setup_server.py" "$APP_DIR/setup_server.py" || die "Upload of the setup server failed."
 
 if [ "$WEB_MODE" = 1 ]; then
-  msg_info "Creating the setup page login (PBKDF2 hash)..."
-  SETUP_PASS_FILE="$TMP/setup-pass"
-  printf '%s' "$SETUP_PASS" > "$SETUP_PASS_FILE"; chmod 600 "$SETUP_PASS_FILE"
-  pct push "$CTID" "$SETUP_PASS_FILE" /tmp/setup-pass >/dev/null
-  pct exec "$CTID" -- env SETUP_EMAIL="$SETUP_EMAIL" SETUP_PASS_FILE=/tmp/setup-pass \
-    python3 "$APP_DIR/setup_server.py" --set-login >/dev/null \
-    || die "Could not create the setup page login."
-  pct exec "$CTID" -- rm -f /tmp/setup-pass
-  rm -f "$SETUP_PASS_FILE"
-  msg_ok "Setup page login created (user: $SETUP_EMAIL)."
+  msg_info "The setup page login is created on the first visit in the browser."
 fi
 
 if [ "$SETUP_SCHEME" = "https" ]; then
@@ -2995,10 +3041,9 @@ if [ "$WEB_MODE" = 1 ]; then
   echo " NEXT STEP - configure in your browser:"
   echo ""
   echo "   1. Open:  $SETUP_SCHEME://$CT_IP:8081/"
-  echo "   2. Log in with the e-mail address you configured:"
-  echo "        $SETUP_EMAIL"
-  echo "      (the password was set during installation and is stored"
-  echo "       only as a hash in the container)"
+  echo "   2. First visit: create your login directly on the page"
+  echo "      (e-mail address + password, min. 8 characters; stored"
+  echo "       only as a PBKDF2 hash in the container)"
   echo "   3. The page validates Paperless-ngx and ezBookkeeping (URLs,"
   echo "      API tokens, optional network scan), lets you pick the booking"
   echo "      account, writes the .env, starts the bridge service and runs"
@@ -3021,8 +3066,7 @@ else
   echo " Show logs     : pct exec $CTID -- journalctl -u $SERVICE_NAME -f"
   echo ""
   echo " The setup web page is installed but disabled. To use it later,"
-  echo " first create a login, then start it:"
-  echo "   pct exec $CTID -- python3 $APP_DIR/setup_server.py --set-login"
+  echo " start it and create the login directly in the browser:"
   echo "   pct exec $CTID -- systemctl enable --now $SETUP_SERVICE"
   echo ""
   echo "---------------------------------------------------------------"

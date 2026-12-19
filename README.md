@@ -154,8 +154,8 @@ small unprivileged Debian 12 LXC and installs everything:
 
 - the installer only asks for LXC details (ID, storage, network); all
   service configuration happens afterwards in a login-protected setup web
-  page at `http(s)://<LXC-IP>:8081` — the e-mail address and password for
-  the login are chosen during installation, the password is stored only
+  page at `http(s)://<LXC-IP>:8081` — the login (e-mail address and
+  password) is created on the **first visit** of the page and stored only
   as a PBKDF2 hash in the container (change later with
   `setup_server.py --set-login`)
 - the setup page can be served with HTTPS: choose during installation
