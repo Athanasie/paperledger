@@ -40,6 +40,12 @@ and this project adheres to
 
 ### Changed
 
+- Setup page: a page reload no longer clears the form. The stored
+  configuration (URLs, account, default category, category map, tag,
+  document type, timezone, dry-run, amount strict) is read back and the
+  form is pre-filled; account and category dropdowns are re-populated
+  silently from ezBookkeeping. Token fields deliberately stay empty -
+  their placeholder notes that leaving them empty keeps the stored value.
 - Setup page: the account dropdown now preselects the default account set
   in the ezBookkeeping user profile, and the default category preselects
   "Verschiedenes > Andere Ausgaben" when it exists in the category tree.

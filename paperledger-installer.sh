@@ -2309,6 +2309,12 @@ def do_check_paperless(url, token):
 
 
 def do_check_ebk(url, token):
+    # Leere URL/Token (Seiten-Reload): gespeicherte Werte aus der .env
+    # verwenden, damit die Dropdowns ohne erneute Eingabe gefuellt werden.
+    if not url:
+        url = env_read("EBK_URL")
+    if not token:
+        token = env_read("EBK_TOKEN")
     if not url:
         return {"ok": False, "error": "URL is required"}
     if not url.startswith("http"):
@@ -2368,6 +2374,15 @@ def do_check_ebk(url, token):
 
 
 def do_save(cfg):
+    # Leere Token-Felder: gespeicherte Werte aus der .env uebernehmen
+    # (Seiten-Reload - Geheimnisse kommen nie zurueck ins Formular).
+    if os.path.exists(ENV_PATH):
+        for key, envkey in (("paperless_token", "PAPERLESS_TOKEN"),
+                            ("ebk_token", "EBK_TOKEN"),
+                            ("webhook_token", "WEBHOOK_TOKEN"),
+                            ("account_id", "EBK_ACCOUNT_ID")):
+            if not cfg.get(key):
+                cfg[key] = env_read(envkey) or ""
     required = ["paperless_url", "paperless_token", "ebk_url", "ebk_token",
                "account_id", "webhook_token"]
     for key in required:
@@ -2691,6 +2706,7 @@ de: {
   tok_none: "Noch kein Ablaufdatum hinterlegt. Tage-Zahl aus EBK eingeben - das Datum wird beim Speichern berechnet.",
   tok_in: "Gespeichertes Token l\u00e4uft ab am {d} (in {n} Tagen).",
   tok_preview: "Wird beim Speichern \u00fcbernommen: l\u00e4uft ab am {d} (in {n} Tagen).",
+  tok_kept: "gespeichert - leer lassen zum Beibehalten",
   tok_expired: "Token ist am {d} abgelaufen - in ezBookkeeping neu generieren und hier neu speichern!",
   ebk_ok: "OK - Token funktioniert, {a} Konten, {c} Kategorien geladen.",
   cat_hint: "ezBookkeeping akzeptiert f\u00fcr Buchungen nur <b>Unterkategorien</b> - die Liste zeigt deshalb nur Ausgabe-Unterkategorien mit vollem Pfad.",
@@ -2782,6 +2798,7 @@ en: {
   tok_none: "No expiry date stored yet. Enter the number of days from EBK - the date is calculated on save.",
   tok_in: "Stored token expires on {d} (in {n} days).",
   tok_preview: "Will be applied on save: expires on {d} (in {n} days).",
+  tok_kept: "stored - leave empty to keep",
   tok_expired: "Token expired on {d} - regenerate it in ezBookkeeping and save it here again!",
   ebk_ok: "OK - token works, {a} accounts, {c} categories loaded.",
   cat_hint: "ezBookkeeping only accepts <b>sub-categories</b> for bookings - the list therefore only shows expense sub-categories with their full path.",
@@ -3198,7 +3215,8 @@ function updateSummary(){
     "Account ID:    " + c.account_id + "\n" +
     "Dry-Run:       " + (c.dry_run ? "yes" : "no") + "\n" +
     "Token bis:     " + (c.ebk_token_expiry ? c.ebk_token_expiry + " (" + (document.getElementById("tokExp").value || "?") + "d)" : "-") + "\n" +
-    "Webhook token: " + (c.webhook_token ? "(set)" : "(missing)");
+    "Webhook token: " + (c.webhook_token ? "(set)" :
+      ((data.state || {}).configured ? "(kept)" : "(missing)"));
 }
 
 function setWfUrl(u){
@@ -3219,7 +3237,9 @@ async function refreshState(){
 async function save(){
   const st = document.getElementById("saveStatus");
   const c = cfg();
-  if (!c.webhook_token){ st.className = "status err"; st.textContent = t("wtok_missing"); return; }
+  if (!c.webhook_token && !(data.state || {}).configured){
+    st.className = "status err"; st.textContent = t("wtok_missing"); return;
+  }
   st.textContent = t("saving");
   const r = await api("/api/save", c);
   if (r.ok){
@@ -3306,7 +3326,63 @@ async function init(){
     data.state = await api("/api/state");
     data.logged = true;
     render();
+    prefillForm();
   } catch (e) { showLogin(""); }
+}
+
+function prefillForm(){
+  // Nach einem Seiten-Reload das Formular aus der gespeicherten
+  // Konfiguration fuellen. Geheimnisse (Tokens) kommen nie zurueck -
+  // ihre Felder zeigen einen Hinweis und leer = gespeicherten Wert behalten.
+  const c = (data.state || {}).config;
+  if (!c) return;
+  if (c.paperless_url) document.getElementById("ppUrl").value = c.paperless_url;
+  if (c.ebk_url) document.getElementById("ebkUrl").value = c.ebk_url;
+  document.getElementById("tag").value = c.tag_name || "Paperless";
+  document.getElementById("reqtype").value = c.required_document_type || "";
+  document.getElementById("tz").value = c.timezone || "Europe/Berlin";
+  document.getElementById("catmap").value = c.category_map || "[]";
+  if (data.state.dry_run !== null && data.state.dry_run !== undefined)
+    document.getElementById("dry").checked = !!data.state.dry_run;
+  if (c.amount_strict !== undefined) document.getElementById("strict").checked = !!c.amount_strict;
+  ["ppTok", "ebkTok", "wtok"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.placeholder = t("tok_kept");
+  });
+  loadEbkLists(c);
+}
+
+async function loadEbkLists(c){
+  // Konten/Kategorien still vom Server laden lassen (der nutzt bei leeren
+  // Feldern die gespeicherten Werte aus der .env) und die gespeicherte
+  // Auswahl wiederherstellen. Keine Statusmeldungen - der manuelle
+  // Verbindungstest zeigt Fehler im Detail.
+  try {
+    const r = await api("/api/check/ebk", {url: "", token: ""});
+    if (!r.ok) return;
+    data.accounts = r.accounts || [];
+    data.categories = r.categories || [];
+    fillSelect("acc", data.accounts, t("choose_acc"));
+    fillSelect("defcat", data.categories, t("no_cat"));
+    const acc = document.getElementById("acc");
+    if (c.account_id && [...acc.options].some(o => o.value === c.account_id)) {
+      acc.value = c.account_id;
+    } else if (r.default_account_id && [...acc.options].some(o => o.value === r.default_account_id)) {
+      acc.value = r.default_account_id;
+    }
+    const defcat = document.getElementById("defcat");
+    if (c.default_category) {
+      const cat = data.categories.find(x =>
+        (x.bare || "").toLowerCase() === String(c.default_category).toLowerCase());
+      if (cat) defcat.value = cat.id;
+    } else {
+      const misc = data.categories.find(x =>
+        (x.name || "").trim().toLowerCase() === "verschiedenes > andere ausgaben");
+      if (misc) defcat.value = misc.id;
+    }
+    if (r.url) document.getElementById("ebkUrl").value = r.url;
+    updateSummary();
+  } catch (e) { /* still leer - Verbindungstest zeigt Details */ }
 }
 init();
 </script>
@@ -3367,11 +3443,28 @@ class Handler(BaseHTTPRequestHandler):
             if not self._authed():
                 self._json(401, {"error": "not logged in"})
                 return
-            self._json(200, {"configured": os.path.exists(ENV_PATH),
+            configured = os.path.exists(ENV_PATH)
+            config = None
+            if configured:
+                # Non-secret values for re-filling the form after a page
+                # reload. Tokens deliberately NOT included.
+                config = {
+                    "paperless_url": env_read("PAPERLESS_URL"),
+                    "ebk_url": env_read("EBK_URL"),
+                    "account_id": env_read("EBK_ACCOUNT_ID"),
+                    "default_category": env_read("EBK_DEFAULT_CATEGORY"),
+                    "category_map": env_read("CATEGORY_MAP") or "[]",
+                    "tag_name": env_read("EBK_TAG_NAME") or "Paperless",
+                    "required_document_type": env_read("REQUIRED_DOCUMENT_TYPE") or "",
+                    "timezone": env_read("EBK_TIMEZONE") or "Europe/Berlin",
+                    "amount_strict": (env_read("AMOUNT_STRICT") or "true").lower() != "false",
+                }
+            self._json(200, {"configured": configured,
                              "bridge_running": service_active(BRIDGE_SERVICE),
                              "dry_run": (env_read("DRY_RUN") or "true").lower() != "false"
-                                        if os.path.exists(ENV_PATH) else None,
+                                        if configured else None,
                              "token_expiry": token_expiry_info(),
+                             "config": config,
                              "webhook_url": "http://%s:%d/webhook/paperless"
                                             % (container_ip(), BRIDGE_PORT)})
         else:
