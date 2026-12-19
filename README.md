@@ -5,9 +5,10 @@
 
 English | [Deutsch](README_DE.md)
 
-# Paperless-ngx → ezBookkeeping Bridge
+# Paperledger
 
-A small, self-hosted bridge service that automatically books invoices from
+A small, self-hosted service that automatically books invoices and receipts
+from document management into your bookkeeping — currently from
 Paperless-ngx into ezBookkeeping. It runs entirely locally in your own
 network and requires neither cloud services nor AI models.
 
@@ -124,7 +125,7 @@ The keywords are matched against correspondent name and document title
 
 ### Proxmox LXC (installer script)
 
-`create-bridge-lxc.sh` is run as root on the Proxmox VE host. It creates a
+`paperledger-installer.sh` is run as root on the Proxmox VE host. It creates a
 small unprivileged Debian 12 LXC and installs everything:
 
 - the installer only asks for LXC details (ID, storage, network); all
@@ -145,35 +146,35 @@ small unprivileged Debian 12 LXC and installs everything:
   offers a terminal connection test
 
 ```bash
-bash create-bridge-lxc.sh                       # web-based setup
-bash create-bridge-lxc.sh --env-file .env      # headless with existing .env
-bash create-bridge-lxc.sh --env-file .env --state-db state.db
+bash paperledger-installer.sh                       # web-based setup
+bash paperledger-installer.sh --env-file .env      # headless with existing .env
+bash paperledger-installer.sh --env-file .env --state-db state.db
 ```
 
-Secrets end up exclusively in `/opt/paperless-ebk-bridge/.env` inside the
+Secrets end up exclusively in `/opt/paperledger/.env` inside the
 container (chmod 600); neither the installer nor the setup page prints them
 into logs. Use `--state-db` to import an existing idempotency database so
 that already booked documents are not booked a second time. The setup server
 can be disabled from the setup page itself and re-enabled later with
-`systemctl start paperless-ebk-setup` inside the container.
+`systemctl start paperledger-setup` inside the container.
 
 ### Direct
 
 ```bash
-python3 paperless_ebk_bridge.py
+python3 paperledger.py
 ```
 
 ### systemd service (LXC/VM)
 
 ```ini
-# /etc/systemd/system/paperless-ebk-bridge.service
+# /etc/systemd/system/paperledger.service
 [Unit]
 Description=Paperless-ngx to ezBookkeeping bridge
 After=network-online.target
 
 [Service]
-WorkingDirectory=/opt/paperless-ebk-bridge
-ExecStart=/usr/bin/python3 /opt/paperless-ebk-bridge/paperless_ebk_bridge.py
+WorkingDirectory=/opt/paperledger
+ExecStart=/usr/bin/python3 /opt/paperledger/paperledger.py
 Restart=on-failure
 User=www-data
 
@@ -183,17 +184,17 @@ WantedBy=multi-user.target
 
 ```bash
 sudo systemctl daemon-reload
-sudo systemctl enable --now paperless-ebk-bridge
-journalctl -u paperless-ebk-bridge -f
+sudo systemctl enable --now paperledger
+journalctl -u paperledger -f
 ```
 
 ### Docker
 
 ```bash
-docker run -d --name paperless-ebk-bridge --restart unless-stopped \
+docker run -d --name paperledger --restart unless-stopped \
   -p 8080:8080 --env-file .env \
   -v $(pwd)/data:/data \
-  python:3.12-slim python3 /app/paperless_ebk_bridge.py
+  python:3.12-slim python3 /app/paperledger.py
 ```
 
 (Mount the script into `/app` and set `STATE_DB=/data/state.db`.)
@@ -202,13 +203,13 @@ docker run -d --name paperless-ebk-bridge --restart unless-stopped \
 
 ```bash
 # extraction tests (no server, no configuration needed)
-python3 paperless_ebk_bridge.py --selftest
+python3 paperledger.py --selftest
 
 # full flow against simulated APIs (no real systems)
-python3 test_bridge.py
+python3 test_paperledger.py
 
 # first run against the real systems: log only, do not book
-DRY_RUN=true python3 paperless_ebk_bridge.py
+DRY_RUN=true python3 paperledger.py
 
 # trigger the webhook manually
 curl -X POST http://<bridge-host>:8080/webhook/paperless \

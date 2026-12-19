@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+End-to-End-Test der Bruecke gegen simulierte Paperless-ngx- und
+ezBookkeeping-APIs. Prueft den kompletten Ablauf: Webhook -> Paperless-API ->
+Extraktion -> ezBookkeeping-Buchung -> Idempotenz.
+
+Ausfuehrung:  python3 test_paperledger.py
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+BRIDGE_PORT = 18080
+PAPERLESS_PORT = 18081
+EBK_PORT = 18082
+
+WEBHOOK_TOKEN = "test-token-123"
+
+DOC = {
+    "id": 1,
+    "title": "Stadtwerke Musterstadt Rechnung Maerz",
+    "content": (
+        "Stadtwerke Musterstadt GmbH\n"
+        "Rechnungsdatum: 15.03.2026\n"
+        "Grundpreis 12,90 EUR\n"
+        "Rechnungsbetrag 143,87 EUR\n"
+    ),
+    "correspondent": 7,
+    "document_type": 3,
+    "created": "2026-03-15",
+    "added": "2026-03-20T10:00:00+01:00",
+}
+
+received_add_payloads = []
+
+
+class MockHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, obj, status=200):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.server.role == "paperless":
+            if self.path == "/api/documents/1/":
+                self._send(DOC)
+            elif self.path == "/api/correspondents/7/":
+                self._send({"id": 7, "name": "Stadtwerke Musterstadt"})
+            elif self.path == "/api/document_types/3/":
+                self._send({"id": 3, "name": "Rechnung"})
+            else:
+                self._send({"error": "not found"}, 404)
+        elif self.server.role == "ebk":
+            if self.path == "/api/v1/transaction/categories/list.json":
+                self._send({"result": [
+                    {"id": "100", "name": "Haushalt", "subCategories": [
+                        {"id": "101", "name": "Strom", "subCategories": []},
+                        {"id": "102", "name": "Internet", "subCategories": []},
+                    ]},
+                    {"id": "200", "name": "Sonstiges", "subCategories": []},
+                ], "success": True})
+            elif self.path == "/api/v1/transaction/tags/list.json":
+                self._send({"result": [{"id": "501", "name": "Paperless"}],
+                            "success": True})
+            else:
+                self._send({"error": "not found"}, 404)
+        else:
+            self._send({"error": "not found"}, 404)
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length).decode("utf-8")
+        if self.server.role == "ebk" and self.path == "/api/v1/transactions/add.json":
+            payload = json.loads(raw)
+            received_add_payloads.append(payload)
+            self._send({"result": {"id": "9001"}, "success": True})
+        else:
+            self._send({"error": "not found"}, 404)
+
+
+def start_mock(role, port):
+    server = ThreadingHTTPServer(("127.0.0.1", port), MockHandler)
+    server.role = role
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def wait_for_health(port, timeout=15):
+    import urllib.request
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:%d/healthz" % port, timeout=2) as r:
+                if r.status == 200:
+                    return True
+        except Exception:
+            time.sleep(0.2)
+    return False
+
+
+def post_webhook(body, token=WEBHOOK_TOKEN):
+    import urllib.request
+    import urllib.error
+    data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(
+        "http://127.0.0.1:%d/webhook/paperless" % BRIDGE_PORT,
+        data=data, method="POST")
+    req.add_header("Content-Type", "application/json")
+    if token is not None:
+        req.add_header("X-Webhook-Token", token)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode("utf-8"))
+
+
+def main():
+    failures = []
+
+    def check(name, condition, detail=""):
+        if condition:
+            print("OK    %s" % name)
+        else:
+            failures.append(name)
+            print("FAIL  %s %s" % (name, detail))
+
+    start_mock("paperless", PAPERLESS_PORT)
+    start_mock("ebk", EBK_PORT)
+
+    tmpdir = tempfile.mkdtemp(prefix="bridge_test_")
+    env = os.environ.copy()
+    env.update({
+        "BRIDGE_HOST": "127.0.0.1",
+        "BRIDGE_PORT": str(BRIDGE_PORT),
+        "WEBHOOK_TOKEN": WEBHOOK_TOKEN,
+        "PAPERLESS_URL": "http://127.0.0.1:%d" % PAPERLESS_PORT,
+        "PAPERLESS_TOKEN": "paperless-api-token",
+        "EBK_URL": "http://127.0.0.1:%d" % EBK_PORT,
+        "EBK_TOKEN": "ebk-api-token",
+        "EBK_ACCOUNT_ID": "acc-1",
+        "EBK_DEFAULT_CATEGORY": "Sonstiges",
+        "EBK_TAG_NAME": "Paperless",
+        "REQUIRED_DOCUMENT_TYPE": "Rechnung",
+        "CATEGORY_MAP": json.dumps([{"category": "Strom",
+                                     "match": ["Stadtwerke", "Energie"]}]),
+        "STATE_DB": os.path.join(tmpdir, "state.db"),
+    })
+    env.pop("DRY_RUN", None)
+
+    bridge = subprocess.Popen(
+        [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                      "paperledger.py")],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    try:
+        check("Bruecke startet", wait_for_health(BRIDGE_PORT))
+
+        # 1. Falsches Token wird abgewiesen
+        status, body = post_webhook({"id": "1"}, token="falsch")
+        check("Ungueltiges Token -> 401", status == 401, str((status, body)))
+
+        # 2. Gueltiger Webhook -> Buchung
+        status, body = post_webhook({
+            "event": "document_added", "id": "1",
+            "title": "Stadtwerke Musterstadt Rechnung Maerz",
+            "correspondent": "Stadtwerke Musterstadt",
+            "doc_url": "http://paperless/documents/1/"})
+        check("Buchung erfolgreich", status == 200 and body.get("status") == "booked",
+              str((status, body)))
+        check("Buchung: Betrag 143,87", body.get("amount_cents") == 14387, str(body))
+        check("Buchung: Datum 2026-03-15", body.get("date") == "2026-03-15", str(body))
+        check("Buchung: Kategorie Strom", body.get("category") == "Strom", str(body))
+
+        # 3. ezBookkeeping-Payload pruefen
+        check("Genau eine Buchung an ezBookkeeping gesendet", len(received_add_payloads) == 1)
+        if received_add_payloads:
+            p = received_add_payloads[0]
+            check("Payload: Typ Expense (3)", p.get("type") == 3, str(p))
+            check("Payload: Betrag in Cent", p.get("sourceAmount") == 14387, str(p))
+            check("Payload: Kategorie-ID 101", p.get("categoryId") == "101", str(p))
+            check("Payload: Konto-ID", p.get("sourceAccountId") == "acc-1", str(p))
+            check("Payload: Tag-ID 501", p.get("tagIds") == ["501"], str(p))
+            check("Payload: Kommentar enthaelt Paperless-Referenz",
+                  "Paperless #1" in p.get("comment", ""), str(p))
+
+        # 4. Erneuter Webhook -> Idempotenz
+        status, body = post_webhook({"event": "document_added", "id": "1"})
+        check("Zweiter Webhook -> duplicate", status == 200 and body.get("status") == "duplicate",
+              str((status, body)))
+        check("Keine zweite Buchung gesendet", len(received_add_payloads) == 1)
+    finally:
+        bridge.terminate()
+        try:
+            out, _ = bridge.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            bridge.kill()
+            out, _ = bridge.communicate()
+        print("--- Bruecken-Log ---")
+        print(out)
+
+    if failures:
+        print("\n%d Test(s) fehlgeschlagen." % len(failures))
+        return 1
+    print("\nAlle End-to-End-Tests bestanden.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,9 +1,9 @@
 HINWEISE (NOTICE)
 =================
 
-Dieses Repository besteht aus dem Brueckendienst (paperless_ebk_bridge.py),
-dem End-to-End-Test (test_bridge.py), dem Proxmox-LXC-Installer
-(create-bridge-lxc.sh) und der Dokumentation.
+Dieses Repository besteht aus dem Dienst (paperledger.py),
+dem End-to-End-Test (test_paperledger.py), dem Proxmox-LXC-Installer
+(paperledger-installer.sh) und der Dokumentation.
 
 ---------------------------------------------------------------
 1. Erstellung mit KI-Unterstuetzung
@@ -46,9 +46,9 @@ geprueft. Alle Marken gehoeren ihren jeweiligen Inhabern.
 NOTICE (English)
 ================
 
-This repository consists of the bridge service (paperless_ebk_bridge.py),
-the end-to-end test (test_bridge.py), the Proxmox LXC installer
-(create-bridge-lxc.sh) and the documentation.
+This repository consists of the service (paperledger.py),
+the end-to-end test (test_paperledger.py), the Proxmox LXC installer
+(paperledger-installer.sh) and the documentation.
 
 1. Created with AI assistance
 -----------------------------

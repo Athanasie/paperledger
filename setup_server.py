@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Web-based setup for the paperless-ebk-bridge.
+Web-based setup for paperledger.
 
 Serves a single setup page and a small JSON API that validates the user
 input against Paperless-ngx and ezBookkeeping, writes the .env, starts the
@@ -34,15 +34,15 @@ import urllib.request
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-APP_DIR = os.environ.get("BRIDGE_APP_DIR", "/opt/paperless-ebk-bridge")
+APP_DIR = os.environ.get("BRIDGE_APP_DIR", "/opt/paperledger")
 ENV_PATH = os.path.join(APP_DIR, ".env")
 TOKEN_PATH = os.path.join(APP_DIR, "setup.token")
 BUNDLE_PATH = os.path.join(APP_DIR, "server-certs.pem")
-SETUP_SERVICE = "paperless-ebk-setup"
-BRIDGE_SERVICE = "paperless-ebk-bridge"
+SETUP_SERVICE = "paperledger-setup"
+BRIDGE_SERVICE = "paperledger"
 BRIDGE_PORT = 8080
 SETUP_PORT = int(os.environ.get("SETUP_PORT", "8081"))
-SERVICE_NAME = "paperless-ebk-bridge"
+SERVICE_NAME = "paperledger"
 
 LOG = lambda *a: print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, file=sys.stdout, flush=True)
 
@@ -488,7 +488,7 @@ def do_test(keep):
         off = 0
     payload = {"type": 3, "time": int(time.time()), "utcOffset": off,
                "sourceAccountId": acc, "sourceAmount": 1,
-               "comment": "connection test paperless-ebk-bridge"}
+               "comment": "paperledger connection test"}
     if cat_id:
         payload["categoryId"] = cat_id
     st, body = call_api("POST", ebk_url + "/api/v1/transactions/add.json", auth, payload)
@@ -522,7 +522,7 @@ PAGE = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Paperless &#8594; ezBookkeeping Bridge - Setup</title>
+<title>Paperledger - Setup</title>
 <style>
 :root{--bg:#0f1115;--card:#171a21;--line:#262b36;--tx:#e8eaf0;--dim:#9aa3b2;
 --acc:#4f8cff;--ok:#3fb96e;--err:#e05555;--warn:#e0a34f}
@@ -574,7 +574,7 @@ hr{border:0;border-top:1px solid var(--line);margin:18px 0}
 <div class="alpha">ALPHA SOFTWARE (v0.0.1) &mdash; NOT READY FOR USE. This project is
 in early testing. The bridge may create wrong, missing or duplicate bookings.
 Do not use it with real bookkeeping data.</div>
-<h1>Paperless &#8594; ezBookkeeping Bridge <small>&#183; setup</small></h1>
+<h1>Paperledger <small>&#183; setup (Paperless-ngx &#8594; ezBookkeeping)</small></h1>
 <div id="app"></div>
 </div>
 <script>
@@ -672,7 +672,7 @@ function render(){
    '<div class="mono" id="curl2"></div></div>' +
    '<hr><button class="sec" id="finish">Finish and disable this setup server</button>' +
    '<div class="hint">The setup page is no longer needed afterwards. You can re-enable it later with ' +
-   '<code>systemctl start paperless-ebk-setup</code>.</div>' +
+   '<code>systemctl start paperledger-setup</code>.</div>' +
   '</div>' +
   stepNav(3);
 
@@ -841,7 +841,7 @@ async function finish(){
   await api("/api/finish", {});
   app.innerHTML = '<div class="card"><h2>Setup finished</h2>' +
    '<p>The setup server has been disabled. The bridge keeps running as ' +
-   '<code>paperless-ebk-bridge</code>.</p></div>';
+   '<code>paperledger</code>.</p></div>';
 }
 
 (async function init(){
@@ -860,7 +860,7 @@ async function finish(){
 # ---------------------------------------------------------------------------
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "PaperlessEBKSetup/1.0"
+    server_version = "PaperledgerSetup/1.0"
 
     def log_message(self, fmt, *args):
         LOG("HTTP " + (fmt % args))
