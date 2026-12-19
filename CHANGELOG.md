@@ -8,6 +8,15 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- Setup page / activity log: the log no longer lists bookings read from
+  ezBookkeeping (tagged transactions). It now shows the bridge service's
+  own journal (journalctl -u paperledger): webhooks received, documents
+  processed or skipped, bookings or dry-run notes, errors - newest first,
+  up to 200 entries, colour-coded by severity. No data is read from
+  Paperless-ngx or ezBookkeeping for the log.
+
 ### Fixed
 
 - Update command / channel nightly: nightly never offers or installs an

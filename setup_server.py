@@ -26,7 +26,8 @@ Endpoints (JSON, session cookie unless noted):
   POST /api/save           write .env, enable+start bridge, health check
   POST /api/test           connection test incl. 0.01 EUR test booking
   POST /api/reveal         returns the WEBHOOK_TOKEN from the .env
-  POST /api/log            bookings created by paperledger (via EBK tag)
+  POST /api/log            the bridge's own service journal
+                           (journalctl -u paperledger)
   POST /api/channel        set the update channel (main|nightly)
   POST /api/finish         completes the setup; the server keeps running
 """
@@ -842,50 +843,53 @@ def do_finish():
 
 def do_log():
     """
-    Activity log: the bookings paperledger created in ezBookkeeping,
-    found via the tag (default 'Paperless') in the transaction list.
+    Activity log: the bridge's own service journal (journalctl -u
+    paperledger). Only what the paperledger service itself logged -
+    nothing is read from Paperless-ngx or ezBookkeeping.
     """
     out = {"ok": False, "items": [], "dry_run": None}
-    ebk_url = env_read("EBK_URL")
-    ebk_tok = env_read("EBK_TOKEN")
-    tz = env_read("EBK_TIMEZONE") or "Europe/Berlin"
-    tag_name = env_read("EBK_TAG_NAME") or "Paperless"
     out["dry_run"] = (env_read("DRY_RUN") or "true").lower() != "false"
-    if not ebk_url or not ebk_tok:
+    if not env_read("EBK_URL"):
         out["error"] = "not configured yet"
         return out
-    auth = {"Authorization": "Bearer " + ebk_tok, "X-Timezone-Name": tz}
-    tag_id = None
-    st, body = call_api("GET", ebk_url + "/api/v1/transaction/tags/list.json", auth)
-    if st == 200:
-        for t in body.get("result") or []:
-            if str(t.get("name", "")).lower() == tag_name.lower():
-                tag_id = str(t.get("id"))
-                break
-    out["tag"] = tag_name
-    if not tag_id:
-        out["note"] = ("Tag '%s' does not exist in ezBookkeeping yet - "
-                       "no automatic bookings so far." % tag_name)
-        out["ok"] = True
+    try:
+        r = subprocess.run(
+            ["journalctl", "-u", BRIDGE_SERVICE, "--no-pager", "-n", "200",
+             "-o", "json", "--output-fields",
+             "__REALTIME_TIMESTAMP,PRIORITY,MESSAGE"],
+            capture_output=True, text=True, timeout=15)
+    except FileNotFoundError:
+        out["error"] = "journalctl is not available in this container"
         return out
-    st, body = call_api("GET", ebk_url + "/api/v1/transactions/list.json?page=1&count=50&tagId=" + tag_id, auth)
-    if st != 200:
-        out["error"] = "ezBookkeeping list failed (HTTP %s)%s" % (
-            st, ": " + (body.get("errorMessage") or "") if isinstance(body, dict) and body.get("errorMessage") else "")
+    except Exception as exc:
+        out["error"] = "could not read the service journal: %s" % exc
         return out
-    for it in (body.get("result") or {}).get("items") or []:
-        acct = it.get("sourceAccount") or {}
-        cat = it.get("category") or {}
-        out["items"].append({
-            "id": str(it.get("id")),
-            "time": it.get("time"),
-            "amount": it.get("sourceAmount"),
-            "type": it.get("type"),
-            "account": acct.get("name") if isinstance(acct, dict) else str(acct),
-            "category": cat.get("name") if isinstance(cat, dict) else str(cat),
-            "comment": it.get("comment") or "",
-            "test": "connection test" in (it.get("comment") or "").lower(),
-        })
+    if r.returncode != 0:
+        out["error"] = "journalctl failed (rc %s)" % r.returncode
+        return out
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ent = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ent, dict):
+            continue
+        msg = ent.get("MESSAGE")
+        if not isinstance(msg, str) or not msg.strip():
+            continue
+        ts = None
+        try:
+            raw = float(ent.get("__REALTIME_TIMESTAMP") or 0)
+            ts = raw / 1000000.0 if raw > 0 else None
+        except (TypeError, ValueError):
+            pass
+        prio = str(ent.get("PRIORITY") or "")
+        level = "err" if prio in ("2", "3") else ("warn" if prio == "4" else "info")
+        out["items"].append({"time": ts, "level": level, "msg": msg})
+    out["items"].reverse()  # journalctl liefert aelteste zuerst - neueste zuerst
     out["ok"] = True
     return out
 
@@ -952,6 +956,8 @@ hr{border:0;border-top:1px solid var(--line);margin:18px 0}
 table.log{width:100%;border-collapse:collapse;font-size:13px;margin-top:10px}
 table.log th,table.log td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}
 table.log th{color:var(--dim);font-weight:400}
+table.log td.lvl-err{color:var(--err)}
+table.log td.lvl-warn{color:var(--warn)}
 .badge{display:inline-block;background:var(--tag);border-radius:6px;padding:1px 6px;font-size:11px}
 ol.wf{margin:8px 0 0;padding-left:22px}
 ol.wf li{margin-bottom:8px}
@@ -1075,14 +1081,13 @@ de: {
   tok_notconf: "(noch nicht konfiguriert)",
   finish_btn: "Einrichtung abschlie\u00dfen",
   finish_msg: "Einrichtung abgeschlossen. Diese Seite bleibt verf\u00fcgbar - die Konfiguration kann jederzeit hier angepasst werden.",
-  log_title: "Protokoll: verarbeitete Buchungen",
-  log_btn: "Verarbeitete Buchungen anzeigen",
+  log_title: "Protokoll des Br\u00fcckendienstes",
+  log_btn: "Protokoll anzeigen",
   log_refresh: "Aktualisieren",
-  log_empty: "Noch keine automatischen Buchungen: Tag '{t}' existiert noch nicht in ezBookkeeping (er wird mit der ersten Buchung angelegt).",
-  log_none: "Keine Buchungen mit Tag '{t}' gefunden.",
+  log_none: "Noch keine Eintr\u00e4ge - der Dienst hat bisher keine Vorg\u00e4nge protokolliert.",
   log_dry: "Achtung: Der Dienst l\u00e4uft im Dry-Run - es werden keine Buchungen erzeugt.",
-  log_cols: ["Datum", "Betrag", "Konto", "Kategorie", "Kommentar"],
-  log_test: "Test"
+  log_cols: ["Zeit", "Vorgang"],
+  log_hint: "Zeigt ausschlie\u00dflich die Meldungen des eigenen Dienstes (journalctl) - keine Daten aus Paperless-ngx oder ezBookkeeping."
 },
 en: {
   alpha: "ALPHA SOFTWARE (v__PL_VERSION__) - NOT READY FOR USE.",
@@ -1171,14 +1176,13 @@ en: {
   tok_notconf: "(not configured yet)",
   finish_btn: "Complete setup",
   finish_msg: "Setup complete. This page stays available - you can adjust the configuration here at any time.",
-  log_title: "Activity: processed bookings",
-  log_btn: "Show processed bookings",
+  log_title: "Bridge service log",
+  log_btn: "Show log",
   log_refresh: "Refresh",
-  log_empty: "No automatic bookings yet: tag '{t}' does not exist in ezBookkeeping (it is created with the first booking).",
-  log_none: "No bookings with tag '{t}' found.",
+  log_none: "No entries yet - the service has not logged any activity so far.",
   log_dry: "Note: the service runs in dry-run mode - no bookings are created.",
-  log_cols: ["Date", "Amount", "Account", "Category", "Comment"],
-  log_test: "Test"
+  log_cols: ["Time", "Event"],
+  log_hint: "Shows only the messages of the paperledger service itself (journalctl) - no data from Paperless-ngx or ezBookkeeping."
 }};
 
 let LANG = localStorage.getItem("pl_lang");
@@ -1637,17 +1641,14 @@ async function loadLog(){
   if (!r.ok){
     out.innerHTML = ""; out.className = "status err"; out.textContent = r.error || ""; return;
   }
-  if (r.note){ out.className = "status"; out.textContent = tf("log_empty", {t: r.tag}); return; }
-  if (!r.items.length){ out.className = "status"; out.textContent = tf("log_none", {t: r.tag}); return; }
+  html += '<div class="hint">' + t("log_hint") + '</div>';
+  if (!r.items.length){ out.className = "status"; out.textContent = t("log_none"); return; }
   const cols = t("log_cols");
   html += '<table class="log"><tr>' + cols.map(c => "<th>" + c + "</th>").join("") + "</tr>";
   r.items.forEach(it => {
     const d = it.time ? new Date(it.time * 1000).toLocaleString() : "?";
-    const amt = (typeof it.amount === "number" ? (it.amount / 100).toFixed(2) : it.amount);
-    html += "<tr><td>" + esc(d) + "</td><td>" + esc(String(amt)) + "</td><td>" +
-            esc(it.account) + "</td><td>" + esc(it.category) + "</td><td>" +
-            esc(it.comment) + (it.test ? ' <span class="badge">' + t("log_test") + "</span>" : "") +
-            "</td></tr>";
+    html += "<tr><td>" + esc(d) + "</td><td class=" + "lvl-" + (it.level || "info") + "" + ">" +
+            esc(it.msg) + "</td></tr>";
   });
   html += "</table>";
   out.className = "status";
