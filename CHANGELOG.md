@@ -1,0 +1,79 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.0.2] - 2026-12-19
+
+### Added
+
+- `update` command inside the LXC (`/usr/local/bin/update`): downloads the
+  latest `paperledger.py`, `setup_server.py` and `VERSION` from GitHub,
+  verifies their syntax, backs up the previous version to
+  `/opt/paperledger/backup/`, restarts the services and rolls back
+  automatically if the health check fails. While the repository is private,
+  an optional read-only fine-grained token ("Contents: Read") can be stored
+  in `/root/.paperledger_github_token` inside the container.
+- `VERSION` file in the repository; the installer derives its banner version
+  from it and the build refuses to proceed if both drift apart.
+- Verbose mode as a wizard step in the installer: shows the full output of
+  container creation and package installation (warnings and errors are always
+  shown, including the `pct create` task warnings).
+- Web setup: ezBookkeeping token validity as a days input (1-365, same value
+  as in ezBookkeeping) with a live preview of the calculated expiry date.
+
+### Changed
+
+- Webhook instructions now use the Paperless-ngx 3.x placeholders
+  `{{ doc_id }}` and `{{ doc_title }}` everywhere (setup page, README EN/DE,
+  installer summary). Unknown placeholders such as `{{ id }}` make Paperless
+  discard the whole webhook payload.
+- Network scan detects Paperless-ngx via `/api/schema/` and `/api/` (works
+  with 3.6.2, where `/api/documents/` answers 401 without a
+  `WWW-Authenticate` header). TCP pre-check per port: roughly 10 seconds for
+  a /24 instead of several minutes, and no more false positives from
+  basic-auth services.
+- Shorter labels in the installer's TLS menu so nothing is cut off.
+- Token hints corrected: the Paperless-ngx profile token is permanently
+  visible and can be copied at any time; regenerating invalidates the old
+  token. There are no separate tokens anymore.
+- The Paperless URL field shows an example with a hostname in addition to
+  the IP form.
+
+### Fixed
+
+- The headless mode (`--env-file`) summary of the installer printed the
+  wrong webhook placeholders (`{{ id }}`/`{{ title }}`).
+- The setup page showed "no expiry date stored" even after entering a date,
+  because the preview only reflected the saved state.
+
+## [0.0.1] - 2026-12-19
+
+### Added
+
+- Initial alpha release.
+- Bridge service `paperledger.py` (Python standard library only, no
+  dependencies): consumes Paperless-ngx webhooks, extracts date and amount
+  from the document, creates expense bookings in ezBookkeeping, idempotent
+  via `state.db`, dry-run mode, self-test.
+- End-to-end tests `test_paperledger.py` against simulated APIs (offline).
+- Proxmox VE LXC installer in community-script style: entry menu
+  (Default / Advanced / User Defaults), 14-step wizard with Next/Back,
+  storage and bridge detection via `pvesh`, IPv4 (DHCP/static, free-IP scan)
+  and IPv6, optional root password, TLS options for the setup page
+  (self-signed, Proxmox host certificate, plain HTTP).
+- Web-based setup page with login (PBKDF2 hash, session cookie, lockout
+  after 5 failed attempts), first-visit account creation, network scan,
+  connection test including a 0.01 EUR test booking, activity log of
+  processed bookings, EN/DE with automatic browser language detection,
+  light/dark/system theme.
+- README (EN/DE), `env.example`, LICENSE, NOTICE, alpha disclaimer.
+
+[Unreleased]: https://github.com/Athanasie/paperledger/compare/v0.0.2...HEAD
+[0.0.2]: https://github.com/Athanasie/paperledger/compare/v0.0.1...v0.0.2
+[0.0.1]: https://github.com/Athanasie/paperledger/releases/tag/v0.0.1

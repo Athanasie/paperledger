@@ -3,7 +3,7 @@
 > missing or duplicate bookings. Do **not** use it with real bookkeeping
 > data. No warranty — see `LICENSE` and `NOTICE`.
 
-English | [Deutsch](README_DE.md)
+English | [Deutsch](README_DE.md) | [Changelog](CHANGELOG.md)
 
 # Paperledger
 

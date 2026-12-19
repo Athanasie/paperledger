@@ -4,7 +4,7 @@
 > **Nicht** mit echten Buchhaltungsdaten verwenden. Keine Gewährleistung —
 > siehe `LICENSE` und `NOTICE`.
 
-[English](README.md) | Deutsch
+[English](README.md) | Deutsch | [Changelog](CHANGELOG.md)
 
 # Paperledger
 
