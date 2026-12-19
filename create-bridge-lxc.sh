@@ -105,6 +105,13 @@ ui_confirm(){ # $1=Text -> 0=ja 1=nein
   local a=""; printf '%s [j/N]: ' "$1" >&2; IFS= read -r a
   case "$a" in j|J|y|Y) return 0 ;; *) return 1 ;; esac
 }
+ui_msgbox(){ # $1=Ueberschrift $2=Text (Mehrzeilig erlaubt)
+  if [ "$HAS_WHIP" = 1 ]; then
+    whiptail --backtitle "$APP_NAME Installer" --title "$1" --msgbox "$2" 20 92 || abort
+  else
+    printf '\n===== %s =====\n%s\n====================\n' "$1" "$2" >&2
+  fi
+}
 ui_menu(){ # $1=Text, $2=Hoehe, danach "tag|beschreibung" Paare -> tag auf stdout
   local title="$1" height="$2"; shift 2
   local args=() tag desc
@@ -187,9 +194,17 @@ else
   else
     PAPERLESS_URL=$(ui_input "PAPERLESS_URL (z. B. http://192.168.1.10:8000)" "$DEF_PP")
   fi
+  ui_msgbox "PAPERLESS_TOKEN benoetigt" "Falls Sie den API-Token noch nicht haben, erstellen Sie ihn jetzt in Paperless-ngx:
+
+  Einstellungen > API-Zugriff > Token erstellen
+
+Das Token wird nur einmal angezeigt. Kopieren Sie es und fahren Sie fort."
   PAPERLESS_TOKEN=$(ui_secret "PAPERLESS_TOKEN (API-Token aus Paperless: Einstellungen > API-Zugriff)")
   CODE=$(curl -sm8 -o /dev/null -w '%{http_code}' -H "Authorization: Token $PAPERLESS_TOKEN" "$PAPERLESS_URL/api/documents/?page_size=1" || true)
-  [ "$CODE" = "200" ] || die "Paperless-Token/-URL ungueltig (HTTP $CODE). Abbruch."
+  if [ "$CODE" != "200" ]; then
+    die "Paperless-Validierung fehlgeschlagen (HTTP $CODE).
+ Pruefen Sie URL und Token (Einstellungen > API-Zugriff > Token erstellen)."
+  fi
 
   # --- ezBookkeeping ---
   DEF_EBK="${EBK_CANDIDATES[0]:-}"
@@ -198,9 +213,30 @@ else
   else
     EBK_URL=$(ui_input "EBK_URL (z. B. https://192.168.1.20 oder https://ezbookkeeping.example.com)" "$DEF_EBK")
   fi
+  ui_msgbox "EBK_TOKEN benoetigt" "Der ezBookkeeping-API-Token muss vorab manuell erzeugt werden:
+
+1. Server-Konfiguration (Voraussetzung, sonst fehlt die Funktion in der UI):
+   - LXC-Installation: /opt/ezbookkeeping/conf/ezbookkeeping.ini,
+     Abschnitt [security]: enable_generate_api_token = true
+   - Docker: Umgebungsvariable EBK_SECURITY_ENABLE_API_TOKEN=true
+   Danach ezBookkeeping neu starten.
+
+2. In der Weboberflaeche: Benutzer-Einstellungen > Sicherheit >
+   'API-Token generieren'. Das Token wird NUR EINMAL angezeigt -
+   sofort kopieren.
+
+3. Token hier bei der Abfrage einfuegen (oder vorab in eine .env
+   schreiben und den Installer mit --env-file starten)."
   EBK_TOKEN=$(ui_secret "EBK_TOKEN (API-Token aus ezBookkeeping: Benutzer-Einstellungen > Sicherheit)")
   CODE=$(curl -ksm8 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $EBK_TOKEN" "$EBK_URL/api/v1/users/profile/get.json" || true)
-  [ "$CODE" = "200" ] || die "ezBookkeeping-Token/-URL ungueltig (HTTP $CODE). Abbruch (API-Token im Container aktiviert?)."
+  if [ "$CODE" != "200" ]; then
+    case "$CODE" in
+      400|401) die "ezBookkeeping-Token ungueltig (HTTP $CODE). Token erneut erzeugen: Benutzer-Einstellungen > Sicherheit > API-Token generieren." ;;
+      403) die "ezBookkeeping verweigert API-Tokens (HTTP 403). Aktivieren Sie enable_generate_api_token in der Server-Konfiguration und starten Sie ezBookkeeping neu." ;;
+      404) die "ezBookkeeping-URL fehlerhaft oder API nicht erreichbar (HTTP 404). EBK_URL pruefen." ;;
+      *)   die "ezBookkeeping-Validierung fehlgeschlagen (HTTP $CODE). URL und Erreichbarkeit pruefen." ;;
+    esac
+  fi
 
   # --- Konto-Auswahl per API ---
   EBK_ACCOUNT_ID=""

@@ -33,15 +33,23 @@ ezBookkeeping (Ausgangsbuchung mit Tag "Paperless")
 
 ### 1. ezBookkeeping: API-Token aktivieren und erzeugen
 
-1. In der Konfigurationsdatei `enable_api_token` aktivieren (oder die
-   entsprechende Umgebungsvariable setzen), siehe ezBookkeeping-Dokumentation
-   zum Abschnitt Configuration – Security.
-2. ezBookkeeping neu starten.
-3. In der Weboberfläche: Benutzer-Einstellungen → Sicherheit → „Generate Token“.
-   Das Token wird später als `EBK_TOKEN` gesetzt.
-4. Notieren Sie die ID des Kontos, auf das die Ausgaben gebucht werden sollen
+Der API-Token muss manuell erzeugt werden, bevor die Brücke (oder der
+LXC-Installer) konfiguriert wird:
+
+1. API-Token-Funktion in der Serverkonfiguration aktivieren und
+   ezBookkeeping neu starten – ohne diesen Schritt fehlt die Funktion in
+   der Weboberfläche:
+   - LXC-Installation: in `/opt/ezbookkeeping/conf/ezbookkeeping.ini`
+     im Abschnitt `[security]` den Eintrag `enable_generate_api_token = true`
+     ergänzen
+   - Docker: Umgebungsvariable `EBK_SECURITY_ENABLE_API_TOKEN=true` setzen
+2. In der Weboberfläche: Benutzer-Einstellungen → Sicherheit →
+   „API-Token generieren“. Das Token wird **nur einmal** angezeigt und muss
+   sofort kopiert werden. Es wird später als `EBK_TOKEN` gesetzt.
+3. Notieren Sie die ID des Kontos, auf das die Ausgaben gebucht werden sollen
    (`EBK_ACCOUNT_ID`). Die ID steht in der URL, wenn Sie ein Konto in der
-   Weboberfläche öffnen.
+   Weboberfläche öffnen. Der LXC-Installer liest die Kontenliste per API ein
+   und bietet die Konten zur Auswahl an.
 
 ### 2. Paperless-ngx: API-Token erzeugen
 
