@@ -464,20 +464,33 @@ def probe_url(url, timeout=2, relaxed=False):
 
 def looks_like_paperless(url):
     """
-    Paperless-ngx >= 3.x: /api/documents/ answers 401 with the header
-    'WWW-Authenticate: Token' even without credentials; older versions
-    serve /api/ with 200 + 'documents'.
+    Paperless-ngx detection via the API root or schema, both of which
+    contain 'Paperless-ngx' in the body:
+    - >= 3.x: /api/schema/ (OpenAPI) or /api/ (browsable API) answer 200.
+    - older:  /api/ serves 200 with 'documents'.
+    A 401 on /api/documents/ is NOT used as a signal: routers and other
+    basic-auth services answer 401 on every path and cause false positives.
     """
-    for path in ("/api/documents/?page_size=1", "/api/"):
-        st, hdr, body = probe_url(url + path, relaxed=url.startswith("https"))
-        if st == 200 and "documents" in body and path == "/api/":
+    for path in ("/api/schema/", "/api/"):
+        st, hdr, body = probe_url(url + path, timeout=1.5,
+                                  relaxed=url.startswith("https"))
+        if st == 200 and "paperless-ngx" in body.lower():
             return True
-        if path == "/api/documents/" and st in (200, 401, 403):
-            if st == 200:
-                return True
-            if "Token" in (hdr.get("WWW-Authenticate") or hdr.get("Www-Authenticate") or ""):
-                return True
+        if st == 200 and path == "/api/" and "documents" in body:
+            return True
     return False
+
+
+SCAN_PORTS = (80, 443, 8000, 8080, 8081, 8082, 8443)
+
+
+def port_open(ip, port, timeout=0.5):
+    """Cheap TCP connect check; avoids slow HTTP timeouts on closed ports."""
+    try:
+        with socket.create_connection((ip, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 def do_scan(subnet):
@@ -488,24 +501,25 @@ def do_scan(subnet):
     lock = threading.Lock()
 
     def probe(ip):
-        for port in (8000, 8080, 80, 443, 8443):
-            for scheme in ("http", "https"):
+        open_ports = [p for p in SCAN_PORTS if port_open(ip, p)]
+        for port in open_ports:
+            schemes = ("https", "http") if port in (443, 8443) else ("http", "https")
+            for scheme in schemes:
                 u = "%s://%s:%d" % (scheme, ip, port)
-                if u not in found["paperless"] and looks_like_paperless(u):
+                with lock:
+                    already = u in found["paperless"] or u in found["ebk"]
+                if already:
+                    continue
+                if looks_like_paperless(u):
                     with lock:
                         found["paperless"].append(u)
                     break
-        for port in (443, 8080, 8081, 8082, 8000, 80):
-            st, body = call_api("GET", "https://%s:%d/server_settings.js" % (ip, port), timeout=2, relaxed=True)
-            if st == 200 and "EZBOOKKEEPING" in json.dumps(body):
-                with lock:
-                    found["ebk"].append("https://%s:%d" % (ip, port))
-                break
-            st, body = call_api("GET", "http://%s:%d/server_settings.js" % (ip, port), timeout=2)
-            if st == 200 and "EZBOOKKEEPING" in json.dumps(body):
-                with lock:
-                    found["ebk"].append("http://%s:%d" % (ip, port))
-                break
+                st, body = call_api("GET", u + "/server_settings.js",
+                                    timeout=1.5, relaxed=(scheme == "https"))
+                if st == 200 and "EZBOOKKEEPING" in json.dumps(body):
+                    with lock:
+                        found["ebk"].append(u)
+                    break
 
     threads = []
     for i in range(1, 255):
@@ -895,11 +909,12 @@ de: {
   test_conn: "Verbindung testen",
   testing: "Teste ...",
   pp_ok: "OK - Verbindung funktioniert ({n} Dokumente).",
-  pp_tok_hint: "<b>Token finden (ab v3.x):</b> oben rechts auf den Benutzernamen klicken &#8594; <code>Mein Profil</code> &#8594; <code>API-Authentifizierungstoken</code>. Dort kann das Token kopiert oder neu generiert werden (wird nur einmal angezeigt). Es werden keine separaten Tokens mehr erzeugt.",
-  ebk_tok_hint: "<b>Token finden:</b> Einstellungen &#8594; Sicherheit &#8594; Abschnitt <code>Ger\u00e4tesitzungen</code> &#8594; <code>Token generieren</code>. G\u00fcltigkeit 1-365 Tage, es gibt kein dauerhaftes Token - trage das Ablaufdatum unten ein, dann erinnert diese Seite dich rechtzeitig.",
-  tok_until: "Token g\u00fcltig bis (optional, aus EBK: Ger\u00e4tesitzungen)",
-  tok_none: "Kein Ablaufdatum hinterlegt - in EBK unter 'Ger\u00e4tesitzungen' ablesbar.",
-  tok_in: "Token l\u00e4uft ab am {d} (in {n} Tagen).",
+  pp_tok_hint: "<b>Token finden (ab v3.x):</b> oben rechts auf den Benutzernamen klicken &#8594; <code>Mein Profil</code> &#8594; <code>API-Authentifizierungstoken</code>. Das Token bleibt dort dauerhaft sichtbar und kann jederzeit kopiert werden. Separat anlegbare Tokens gibt es nicht mehr; &#8222;Neu generieren&#8220; zieht das alte Token ung\u00fcltig.",
+  ebk_tok_hint: "<b>Token finden:</b> Einstellungen &#8594; Sicherheit &#8594; Abschnitt <code>Ger\u00e4tesitzungen</code> &#8594; <code>Token generieren</code>. G\u00fcltigkeit 1-365 Tage, es gibt kein dauerhaftes Token - trage die Anzahl Tage hier ein (gleicher Wert wie in EBK), dann erinnert diese Seite dich rechtzeitig.",
+  tok_until: "Token-G\u00fcltigkeit in Tagen (aus EBK: Ger\u00e4tesitzungen)",
+  tok_none: "Noch kein Ablaufdatum hinterlegt. Tage-Zahl aus EBK eingeben - das Datum wird beim Speichern berechnet.",
+  tok_in: "Gespeichertes Token l\u00e4uft ab am {d} (in {n} Tagen).",
+  tok_preview: "Wird beim Speichern \u00fcbernommen: l\u00e4uft ab am {d} (in {n} Tagen).",
   tok_expired: "Token ist am {d} abgelaufen - in ezBookkeeping neu generieren und hier neu speichern!",
   ebk_ok: "OK - Token funktioniert, {a} Konten, {c} Kategorien geladen.",
   cat_hint: "ezBookkeeping akzeptiert f\u00fcr Buchungen nur <b>Unterkategorien</b> - die Liste zeigt deshalb nur Ausgabe-Unterkategorien mit vollem Pfad.",
@@ -936,7 +951,7 @@ de: {
   wf_4: "Aktion: <code>Aktion hinzuf\u00fcgen</code> &#8594; Typ <code>Webhook</code> und dann:",
   wf_url_note: "Webhook-URL: <b>http</b> (nicht https) und Port <b>8080</b> (Br\u00fcckendienst) - nicht 8081 (diese Einrichtungsseite)!",
   wf_toggles: "Die Schalter <code>Parameter f\u00fcr Webhook-Inhalt verwenden</code> und <code>Webhook-Payload als JSON senden</code> einschalten.",
-  wf_params: "Webhook-Parameter einzeln als Schl\u00fcssel/Wert-Paare anlegen (es gibt kein JSON-Eingabefeld):",
+  wf_params: "Webhook-Parameter einzeln als Schl\u00fcssel/Wert-Paare anlegen (es gibt kein JSON-Eingabefeld). Die Platzhalter m\u00fcssen exakt so hei\u00dfen wie angegeben (<code>{{ doc_id }}</code>, nicht <code>{{ id }}</code>):",
   wf_header: "Webhook-Kopfzeile: <code>X-Webhook-Token</code> &#8594; Wert von <code>WEBHOOK_TOKEN</code> - das Token zeigt der Button unten.",
   wf_5: "Speichern. <code>Dokument hinzugef\u00fcgt</code> feuert nur f\u00fcr <b>neue</b> Dokumente; vorhandene Dokumente mit dem manuellen Test unten verarbeiten.",
   wf_manual: "Manueller Test f\u00fcr vorhandene Dokumente:",
@@ -985,11 +1000,12 @@ en: {
   test_conn: "Test connection",
   testing: "Testing ...",
   pp_ok: "OK - connection works ({n} documents).",
-  pp_tok_hint: "<b>Where to find the token (v3.x):</b> click your username (top right) &#8594; <code>My profile</code> &#8594; <code>API authentication token</code>. Copy or regenerate the token there (shown only once); there are no separate tokens anymore.",
-  ebk_tok_hint: "<b>Where to find the token:</b> Settings &#8594; Security &#8594; section <code>Device sessions</code> &#8594; <code>Generate token</code>. Valid for 1-365 days, no permanent token - enter the expiry date below so this page can remind you in time.",
-  tok_until: "Token valid until (optional, see EBK: device sessions)",
-  tok_none: "No expiry date stored - it is shown in EBK under 'Device sessions'.",
-  tok_in: "Token expires on {d} (in {n} days).",
+  pp_tok_hint: "<b>Where to find the token (v3.x):</b> click your username (top right) &#8594; <code>My profile</code> &#8594; <code>API authentication token</code>. The token stays visible there permanently and can be copied at any time. There are no separate tokens anymore; regenerating invalidates the old token.",
+  ebk_tok_hint: "<b>Where to find the token:</b> Settings &#8594; Security &#8594; section <code>Device sessions</code> &#8594; <code>Generate token</code>. Valid for 1-365 days, no permanent token - enter the number of days here (same value as in EBK) so this page can remind you in time.",
+  tok_until: "Token validity in days (from EBK: device sessions)",
+  tok_none: "No expiry date stored yet. Enter the number of days from EBK - the date is calculated on save.",
+  tok_in: "Stored token expires on {d} (in {n} days).",
+  tok_preview: "Will be applied on save: expires on {d} (in {n} days).",
   tok_expired: "Token expired on {d} - regenerate it in ezBookkeeping and save it here again!",
   ebk_ok: "OK - token works, {a} accounts, {c} categories loaded.",
   cat_hint: "ezBookkeeping only accepts <b>sub-categories</b> for bookings - the list therefore only shows expense sub-categories with their full path.",
@@ -1026,7 +1042,7 @@ en: {
   wf_4: "Action: <code>Add action</code> &#8594; type <code>Webhook</code> and then:",
   wf_url_note: "Webhook URL: <b>http</b> (not https) and port <b>8080</b> (the bridge service) - not 8081 (this setup page)!",
   wf_toggles: "Enable <code>Use parameters for webhook content</code> and <code>Send webhook payload as JSON</code>.",
-  wf_params: "Add the webhook parameters as individual key/value pairs (there is no JSON input field):",
+  wf_params: "Add the webhook parameters as individual key/value pairs (there is no JSON input field). The placeholders must be named exactly as shown (<code>{{ doc_id }}</code>, not <code>{{ id }}</code>):",
   wf_header: "Webhook header: <code>X-Webhook-Token</code> &#8594; value of <code>WEBHOOK_TOKEN</code> - the button below shows the token.",
   wf_5: "Save. <code>Document added</code> only fires for <b>new</b> documents; process existing ones with the manual test below.",
   wf_manual: "Manual test for existing documents:",
@@ -1169,14 +1185,14 @@ function render(){
    '<button class="sec" id="scan">' + t("scan_btn") + '</button>' +
    '<div id="scanout" class="status"></div><hr>' +
    '<h3>' + t("pp") + '</h3>' +
-   '<div class="row"><div><label>' + t("url") + '</label><input type="text" id="ppUrl" placeholder="http://192.168.1.10:8000"></div>' +
+   '<div class="row"><div><label>' + t("url") + '</label><input type="text" id="ppUrl" placeholder="http://192.168.1.10:8000 or http://paperless.example.com"></div>' +
    '<div><label>' + t("api_token") + '</label><input type="password" id="ppTok"></div></div>' +
    '<div class="hint">' + t("pp_tok_hint") + '</div>' +
    '<button id="ppTest">' + t("test_conn") + '</button><div id="ppStatus" class="status"></div><hr>' +
    '<h3>' + t("ebk") + '</h3>' +
    '<div class="row"><div><label>' + t("url") + '</label><input type="text" id="ebkUrl" placeholder="https://192.168.1.20 or https://ezbookkeeping.example.com"></div>' +
    '<div><label>' + t("api_token") + '</label><input type="password" id="ebkTok"></div></div>' +
-   '<div class="row"><div><label>' + t("tok_until") + '</label><input type="date" id="tokExp"></div></div>' +
+   '<div class="row"><div><label>' + t("tok_until") + '</label><input type="number" id="tokExp" min="1" max="365" step="1" placeholder="30"></div></div>' +
    '<div class="hint">' + t("ebk_tok_hint") + '</div>' +
    '<button id="ebkTest">' + t("test_conn") + '</button><div id="ebkStatus" class="status"></div>' +
    '<div id="expState" class="status"></div>' +
@@ -1216,7 +1232,7 @@ function render(){
    '<li>' + t("wf_url_note") + '</li>' +
    '<li>' + t("wf_toggles") + '</li>' +
    '<li>' + t("wf_params") + '</li>' +
-   '<li class="mono">event &#8594; document_added<br>id &#8594; {{ id }}<br>title &#8594; {{ title }}<br>correspondent &#8594; {{ correspondent }}<br>doc_url &#8594; {{ doc_url }}</li>' +
+   '<li class="mono">event &#8594; document_added<br>id &#8594; {{ doc_id }}<br>title &#8594; {{ doc_title }}<br>correspondent &#8594; {{ correspondent }}<br>doc_url &#8594; {{ doc_url }}</li>' +
    '<li>' + t("wf_header") + '</li></ul></li>' +
    '<li>' + t("wf_5") + '</li>' +
    '</ol>' +
@@ -1251,26 +1267,44 @@ function render(){
   }
   if (data.pp.url) document.getElementById("ppUrl").value = data.pp.url;
   if (data.ebk.url) document.getElementById("ebkUrl").value = data.ebk.url;
-  if (data.state && data.state.token_expiry && data.state.token_expiry.date) {
-    document.getElementById("tokExp").value = data.state.token_expiry.date;
+  if (data.state && data.state.token_expiry && data.state.token_expiry.days_left !== undefined) {
+    document.getElementById("tokExp").value = data.state.token_expiry.days_left;
   }
   renderExpiry();
   updateSummary();
   ["ppUrl","ppTok","ebkUrl","ebkTok","tokExp","acc","defcat","catmap","tag","reqtype","tz","wtok","dry","strict"]
     .forEach(id => { const el = document.getElementById(id); if (el) el.onchange = updateSummary; });
+  const te = document.getElementById("tokExp");
+  if (te) te.oninput = renderExpiry;
+}
+
+function expiryDateFromDays(days){
+  if (isNaN(days) || days < 1) return "";
+  const d = new Date(); d.setHours(0,0,0,0);
+  d.setDate(d.getDate() + days);
+  return d.toISOString().slice(0, 10);
 }
 
 function renderExpiry(){
   const el = document.getElementById("expState");
   if (!el) return;
   const te = (data.state || {}).token_expiry;
+  const input = document.getElementById("tokExp");
+  const days = parseInt((input && input.value) || "", 10);
+  // Live-Vorschau der Tage-Eingabe hat Vorrang vor dem gespeicherten Zustand
+  if (!isNaN(days) && days >= 1) {
+    const date = expiryDateFromDays(days);
+    el.className = "status " + (days <= warnDays() ? "warn" : "ok");
+    el.textContent = tf("tok_preview", {d: date, n: days});
+    return;
+  }
   if (!te || !te.date) { el.className = "status"; el.textContent = t("tok_none"); return; }
   const d = new Date(te.date + "T00:00:00");
   const today = new Date(); today.setHours(0,0,0,0);
-  const days = Math.round((d - today) / 86400000);
-  if (days < 0) { el.className = "status err"; el.textContent = tf("tok_expired", {d: te.date}); }
-  else { el.className = "status " + (days <= warnDays() ? "warn" : "ok");
-         el.textContent = tf("tok_in", {d: te.date, n: days}); }
+  const left = Math.round((d - today) / 86400000);
+  if (left < 0) { el.className = "status err"; el.textContent = tf("tok_expired", {d: te.date}); }
+  else { el.className = "status " + (left <= warnDays() ? "warn" : "ok");
+         el.textContent = tf("tok_in", {d: te.date, n: left}); }
 }
 
 function fillSelect(id, items, noneLabel){
@@ -1350,7 +1384,7 @@ function cfg(){
     paperless_token: document.getElementById("ppTok").value.trim(),
     ebk_url: document.getElementById("ebkUrl").value.trim(),
     ebk_token: document.getElementById("ebkTok").value.trim(),
-    ebk_token_expiry: document.getElementById("tokExp").value,
+    ebk_token_expiry: expiryDateFromDays(parseInt(document.getElementById("tokExp").value, 10)),
     account_id: document.getElementById("acc").value,
     default_category: (document.getElementById("defcat").selectedOptions[0] || {}).text || "",
     category_map: document.getElementById("catmap").value.trim() || "[]",
@@ -1370,7 +1404,7 @@ function updateSummary(){
     "ezBookkeeping: " + c.ebk_url + "\n" +
     "Account ID:    " + c.account_id + "\n" +
     "Dry-Run:       " + (c.dry_run ? "yes" : "no") + "\n" +
-    "Token bis:     " + (c.ebk_token_expiry || "-") + "\n" +
+    "Token bis:     " + (c.ebk_token_expiry ? c.ebk_token_expiry + " (" + (document.getElementById("tokExp").value || "?") + "d)" : "-") + "\n" +
     "Webhook token: " + (c.webhook_token ? "(set)" : "(missing)");
 }
 

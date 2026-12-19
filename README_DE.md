@@ -102,12 +102,15 @@ In der Seitenleiste links: Arbeitsabläufe → „Arbeitsablauf hinzufügen“:
   - „Parameter für Webhook-Inhalt verwenden“ und
     „Webhook-Payload als JSON senden“ einschalten
   - Webhook-Parameter einzeln als Schlüssel/Wert-Paare anlegen (es gibt
-    kein JSON-Eingabefeld):
+    kein JSON-Eingabefeld). Die Platzhalter müssen exakt so heißen wie
+    angegeben (`{{ doc_id }}`, **nicht** `{{ id }}` — unbekannte
+    Platzhalter veranlassen Paperless, den kompletten Payload zu
+    verwerfen, und die Bridge lehnt ihn ab):
     | Schlüssel | Wert |
     | --- | --- |
     | `event` | `document_added` |
-    | `id` | `{{ id }}` |
-    | `title` | `{{ title }}` |
+    | `id` | `{{ doc_id }}` |
+    | `title` | `{{ doc_title }}` |
     | `correspondent` | `{{ correspondent }}` |
     | `doc_url` | `{{ doc_url }}` |
   - Webhook-Kopfzeile: `X-Webhook-Token: <Ihr-Webhook-Token>` (gleicher Wert

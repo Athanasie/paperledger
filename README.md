@@ -93,12 +93,14 @@ In the left sidebar: Workflows → Add workflow:
   - Enable "Use parameters for webhook content" and
     "Send webhook payload as JSON"
   - Webhook parameters (individual key/value pairs — there is no JSON
-    input field):
+    input field). The placeholders must be named exactly as shown
+    (`{{ doc_id }}`, **not** `{{ id }}` — unknown placeholders make
+    Paperless discard the whole payload and the bridge rejects it):
     | Key | Value |
     | --- | --- |
     | `event` | `document_added` |
-    | `id` | `{{ id }}` |
-    | `title` | `{{ title }}` |
+    | `id` | `{{ doc_id }}` |
+    | `title` | `{{ doc_title }}` |
     | `correspondent` | `{{ correspondent }}` |
     | `doc_url` | `{{ doc_url }}` |
   - Webhook header: `X-Webhook-Token: <your-webhook-token>` (same value as
