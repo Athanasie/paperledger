@@ -202,6 +202,20 @@ alles vollständig automatisch:
 - Alternative ohne Oberfläche: `--env-file .env` spielt eine bestehende
   `.env` ein und bietet einen Verbindungstest im Terminal
 
+Direkt von GitHub laden und ausführen (bei einem privaten Repository wird ein
+Fine-grained PAT mit „Contents: Read-only" als `Authorization`-Header benötigt):
+
+```bash
+curl -fsSL -o paperledger-installer.sh https://raw.githubusercontent.com/Athanasie/paperledger/main/paperledger-installer.sh
+bash -n paperledger-installer.sh   # optional: vorher Syntax pruefen
+bash paperledger-installer.sh
+```
+
+Hinweis: `bash -c "$(curl ...)"` funktioniert **nicht** — Linux begrenzt ein
+einzelnes Argument auf 128 KB, und der Installer ist größer (alles steckt in
+einer Datei). Stattdessen Download wie oben oder Prozess-Substitution:
+`bash <(curl -fsSL <url>)`.
+
 ```bash
 bash paperledger-installer.sh                       # Einrichtung per Weboberfläche
 bash paperledger-installer.sh --env-file .env      # bestehende .env verwenden

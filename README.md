@@ -188,6 +188,20 @@ small unprivileged Debian 12 LXC and installs everything:
 - headless alternative: `--env-file .env` deploys an existing .env and
   offers a terminal connection test
 
+Download directly from GitHub and run it (a private repository needs a
+fine-grained PAT with "Contents: Read-only" as the `Authorization` header):
+
+```bash
+curl -fsSL -o paperledger-installer.sh https://raw.githubusercontent.com/Athanasie/paperledger/main/paperledger-installer.sh
+bash -n paperledger-installer.sh   # optional: syntax check first
+bash paperledger-installer.sh
+```
+
+Note: `bash -c "$(curl ...)"` does **not** work — Linux limits a single
+argument to 128 KB and the installer is larger (everything is in one
+file). Use the download above or process substitution:
+`bash <(curl -fsSL <url>)`.
+
 ```bash
 bash paperledger-installer.sh                       # web-based setup
 bash paperledger-installer.sh --env-file .env      # headless with existing .env
