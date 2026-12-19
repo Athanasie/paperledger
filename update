@@ -19,7 +19,7 @@ trap 'rm -rf "$TMP"' EXIT
 
 [ -d "$APP_DIR" ] || { echo "ERROR: $APP_DIR not found - is this the paperledger container?"; exit 1; }
 
-LOCAL_VER="$(cat "$APP_DIR/VERSION" 2>/dev/null || echo unknown)"
+LOCAL_VER="$(tr -d '\r' < "$APP_DIR/VERSION" 2>/dev/null || echo unknown)"
 echo "paperledger update - channel: $CHANNEL - installed version: $LOCAL_VER"
 PL_GH_TOKEN=""
 [ -f "$TOKEN_FILE" ] && PL_GH_TOKEN="$(cat "$TOKEN_FILE")"
@@ -66,7 +66,7 @@ rollback() {
 }
 
 dl VERSION || exit 1
-REMOTE_VER="$(cat "$TMP/VERSION")"
+REMOTE_VER="$(tr -d '\r' < "$TMP/VERSION")"
 if [ "$REMOTE_VER" = "$LOCAL_VER" ]; then
   echo "Already up to date ($LOCAL_VER, channel $CHANNEL)."
   exit 0
