@@ -41,6 +41,12 @@ and this project adheres to
 
 ### Fixed
 
+- Update command / update check: downloads no longer go through
+  raw.githubusercontent.com, which DNS-based ad and privacy filters
+  commonly throttle or block (measured here: 80 seconds versus 0.3
+  seconds for github.com). Both now use the GitHub contents API
+  (api.github.com, "Accept: application/vnd.github.raw") with the same
+  fine-grained token - the same route other container update tools use.
 - Update command / update check: DNS or proxy caches between the
   container and GitHub could serve an outdated VERSION file, so an
   update on the nightly channel reported "Already up to date" although

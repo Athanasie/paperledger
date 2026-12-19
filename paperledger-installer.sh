@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + ALPHA notice - this project is in early testing
 # ---------------------------------------------------------------------------
-VERSION="0.0.5f"
+VERSION="0.0.5g"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -2191,10 +2191,12 @@ def do_updatecheck():
         pass
 
     def fetch(branch):
-        # Cache-Busting gegen veraltete DNS-/Proxy-Caches
-        url = ("https://raw.githubusercontent.com/Athanasie/paperledger/"
-               "%s/VERSION?nc=%d" % (branch, int(time.time() * 1000)))
+        # Via GitHub-Contents-API: der raw-Host wird von manchen
+        # DNS-Filtern gedrosselt oder geblockt.
+        url = ("https://api.github.com/repos/Athanasie/paperledger/"
+               "contents/VERSION?ref=%s" % branch)
         req = urllib.request.Request(url)
+        req.add_header("Accept", "application/vnd.github.raw")
         if tok:
             req.add_header("Authorization", "Bearer " + tok)
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -3938,7 +3940,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.5f' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.5g' > "$TMP/stage/VERSION"
 
 
 cat > "$TMP/stage/update" <<'UPDATE_EOF'
@@ -3957,7 +3959,7 @@ case "$CHANNEL" in
   nightly) ;;
   *) CHANNEL="main" ;;
 esac
-BASE_URL="https://raw.githubusercontent.com/Athanasie/paperledger/$CHANNEL"
+BRANCH="$CHANNEL"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -3968,11 +3970,11 @@ echo "paperledger update - channel: $CHANNEL - installed version: $LOCAL_VER"
 PL_GH_TOKEN=""
 [ -f "$TOKEN_FILE" ] && PL_GH_TOKEN="$(cat "$TOKEN_FILE")"
 
-dl() { # $1 = file name; $2 = optional base URL; $3 = optional destination
-  local base="${2:-$BASE_URL}" dest="${3:-$TMP/$1}"
+dl() { # $1 = file name; $2 = optional branch; $3 = optional destination
+  local branch="${2:-$BRANCH}" dest="${3:-$TMP/$1}"
   local t0="$(date +%s%N)"
   echo "  downloading $1 ..."
-  if BASE_URL="$base" PL_GH_TOKEN="$PL_GH_TOKEN" DEST="$dest" FILE="$1" PL_NOCACHE="$t0" \
+  if BRANCH="$branch" PL_GH_TOKEN="$PL_GH_TOKEN" DEST="$dest" FILE="$1" \
      python3 - <<'DLPYEOF'
 import os, socket, sys, urllib.request, urllib.error
 # IPv4 bevorzugen: ein kaputtes IPv6-Routing laesst urllib auf jeder
@@ -3984,13 +3986,14 @@ def _ipv4_first(*a, **k):
     res.sort(key=lambda x: 0 if x[0] == socket.AF_INET else 1)
     return res
 socket.getaddrinfo = _ipv4_first
-url = os.environ["BASE_URL"] + "/" + os.environ["FILE"]
-# Cache-Busting: Proxys/DNS-Caches sollen nie veraltete Dateien
-# ausliefern (raw.githubusercontent nutzt den Query-String im Cache-Key).
-nc = os.environ.get("PL_NOCACHE", "").strip()
-if nc:
-    url += "?nc=" + nc
+# Downloads laufen ueber die GitHub-Contents-API (api.github.com):
+# der raw-Host wird von manchen DNS-Filtern gedrosselt oder geblockt
+# (im Test: 80s gegen 0.3s). Die API liefert mit
+# "Accept: application/vnd.github.raw" denselben Inhalt.
+url = ("https://api.github.com/repos/Athanasie/paperledger/contents/"
+       + os.environ["FILE"] + "?ref=" + os.environ["BRANCH"])
 req = urllib.request.Request(url)
+req.add_header("Accept", "application/vnd.github.raw")
 tok = os.environ.get("PL_GH_TOKEN", "").strip()
 if tok:
     req.add_header("Authorization", "Bearer " + tok)
@@ -3999,9 +4002,11 @@ try:
         open(os.environ["DEST"], "wb").write(r.read())
 except urllib.error.HTTPError as e:
     print("Download of %s failed (HTTP %s)." % (os.environ["FILE"], e.code))
-    if e.code in (403, 404):
+    if e.code in (401, 403):
         print("If the repository is private, store a read-only GitHub token")
         print("(fine-grained, 'Contents: Read') in /root/.paperledger_github_token")
+    elif e.code == 404:
+        print("File or branch not found on GitHub (wrong channel?)")
     sys.exit(1)
 except Exception as e:
     print("Download of %s failed: %s" % (os.environ["FILE"], e))
@@ -4026,14 +4031,13 @@ REMOTE_VER="$(tr -d '\r' < "$TMP/VERSION")"
 
 # Nightly darf niemals aelter sein als main: ist main aktueller, folgt der
 # Kanal nightly main (kein Downgrade ueber den nightly-Kanal).
-MAIN_URL="https://raw.githubusercontent.com/Athanasie/paperledger/main"
-if [ "$CHANNEL" = "nightly" ] && dl VERSION "$MAIN_URL" "$TMP/VERSION.main"; then
+if [ "$CHANNEL" = "nightly" ] && dl VERSION "main" "$TMP/VERSION.main"; then
   MAIN_VER="$(tr -d '\r' < "$TMP/VERSION.main")"
   NEWEST="$(printf '%s\n%s\n' "$MAIN_VER" "$REMOTE_VER" | sort -V | tail -1)"
   if [ "$NEWEST" != "$REMOTE_VER" ]; then
     echo "  nightly ($REMOTE_VER) is behind main ($MAIN_VER) - using main."
     REMOTE_VER="$MAIN_VER"
-    BASE_URL="$MAIN_URL"
+    BRANCH="main"
   fi
 fi
 

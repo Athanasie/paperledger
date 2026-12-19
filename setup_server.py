@@ -469,10 +469,12 @@ def do_updatecheck():
         pass
 
     def fetch(branch):
-        # Cache-Busting gegen veraltete DNS-/Proxy-Caches
-        url = ("https://raw.githubusercontent.com/Athanasie/paperledger/"
-               "%s/VERSION?nc=%d" % (branch, int(time.time() * 1000)))
+        # Via GitHub-Contents-API: der raw-Host wird von manchen
+        # DNS-Filtern gedrosselt oder geblockt.
+        url = ("https://api.github.com/repos/Athanasie/paperledger/"
+               "contents/VERSION?ref=%s" % branch)
         req = urllib.request.Request(url)
+        req.add_header("Accept", "application/vnd.github.raw")
         if tok:
             req.add_header("Authorization", "Bearer " + tok)
         with urllib.request.urlopen(req, timeout=15) as resp:
