@@ -61,18 +61,26 @@ als `EBK_TOKEN` ab:
      im Abschnitt `[security]` den Eintrag `enable_generate_api_token = true`
      ergänzen
    - Docker: Umgebungsvariable `EBK_SECURITY_ENABLE_API_TOKEN=true` setzen
-2. In der Weboberfläche: Benutzer-Einstellungen → Sicherheit →
-   „API-Token generieren“. Das Token wird **nur einmal** angezeigt und muss
-   sofort kopiert werden. Es wird später als `EBK_TOKEN` gesetzt.
+2. In der Weboberfläche: Einstellungen → Sicherheit → Abschnitt
+   „Gerätesitzungen“ → „Token generieren“. Das Token wird **nur einmal**
+   angezeigt und muss sofort kopiert werden. Gültigkeit 1–365 Tage, ein
+   dauerhaftes Token gibt es nicht. Tragen Sie das Ablaufdatum auch auf der
+   Einrichtungsseite ein — sie zeigt einen Countdown und erinnert Sie
+   rechtzeitig, ein neues Token zu erzeugen.
 3. Notieren Sie die ID des Kontos, auf das die Ausgaben gebucht werden sollen
-   (`EBK_ACCOUNT_ID`). Die ID steht in der URL, wenn Sie ein Konto in der
-   Weboberfläche öffnen. Der LXC-Installer liest die Kontenliste per API ein
-   und bietet die Konten zur Auswahl an.
+   (`EBK_ACCOUNT_ID`). Die Einrichtungsseite liest die Kontenliste per API
+   ein und bietet die Konten zur Auswahl an.
+4. Hinweis: ezBookkeeping akzeptiert für Buchungen nur **Unterkategorien**.
+   Die Kategorien-Auswahl der Einrichtungsseite zeigt deshalb nur
+   Ausgabe-Unterkategorien mit vollem Pfad; auch `CATEGORY_MAP`-Einträge
+   müssen Unterkategorien benennen.
 
 ### 2. Paperless-ngx: API-Token erzeugen
 
-1. Als Administrator: Einstellungen → API-Zugriff → Token erstellen.
-   Das Token wird später als `PAPERLESS_TOKEN` gesetzt.
+1. Oben rechts auf den Benutzernamen klicken → „Mein Profil“ →
+   „API-Authentifizierungstoken“. Token kopieren oder neu generieren —
+   es wird nur einmal angezeigt. Es gibt keine separaten Tokens; dieses
+   Token wird als `PAPERLESS_TOKEN` gesetzt.
 
 ### 3. Workflow in Paperless-ngx anlegen
 
@@ -80,24 +88,34 @@ Dieser Schritt erfolgt nach der Einrichtungsseite: Sie zeigt diese
 Anleitung am Ende noch einmal an — mit der echten Webhook-URL und dem
 tatsächlichen Token Ihrer Installation.
 
-Einstellungen → Workflows → Neuer Workflow:
+In der Seitenleiste links: Arbeitsabläufe → „Arbeitsablauf hinzufügen“:
 
-- Trigger: Document Added
-- Filter: Dokumenttyp = Rechnung (oder Ihr entsprechender Typ/Tag)
-- Aktion: Webhook
-  - URL: `http://<bruecken-host>:8080/webhook/paperless`
-  - Body (JSON):
-    ```json
-    {
-      "event": "document_added",
-      "id": "{{ id }}",
-      "title": "{{ title }}",
-      "correspondent": "{{ correspondent }}",
-      "doc_url": "{{ doc_url }}"
-    }
-    ```
-  - Header: `X-Webhook-Token: <Ihr-Webhook-Token>` (gleicher Wert wie
-    `WEBHOOK_TOKEN` in der .env)
+- Name (z. B. `Paperledger`), Sortierreihenfolge (z. B. `1`),
+  „Aktiviert“ einschalten
+- Auslöser: „Auslöser hinzufügen“ → Typ **Dokument hinzugefügt**.
+  Optional Filter: „Erweiterte Filter“ → „Hat beliebige dieser Tags“ →
+  z. B. Ihr Rechnungs-Tag
+- Aktion: „Aktion hinzufügen“ → Typ **Webhook**
+  - Webhook-URL: `http://<container-ip>:8080/webhook/paperless`
+    (**http**, nicht https, Port **8080** — der Brückendienst, nicht die
+    Einrichtungsseite auf Port 8081)
+  - „Parameter für Webhook-Inhalt verwenden“ und
+    „Webhook-Payload als JSON senden“ einschalten
+  - Webhook-Parameter einzeln als Schlüssel/Wert-Paare anlegen (es gibt
+    kein JSON-Eingabefeld):
+    | Schlüssel | Wert |
+    | --- | --- |
+    | `event` | `document_added` |
+    | `id` | `{{ id }}` |
+    | `title` | `{{ title }}` |
+    | `correspondent` | `{{ correspondent }}` |
+    | `doc_url` | `{{ doc_url }}` |
+  - Webhook-Kopfzeile: `X-Webhook-Token: <Ihr-Webhook-Token>` (gleicher Wert
+    wie `WEBHOOK_TOKEN` in der .env)
+
+„Dokument hinzugefügt“ feuert nur für **neue** Dokumente; vorhandene
+Dokumente lassen sich mit dem auf der Einrichtungsseite gezeigten
+manuellen `curl`-Befehl verarbeiten.
 
 Hinweis: Da die Webhook-URL nur aus Ihrem internen Netz aufgerufen wird,
 braucht der Brückendienst keine öffentliche Erreichbarkeit; Paperless erlaubt
@@ -114,6 +132,7 @@ Kopieren Sie `.env.example` zu `.env` und tragen Sie Ihre Werte ein:
 | `PAPERLESS_TOKEN` | ja | Paperless-API-Token |
 | `EBK_URL` | ja | Basis-URL der ezBookkeeping-Instanz |
 | `EBK_TOKEN` | ja | ezBookkeeping-API-Token (Bearer) |
+| `EBK_TOKEN_EXPIRY` | nein | Ablaufdatum (JJJJ-MM-TT) des EBK-Tokens; die Einrichtungsseite zeigt einen Countdown und warnt rechtzeitig |
 | `EBK_ACCOUNT_ID` | ja | ID des Buchungskontos für Ausgaben |
 | `EBK_DEFAULT_CATEGORY` | nein | Kategorie für nicht zugeordnete Absender |
 | `CATEGORY_MAP` | nein | JSON: Absender-Schlüsselwörter → Kategoriename (siehe unten) |
@@ -157,14 +176,22 @@ alles vollständig automatisch:
 - die Einrichtungsseite (`setup_server.py`, nur Python-Standardbibliothek)
   führt durch die komplette Konfiguration und zeigt an jedem Feld, wo der
   Wert zu finden ist:
+  - Browsersprache wird automatisch erkannt (Deutsch/Englisch), mit
+    Einstellungen für Sprache und Darstellung (hell/dunkel/System)
   - optionaler /24-Netzwerkscan nach Paperless-ngx und ezBookkeeping
   - Live-Validierung beider Dienste mit konkreten Fehlermeldungen (falscher
     Token, serverseitig deaktivierte API-Tokens, falsche URL)
-  - Konto- und Kategorie-Auswahl direkt aus der ezBookkeeping-API
+  - Konto- und Kategorie-Auswahl direkt aus der ezBookkeeping-API (nur
+    Ausgabe-Unterkategorien — ezBookkeeping lehnt Hauptkategorien bei
+    Buchungen ab)
+  - optionales Ablaufdatum für den ezBookkeeping-API-Token mit Countdown
+    und Erinnerungswarnung
   - TLS-Behandlung für selbstsignierte Zertifikate (Zertifikatsbundle plus
     automatischer `/etc/hosts`-Eintrag — keine Code-Änderung am Dienst)
   - schreibt die .env, startet den Dienst und prüft `/healthz`
   - Verbindungstest mit einer 0,01-EUR-Testbuchung (automatisch entfernbar)
+  - Protokoll: zeigt die von paperledger erzeugten Buchungen (über den
+    ezBookkeeping-Tag)
   - Schritt-für-Schritt-Anleitung für den Paperless-ngx-Workflow
 - Alternative ohne Oberfläche: `--env-file .env` spielt eine bestehende
   `.env` ein und bietet einen Verbindungstest im Terminal
@@ -179,9 +206,9 @@ Geheimnisse landen ausschließlich in `/opt/paperledger/.env` im
 Container (chmod 600); weder der Installer noch die Einrichtungsseite geben
 sie in Protokolle aus. Mit `--state-db` eine bestehende
 Idempotenz-Datenbank übernehmen, damit bereits gebuchte Dokumente nicht ein
-zweites Mal gebucht werden. Der Einrichtungsserver lässt sich direkt über
-die Einrichtungsseite deaktivieren und später im Container mit
-`systemctl start paperledger-setup` wieder aktivieren.
+zweites Mal gebucht werden. Die Einrichtungsseite bleibt für spätere
+Anpassungen verfügbar (bei Bedarf im Container mit
+`systemctl stop paperledger-setup` anhalten).
 
 ### Direkt
 

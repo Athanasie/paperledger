@@ -57,42 +57,55 @@ The API token is created manually; the setup page asks for it as `EBK_TOKEN`:
    - LXC installation: in `/opt/ezbookkeeping/conf/ezbookkeeping.ini`,
      section `[security]`, add the entry `enable_generate_api_token = true`
    - Docker: set the environment variable `EBK_SECURITY_ENABLE_API_TOKEN=true`
-2. In the web UI: User Settings → Security → "Generate API Token".
-   The token is shown **only once** and must be copied immediately.
-   It is later used as `EBK_TOKEN`.
+2. In the web UI: Settings → Security → section "Device sessions" →
+   "Generate token". The token is shown **only once** and must be copied
+   immediately. Validity is 1–365 days; there is no permanent token.
+   Enter the expiry date on the setup page as well — it then shows a
+   countdown and warns you in time to generate a new token.
 3. Note the ID of the account the expenses should be booked to
-   (`EBK_ACCOUNT_ID`). The ID is part of the URL when you open an account
-   in the web UI. The LXC installer reads the account list via the API and
-   lets you pick the account.
+   (`EBK_ACCOUNT_ID`). The setup page reads the account list via the API
+   and lets you pick the account.
+4. Note: ezBookkeeping only accepts **sub-categories** for bookings. The
+   category pickers on the setup page therefore only list expense
+   sub-categories (with their full path). Bookings and `CATEGORY_MAP`
+   entries must use sub-category names.
 
 ### 2. Paperless-ngx: create an API token
 
-1. As administrator: Settings → API Access → Create Token.
-   The token is later used as `PAPERLESS_TOKEN`.
+1. Click your username (top right) → "My profile" → "API authentication
+   token". Copy the token (or regenerate it) — it is shown only once.
+   There are no separate tokens; this one is used as `PAPERLESS_TOKEN`.
 
 ### 3. Create the workflow in Paperless-ngx
 
 This step comes after the setup page: at the end it shows these instructions
 again, with the actual webhook URL and token of your installation.
 
-Settings → Workflows → New:
+In the left sidebar: Workflows → Add workflow:
 
-- Trigger: Document Added
-- Filter: document type = invoice (or your matching type/tag)
-- Action: Webhook
-  - URL: `http://<bridge-host>:8080/webhook/paperless`
-  - Body (JSON):
-    ```json
-    {
-      "event": "document_added",
-      "id": "{{ id }}",
-      "title": "{{ title }}",
-      "correspondent": "{{ correspondent }}",
-      "doc_url": "{{ doc_url }}"
-    }
-    ```
-  - Header: `X-Webhook-Token: <your-webhook-token>` (same value as
+- Name (e.g. `Paperledger`), sort order (e.g. `1`), Enabled on
+- Trigger: Add trigger → type **Document added**. Optional filter:
+  Advanced filters → "Has any of these tags" → e.g. your invoice tag
+- Action: Add action → type **Webhook**
+  - Webhook URL: `http://<bridge-ip>:8080/webhook/paperless`
+    (**http**, not https, port **8080** — the bridge service, not the
+    setup page on port 8081)
+  - Enable "Use parameters for webhook content" and
+    "Send webhook payload as JSON"
+  - Webhook parameters (individual key/value pairs — there is no JSON
+    input field):
+    | Key | Value |
+    | --- | --- |
+    | `event` | `document_added` |
+    | `id` | `{{ id }}` |
+    | `title` | `{{ title }}` |
+    | `correspondent` | `{{ correspondent }}` |
+    | `doc_url` | `{{ doc_url }}` |
+  - Webhook header: `X-Webhook-Token: <your-webhook-token>` (same value as
     `WEBHOOK_TOKEN` in the .env)
+
+"Document added" only fires for **new** documents; existing ones can be
+processed with the manual `curl` command shown on the setup page.
 
 Note: since the webhook URL is only called from your internal network, the
 bridge service does not need to be publicly reachable; Paperless allows
@@ -109,6 +122,7 @@ Copy `.env.example` to `.env` and fill in your values:
 | `PAPERLESS_TOKEN` | yes | Paperless API token |
 | `EBK_URL` | yes | Base URL of the ezBookkeeping instance |
 | `EBK_TOKEN` | yes | ezBookkeeping API token (Bearer) |
+| `EBK_TOKEN_EXPIRY` | no | Expiry date (YYYY-MM-DD) of the EBK token; the setup page shows a countdown and warns in time |
 | `EBK_ACCOUNT_ID` | yes | ID of the account expenses are booked to |
 | `EBK_DEFAULT_CATEGORY` | no | Category for unmatched correspondents |
 | `CATEGORY_MAP` | no | JSON: correspondent keywords → category name (see below) |
@@ -150,14 +164,22 @@ small unprivileged Debian 12 LXC and installs everything:
   your own reverse proxy (e.g. Nginx Proxy Manager)
 - the setup page (`setup_server.py`, Python stdlib only) guides through
   the whole configuration with hints where to find each API token:
+  - browser language is detected automatically (German/English), with a
+    settings panel for language and appearance (light/dark/system)
   - optional /24 network scan for Paperless-ngx and ezBookkeeping
   - live validation of both services with specific errors (wrong token,
     API tokens disabled server-side, wrong URL)
   - account and category pickers fed directly from the ezBookkeeping API
+    (only expense sub-categories — ezBookkeeping rejects primary
+    categories for bookings)
+  - optional expiry date for the ezBookkeeping API token with countdown
+    and warning reminder
   - TLS handling for self-signed certificates (certificate bundle plus an
     automatic /etc/hosts mapping - no code change to the service)
   - writes the .env, starts the bridge service and checks /healthz
   - connection test with a 0.01 EUR test booking (auto-removable)
+  - activity log: shows the bookings paperledger created (via the
+    ezBookkeeping tag)
   - step-by-step instructions for the Paperless-ngx workflow
 - headless alternative: `--env-file .env` deploys an existing .env and
   offers a terminal connection test
@@ -171,9 +193,10 @@ bash paperledger-installer.sh --env-file .env --state-db state.db
 Secrets end up exclusively in `/opt/paperledger/.env` inside the
 container (chmod 600); neither the installer nor the setup page prints them
 into logs. Use `--state-db` to import an existing idempotency database so
-that already booked documents are not booked a second time. The setup server
-can be disabled from the setup page itself and re-enabled later with
-`systemctl start paperledger-setup` inside the container.
+that already booked documents are not booked a second time. The setup page
+stays available for later adjustments (stop it with
+`systemctl stop paperledger-setup` inside the container if you really
+want to).
 
 ### Direct
 

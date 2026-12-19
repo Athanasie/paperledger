@@ -1095,14 +1095,15 @@ Failed attempts are rate limited (5 tries, then 15 minutes lockout).
 Endpoints (JSON, guarded by the session cookie):
   POST /api/login          e-mail + password -> session cookie
   POST /api/logout         invalidate the session
-  GET  /api/state          configured? bridge running?
+  GET  /api/state          configured? bridge running? token expiry?
   POST /api/scan           optional /24 network scan for both services
   POST /api/check/paperless
-  POST /api/check/ebk      returns accounts + categories on success
+  POST /api/check/ebk      returns accounts + expense sub-categories
   POST /api/save           write .env, enable+start bridge, health check
   POST /api/test           connection test incl. 0.01 EUR test booking
   POST /api/reveal         returns the WEBHOOK_TOKEN from the .env
-  POST /api/finish         stop and disable this setup server
+  POST /api/log            bookings created by paperledger (via EBK tag)
+  POST /api/finish         completes the setup; the server keeps running
 """
 
 import hashlib
@@ -1459,6 +1460,7 @@ def env_write(cfg):
         "# --- ezBookkeeping ---",
         "EBK_URL=%s" % cfg["ebk_url"],
         "EBK_TOKEN=%s" % cfg["ebk_token"],
+        "EBK_TOKEN_EXPIRY=%s" % (cfg.get("ebk_token_expiry") or ""),
         "EBK_ACCOUNT_ID=%s" % cfg["account_id"],
         "EBK_TIMEZONE=%s" % cfg["timezone"],
         "",
@@ -1498,9 +1500,56 @@ def bridge_healthz():
     return st == 200
 
 
+def token_expiry_info():
+    """Days until the EBK API token expires (date entered by the user)."""
+    raw = env_read("EBK_TOKEN_EXPIRY")
+    if not raw:
+        return None
+    try:
+        import datetime
+        d = datetime.date.fromisoformat(raw.strip())
+        return {"date": raw.strip(),
+                "days_left": (d - datetime.date.today()).days}
+    except ValueError:
+        return None
+
+
 # ---------------------------------------------------------------------------
 # actions
 # ---------------------------------------------------------------------------
+
+def probe_url(url, timeout=2, relaxed=False):
+    """Lightweight probe returning (status, headers, body-text)."""
+    try:
+        ctx = None
+        if url.startswith("https"):
+            ctx = ssl._create_unverified_context() if relaxed else get_ctx()
+        r = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(r, timeout=timeout, context=ctx) as resp:
+            return resp.status, dict(resp.headers), resp.read().decode("utf-8", "replace")[:500]
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers), ""
+    except Exception:
+        return 0, {}, ""
+
+
+def looks_like_paperless(url):
+    """
+    Paperless-ngx >= 3.x: /api/documents/ answers 401 with the header
+    'WWW-Authenticate: Token' even without credentials; older versions
+    serve /api/ with 200 + 'documents'.
+    """
+    for path in ("/api/documents/?page_size=1", "/api/"):
+        st, hdr, body = probe_url(url + path, relaxed=url.startswith("https"))
+        if st == 200 and "documents" in body and path == "/api/":
+            return True
+        if path == "/api/documents/" and st in (200, 401, 403):
+            if st == 200:
+                return True
+            if "Token" in (hdr.get("WWW-Authenticate") or hdr.get("Www-Authenticate") or ""):
+                return True
+    return False
+
 
 def do_scan(subnet):
     if not re.match(r"^\d+\.\d+\.\d+\.0/24$", subnet or ""):
@@ -1510,17 +1559,13 @@ def do_scan(subnet):
     lock = threading.Lock()
 
     def probe(ip):
-        for port in (8000, 8080, 80, 443):
-            st, body = call_api("GET", "http://%s:%d/api/" % (ip, port), timeout=2)
-            if st == 200 and "documents" in json.dumps(body):
-                with lock:
-                    found["paperless"].append("http://%s:%d" % (ip, port))
-                break
-            st, body = call_api("GET", "https://%s:%d/api/" % (ip, port), timeout=2, relaxed=True)
-            if st == 200 and "documents" in json.dumps(body):
-                with lock:
-                    found["paperless"].append("https://%s:%d" % (ip, port))
-                break
+        for port in (8000, 8080, 80, 443, 8443):
+            for scheme in ("http", "https"):
+                u = "%s://%s:%d" % (scheme, ip, port)
+                if u not in found["paperless"] and looks_like_paperless(u):
+                    with lock:
+                        found["paperless"].append(u)
+                    break
         for port in (443, 8080, 8081, 8082, 8000, 80):
             st, body = call_api("GET", "https://%s:%d/server_settings.js" % (ip, port), timeout=2, relaxed=True)
             if st == 200 and "EZBOOKKEEPING" in json.dumps(body):
@@ -1595,18 +1640,24 @@ def do_check_ebk(url, token):
     if st2 == 200:
         for a in body.get("result") or []:
             accounts.append({"id": str(a.get("id")), "name": a.get("name")})
+    # categories come grouped by transaction type (1 = income, 2 = expense,
+    # 3 = transfer). ezBookkeeping only accepts SUB-categories for bookings,
+    # so only offer those, with their full path to keep duplicates apart.
     categories = []
     st3, body = call_api("GET", url + "/api/v1/transaction/categories/list.json", auth)
     if st3 == 200:
         res = body.get("result")
-        lists = res.values() if isinstance(res, dict) else [res]
-        def walk(items):
-            for it in items or []:
-                if isinstance(it, dict):
-                    categories.append({"id": str(it.get("id")), "name": it.get("name")})
-                    walk(it.get("subCategories"))
-        for lst in lists:
-            walk(lst)
+        if isinstance(res, dict):
+            def walk(items, prefix):
+                for it in items or []:
+                    if isinstance(it, dict):
+                        full = prefix + str(it.get("name", ""))
+                        subs = it.get("subCategories") or []
+                        if subs:
+                            walk(subs, full + " > ")
+                        else:
+                            categories.append({"id": str(it.get("id")), "name": full})
+            walk(res.get("2") or [], "")
     return {"ok": True, "url": url, "notes": notes,
             "accounts": accounts, "categories": categories}
 
@@ -1632,6 +1683,7 @@ def do_save(cfg):
     cfg.setdefault("category_map", "[]")
     cfg.setdefault("required_document_type", "")
     cfg.setdefault("timezone", "Europe/Berlin")
+    cfg.setdefault("ebk_token_expiry", "")
     cfg.setdefault("dry_run", True)
     cfg.setdefault("amount_strict", True)
     env_write(cfg)
@@ -1676,17 +1728,40 @@ def do_test(keep):
     auth = {"Authorization": "Bearer " + ebk_tok, "X-Timezone-Name": tz}
     cat_id = None
     st, body = call_api("GET", ebk_url + "/api/v1/transaction/categories/list.json", auth)
+    subs = []          # (id, full path) - only expense SUB-categories
+    by_plain = {}       # plain name -> [ids]
     if st == 200:
         res = body.get("result")
-        lists = res.values() if isinstance(res, dict) else [res]
-        names = {}
-        def walk(items):
-            for it in items or []:
-                names[str(it.get("name", "")).lower()] = str(it.get("id"))
-                walk(it.get("subCategories"))
-        for lst in lists:
-            walk(lst)
-        cat_id = names.get(def_cat.lower())
+        if isinstance(res, dict):
+            def walk(items, prefix):
+                for it in items or []:
+                    if isinstance(it, dict):
+                        full = prefix + str(it.get("name", ""))
+                        kids = it.get("subCategories") or []
+                        if kids:
+                            walk(kids, full + " > ")
+                        else:
+                            subs.append((str(it.get("id")), full))
+                            by_plain.setdefault(str(it.get("name", "")).lower(), []).append(str(it.get("id")))
+            walk(res.get("2") or [], "")
+    if def_cat:
+        want = def_cat.lower()
+        for sid, full in subs:
+            if full.lower() == want:
+                cat_id = sid
+                break
+        if not cat_id and len(by_plain.get(want) or []) == 1:
+            cat_id = by_plain[want][0]
+    if not cat_id:
+        if not subs:
+            result["error"] = ("No expense sub-category found in ezBookkeeping. "
+                               "Bookings require a sub-category (e.g. 'Ausgaben > "
+                               "Verschiedenes' below a primary category) - create "
+                               "one in ezBookkeeping first.")
+            return result
+        cat_id, used = subs[0]
+        result["category_used"] = used
+        result["category_fallback"] = True
     try:
         off = time.localtime().tm_gmtoff // 60
     except AttributeError:
@@ -1698,7 +1773,8 @@ def do_test(keep):
         payload["categoryId"] = cat_id
     st, body = call_api("POST", ebk_url + "/api/v1/transactions/add.json", auth, payload)
     if st != 200 or not (body.get("result") or {}).get("id"):
-        result["error"] = "Test booking failed (HTTP %s)" % st
+        detail = body.get("errorMessage") or ""
+        result["error"] = "Test booking failed (HTTP %s)%s" % (st, ": " + detail if detail else "")
         return result
     txid = body["result"]["id"]
     result["booked_id"] = txid
@@ -1710,12 +1786,59 @@ def do_test(keep):
 
 
 def do_finish():
-    def later():
-        time.sleep(1)
-        systemctl("stop", SETUP_SERVICE)
-        systemctl("disable", SETUP_SERVICE)
-    threading.Timer(1.0, later).start()
-    return {"ok": True}
+    # The setup server intentionally keeps running so the configuration
+    # can be adjusted later. Nothing to stop here.
+    return {"ok": True, "message": "still-running"}
+
+
+def do_log():
+    """
+    Activity log: the bookings paperledger created in ezBookkeeping,
+    found via the tag (default 'Paperless') in the transaction list.
+    """
+    out = {"ok": False, "items": [], "dry_run": None}
+    ebk_url = env_read("EBK_URL")
+    ebk_tok = env_read("EBK_TOKEN")
+    tz = env_read("EBK_TIMEZONE") or "Europe/Berlin"
+    tag_name = env_read("EBK_TAG_NAME") or "Paperless"
+    out["dry_run"] = (env_read("DRY_RUN") or "true").lower() != "false"
+    if not ebk_url or not ebk_tok:
+        out["error"] = "not configured yet"
+        return out
+    auth = {"Authorization": "Bearer " + ebk_tok, "X-Timezone-Name": tz}
+    tag_id = None
+    st, body = call_api("GET", ebk_url + "/api/v1/transaction/tags/list.json", auth)
+    if st == 200:
+        for t in body.get("result") or []:
+            if str(t.get("name", "")).lower() == tag_name.lower():
+                tag_id = str(t.get("id"))
+                break
+    out["tag"] = tag_name
+    if not tag_id:
+        out["note"] = ("Tag '%s' does not exist in ezBookkeeping yet - "
+                       "no automatic bookings so far." % tag_name)
+        out["ok"] = True
+        return out
+    st, body = call_api("GET", ebk_url + "/api/v1/transactions/list.json?page=1&count=50&tagId=" + tag_id, auth)
+    if st != 200:
+        out["error"] = "ezBookkeeping list failed (HTTP %s)%s" % (
+            st, ": " + (body.get("errorMessage") or "") if isinstance(body, dict) and body.get("errorMessage") else "")
+        return out
+    for it in (body.get("result") or {}).get("items") or []:
+        acct = it.get("sourceAccount") or {}
+        cat = it.get("category") or {}
+        out["items"].append({
+            "id": str(it.get("id")),
+            "time": it.get("time"),
+            "amount": it.get("sourceAmount"),
+            "type": it.get("type"),
+            "account": acct.get("name") if isinstance(acct, dict) else str(acct),
+            "category": cat.get("name") if isinstance(cat, dict) else str(cat),
+            "comment": it.get("comment") or "",
+            "test": "connection test" in (it.get("comment") or "").lower(),
+        })
+    out["ok"] = True
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1730,62 +1853,275 @@ PAGE = r"""<!DOCTYPE html>
 <title>Paperledger - Setup</title>
 <style>
 :root{--bg:#0f1115;--card:#171a21;--line:#262b36;--tx:#e8eaf0;--dim:#9aa3b2;
---acc:#4f8cff;--ok:#3fb96e;--err:#e05555;--warn:#e0a34f}
+--acc:#4f8cff;--ok:#3fb96e;--err:#e05555;--warn:#e0a34f;--inp:#101318;
+--hintbg:#101724;--hintln:#23364f;--tag:#232a37;--mono:#0c0e12}
+html.light{--bg:#eef1f6;--card:#ffffff;--line:#d5dae4;--tx:#1a2230;--dim:#5b6676;
+--inp:#f4f6fa;--hintbg:#e8effc;--hintln:#c4d4f0;--tag:#e2e7f0;--mono:#f0f2f7}
 *{box-sizing:border-box}
 body{margin:0;font:15px/1.5 system-ui,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--tx)}
 .wrap{max-width:880px;margin:0 auto;padding:24px 16px 80px}
 h1{font-size:22px;margin:0 0 4px}
 h1 small{color:var(--dim);font-weight:400;font-size:14px}
+.toprow{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:10px;
 padding:20px;margin:16px 0}
 .card h2{font-size:16px;margin:0 0 12px;color:var(--acc)}
 .card h3{font-size:14px;margin:16px 0 8px}
 label{display:block;margin:10px 0 4px;color:var(--dim);font-size:13px}
-input[type=text],input[type=password],select,textarea{width:100%;padding:9px 11px;
-border:1px solid var(--line);border-radius:8px;background:#101318;color:var(--tx);
+input[type=text],input[type=password],input[type=date],select,textarea{width:100%;
+padding:9px 11px;border:1px solid var(--line);border-radius:8px;background:var(--inp);color:var(--tx);
 font:inherit}
 textarea{min-height:70px;resize:vertical}
 button{padding:9px 16px;border:0;border-radius:8px;background:var(--acc);
 color:#fff;font:inherit;cursor:pointer;margin-top:10px}
-button.sec{background:#232a37;color:var(--tx)}
+button.sec{background:var(--tag);color:var(--tx)}
 button:disabled{opacity:.5;cursor:default}
-.hint{background:#101724;border:1px solid #23364f;border-left:3px solid var(--acc);
+.hint{background:var(--hintbg);border:1px solid var(--hintln);border-left:3px solid var(--acc);
 border-radius:8px;padding:10px 14px;color:var(--dim);font-size:13px;margin-top:8px}
 .hint b{color:var(--tx)}
-.hint code{background:#0c0e12;padding:1px 5px;border-radius:4px}
+.hint code{background:var(--mono);padding:1px 5px;border-radius:4px}
 .status{margin-top:8px;font-size:14px;min-height:20px}
 .ok{color:var(--ok)}.err{color:var(--err)}.warn{color:var(--warn)}
 .row{display:flex;gap:12px;flex-wrap:wrap}
 .row>div{flex:1;min-width:220px}
-.tag{display:inline-block;background:#232a37;border-radius:6px;padding:2px 8px;
+.tag{display:inline-block;background:var(--tag);border-radius:6px;padding:2px 8px;
 margin:2px 4px 2px 0;font-size:13px;cursor:pointer}
-.tag:hover{background:var(--acc)}
+.tag:hover{background:var(--acc);color:#fff}
 .check{display:flex;align-items:center;gap:8px;margin-top:12px;color:var(--tx);font-size:14px}
 .check input{width:auto}
-.mono{font-family:ui-monospace,Consolas,monospace;background:#0c0e12;
+.mono{font-family:ui-monospace,Consolas,monospace;background:var(--mono);
 padding:8px 10px;border-radius:6px;overflow:auto;font-size:13px}
 .steps{display:flex;gap:8px;margin:18px 0 0;flex-wrap:wrap}
 .steps span{flex:1;text-align:center;padding:6px;border-bottom:2px solid var(--line);
 color:var(--dim);font-size:13px;min-width:100px}
 .steps span.on{border-color:var(--acc);color:var(--tx)}
 .hidden{display:none}
-.alpha{background:#3a1414;border:1px solid #7a2020;border-left:4px solid var(--err);
-border-radius:8px;padding:12px 16px;margin:14px 0;color:#ffb3b3;font-size:14px;
-font-weight:600}
+.alpha{background:#3a1414;border:1px solid #7a2020;border-left:4px solid #e05555;
+border-radius:8px;padding:12px 16px;margin:14px 0;color:#ffb3b3;font-size:14px}
+html.light .alpha{background:#fdeaea;border-color:#f3b8b8;color:#8f2020}
 hr{border:0;border-top:1px solid var(--line);margin:18px 0}
+table.log{width:100%;border-collapse:collapse;font-size:13px;margin-top:10px}
+table.log th,table.log td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}
+table.log th{color:var(--dim);font-weight:400}
+.badge{display:inline-block;background:var(--tag);border-radius:6px;padding:1px 6px;font-size:11px}
+ol.wf{margin:8px 0 0;padding-left:22px}
+ol.wf li{margin-bottom:8px}
+ul.wfkv{margin:6px 0;padding:0;list-style:none}
+ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px 0}
 </style>
 </head>
 <body><div class="wrap">
-<div class="alpha">ALPHA SOFTWARE (v0.0.1) &mdash; NOT READY FOR USE. This project is
-in early testing. The bridge may create wrong, missing or duplicate bookings.
-Do not use it with real bookkeeping data.</div>
-<h1>Paperledger <small>&#183; setup (Paperless-ngx &#8594; ezBookkeeping)</small></h1>
+<div class="alpha" id="alphaBox"></div>
+<div class="toprow">
+<h1>Paperledger <small id="subtitle"></small></h1>
+<button class="sec" id="settingsBtn" style="margin-top:0"></button>
+</div>
+<div class="card hidden" id="settingsCard">
+  <div class="row">
+    <div><label id="lblLang"></label>
+      <select id="selLang"><option value="de">Deutsch</option><option value="en">English</option></select></div>
+    <div><label id="lblTheme"></label>
+      <select id="selTheme"><option value="system"></option><option value="light"></option><option value="dark"></option></select></div>
+    <div><label id="lblWarn"></label>
+      <input type="text" id="warnDays" style="max-width:110px"></div>
+  </div>
+</div>
 <div id="app"></div>
 </div>
 <script>
 "use strict";
 const app = document.getElementById("app");
-let data = {accounts: [], categories: [], pp: {}, ebk: {}};
+let data = {accounts: [], categories: [], pp: {}, ebk: {}, state: {}, logged: false};
+
+const I18N = {
+de: {
+  alpha: "ALPHA-SOFTWARE (v0.0.1) - NOCH NICHT FERTIG.",
+  alpha_text: "Dieses Projekt befindet sich in der fr\u00fchen Testphase. Die Br\u00fccke kann falsche, fehlende oder doppelte Buchungen erzeugen. Nicht mit echten Buchhaltungsdaten verwenden.",
+  subtitle: "Einrichtung (Paperless-ngx &#8594; ezBookkeeping)",
+  settings: "Einstellungen",
+  language: "Sprache",
+  appearance: "Darstellung",
+  th_system: "System", th_light: "Hell", th_dark: "Dunkel",
+  warn_days: "Token-Ablauf-Warnung ab (Tage)",
+  login_title: "Anmelden",
+  email: "E-Mail-Adresse",
+  password: "Passwort",
+  login_btn: "Anmelden",
+  login_wrong: "E-Mail oder Passwort ist falsch.",
+  login_hint: "E-Mail-Adresse und Passwort wurden bei der Installation festgelegt. Nach 5 fehlgeschlagenen Versuchen sperrt die Anmeldung f\u00fcr 15 Minuten.",
+  logout: "Abmelden",
+  steps: ["Dienste", "Buchung", "Speichern", "Test &amp; Arbeitsablauf"],
+  scan_btn: "Netzwerk durchsuchen (optional)",
+  scanning: "Durchsuche das lokale /24-Netzwerk ...",
+  scan_pick: "Ergebnis anklicken zum \u00dcbernehmen:",
+  scan_none: "Keine Dienste gefunden.",
+  pp: "Paperless-ngx",
+  ebk: "ezBookkeeping",
+  url: "URL",
+  api_token: "API-Token",
+  test_conn: "Verbindung testen",
+  testing: "Teste ...",
+  pp_ok: "OK - Verbindung funktioniert ({n} Dokumente).",
+  pp_tok_hint: "<b>Token finden (ab v3.x):</b> oben rechts auf den Benutzernamen klicken &#8594; <code>Mein Profil</code> &#8594; <code>API-Authentifizierungstoken</code>. Dort kann das Token kopiert oder neu generiert werden (wird nur einmal angezeigt). Es werden keine separaten Tokens mehr erzeugt.",
+  ebk_tok_hint: "<b>Token finden:</b> Einstellungen &#8594; Sicherheit &#8594; Abschnitt <code>Ger\u00e4tesitzungen</code> &#8594; <code>Token generieren</code>. G\u00fcltigkeit 1-365 Tage, es gibt kein dauerhaftes Token - trage das Ablaufdatum unten ein, dann erinnert diese Seite dich rechtzeitig.",
+  tok_until: "Token g\u00fcltig bis (optional, aus EBK: Ger\u00e4tesitzungen)",
+  tok_none: "Kein Ablaufdatum hinterlegt - in EBK unter 'Ger\u00e4tesitzungen' ablesbar.",
+  tok_in: "Token l\u00e4uft ab am {d} (in {n} Tagen).",
+  tok_expired: "Token ist am {d} abgelaufen - in ezBookkeeping neu generieren und hier neu speichern!",
+  ebk_ok: "OK - Token funktioniert, {a} Konten, {c} Kategorien geladen.",
+  cat_hint: "ezBookkeeping akzeptiert f\u00fcr Buchungen nur <b>Unterkategorien</b> - die Liste zeigt deshalb nur Ausgabe-Unterkategorien mit vollem Pfad.",
+  choose_acc: "(Konto w\u00e4hlen)",
+  no_cat: "-",
+  acc_lbl: "Konto f\u00fcr Ausgaben (EBK_ACCOUNT_ID)",
+  defcat_lbl: "Standardkategorie f\u00fcr nicht zugeordnete Absender",
+  catmap_lbl: "CATEGORY_MAP (JSON, Schl\u00fcsselw\u00f6rter &#8594; Kategorie)",
+  catmap_hint: "Schl\u00fcsselw\u00f6rter werden gegen Absender und Titel gepr\u00fcft (Gro\u00df-/Kleinschreibung egal). Kategorienamen m\u00fcssen Unterkategorien in ezBookkeeping sein.",
+  tag_lbl: "Tag f\u00fcr automatische Buchungen",
+  reqtype_lbl: "Erforderlicher Dokumenttyp (optional)",
+  tz_lbl: "Zeitzone",
+  wtok_lbl: "Webhook-Token",
+  wgen: "Webhook-Token erzeugen",
+  dry_lbl: "Mit DRY_RUN=true starten (nur loggen, nicht buchen)",
+  strict_lbl: "AMOUNT_STRICT (nur an Schl\u00fcsselw\u00f6rter gebundene Betr\u00e4ge)",
+  save_btn: "Speichern und Br\u00fcckendienst starten",
+  saving: "Speichere und starte ...",
+  saved_ok: "Dienst gestartet. Gesundheitspr\u00fcfung bestanden.",
+  saved_start_fail: "Dienst-Start meldet: {s}. ",
+  saved_health_fail: "Gesundheitspr\u00fcfung FEHLGESCHLAGEN - Log pr\u00fcfen.",
+  wtok_missing: "Erst ein Webhook-Token erzeugen.",
+  del_test_lbl: "0,01-EUR-Testbuchung danach wieder l\u00f6schen",
+  ctest_btn: "Verbindungstest ausf\u00fchren (Paperless-Lesezugriff + 0,01-EUR-Testbuchung)",
+  ctest_run: "Verbindungstest l\u00e4uft ...",
+  ct_pp: "Paperless-Lesezugriff", ct_ok: "OK", ct_fail: "FEHLGESCHLAGEN",
+  ct_book: "Testbuchung", ct_created: "erstellt (ID {i})", ct_del: "wieder gel\u00f6scht", ct_nodel: "NICHT gel\u00f6scht (bitte manuell entfernen)",
+  cat_used: "Testbuchung nutzt Kategorie '{c}' (Standardkategorie nicht gesetzt oder keine Unterkategorie - erste verf\u00fcgbare Unterkategorie verwendet).",
+  wf_title: "Arbeitsablauf in Paperless-ngx",
+  wf_intro: "In Paperless-ngx (deutsche Oberfl\u00e4che) so anlegen:",
+  wf_1: "In der Seitenleiste links <code>Arbeitsabl\u00e4ufe</code> \u00f6ffnen &#8594; <code>Arbeitsablauf hinzuf\u00fcgen</code>.",
+  wf_2: "Name festlegen (z. B. <code>Paperledger</code>), Sortierreihenfolge (z. B. <code>1</code>), <code>Aktiviert</code> einschalten.",
+  wf_3: "Ausl\u00f6ser: <code>Ausl\u00f6ser hinzuf\u00fcgen</code> &#8594; Typ <code>Dokument hinzugef\u00fcgt</code>. Optional Filter: <code>Erweiterte Filter</code> &#8594; <code>Hat beliebige dieser Tags</code> &#8594; z. B. Tag <code>Rechnung</code>.",
+  wf_4: "Aktion: <code>Aktion hinzuf\u00fcgen</code> &#8594; Typ <code>Webhook</code> und dann:",
+  wf_url_note: "Webhook-URL: <b>http</b> (nicht https) und Port <b>8080</b> (Br\u00fcckendienst) - nicht 8081 (diese Einrichtungsseite)!",
+  wf_toggles: "Die Schalter <code>Parameter f\u00fcr Webhook-Inhalt verwenden</code> und <code>Webhook-Payload als JSON senden</code> einschalten.",
+  wf_params: "Webhook-Parameter einzeln als Schl\u00fcssel/Wert-Paare anlegen (es gibt kein JSON-Eingabefeld):",
+  wf_header: "Webhook-Kopfzeile: <code>X-Webhook-Token</code> &#8594; Wert von <code>WEBHOOK_TOKEN</code> - das Token zeigt der Button unten.",
+  wf_5: "Speichern. <code>Dokument hinzugef\u00fcgt</code> feuert nur f\u00fcr <b>neue</b> Dokumente; vorhandene Dokumente mit dem manuellen Test unten verarbeiten.",
+  wf_manual: "Manueller Test f\u00fcr vorhandene Dokumente:",
+  reveal_btn: "Webhook-Token anzeigen",
+  tok_notconf: "(noch nicht konfiguriert)",
+  finish_btn: "Einrichtung abschlie\u00dfen",
+  finish_msg: "Einrichtung abgeschlossen. Diese Seite bleibt verf\u00fcgbar - die Konfiguration kann jederzeit hier angepasst werden.",
+  log_title: "Protokoll: verarbeitete Buchungen",
+  log_btn: "Verarbeitete Buchungen anzeigen",
+  log_refresh: "Aktualisieren",
+  log_empty: "Noch keine automatischen Buchungen: Tag '{t}' existiert noch nicht in ezBookkeeping (er wird mit der ersten Buchung angelegt).",
+  log_none: "Keine Buchungen mit Tag '{t}' gefunden.",
+  log_dry: "Achtung: Der Dienst l\u00e4uft im Dry-Run - es werden keine Buchungen erzeugt.",
+  log_cols: ["Datum", "Betrag", "Konto", "Kategorie", "Kommentar"],
+  log_test: "Test"
+},
+en: {
+  alpha: "ALPHA SOFTWARE (v0.0.1) - NOT READY FOR USE.",
+  alpha_text: "This project is in early testing. The bridge may create wrong, missing or duplicate bookings. Do not use it with real bookkeeping data.",
+  subtitle: "setup (Paperless-ngx &#8594; ezBookkeeping)",
+  settings: "Settings",
+  language: "Language",
+  appearance: "Appearance",
+  th_system: "System", th_light: "Light", th_dark: "Dark",
+  warn_days: "Token expiry warning from (days)",
+  login_title: "Log in",
+  email: "E-mail address",
+  password: "Password",
+  login_btn: "Log in",
+  login_wrong: "E-mail or password is wrong.",
+  login_hint: "Use the e-mail address and password chosen during the installation. After 5 failed attempts the login locks for 15 minutes.",
+  logout: "Log out",
+  steps: ["Services", "Booking", "Save", "Test &amp; workflow"],
+  scan_btn: "Scan network (optional)",
+  scanning: "Scanning the local /24 network ...",
+  scan_pick: "Click a result to use it:",
+  scan_none: "No services found.",
+  pp: "Paperless-ngx",
+  ebk: "ezBookkeeping",
+  url: "URL",
+  api_token: "API token",
+  test_conn: "Test connection",
+  testing: "Testing ...",
+  pp_ok: "OK - connection works ({n} documents).",
+  pp_tok_hint: "<b>Where to find the token (v3.x):</b> click your username (top right) &#8594; <code>My profile</code> &#8594; <code>API authentication token</code>. Copy or regenerate the token there (shown only once); there are no separate tokens anymore.",
+  ebk_tok_hint: "<b>Where to find the token:</b> Settings &#8594; Security &#8594; section <code>Device sessions</code> &#8594; <code>Generate token</code>. Valid for 1-365 days, no permanent token - enter the expiry date below so this page can remind you in time.",
+  tok_until: "Token valid until (optional, see EBK: device sessions)",
+  tok_none: "No expiry date stored - it is shown in EBK under 'Device sessions'.",
+  tok_in: "Token expires on {d} (in {n} days).",
+  tok_expired: "Token expired on {d} - regenerate it in ezBookkeeping and save it here again!",
+  ebk_ok: "OK - token works, {a} accounts, {c} categories loaded.",
+  cat_hint: "ezBookkeeping only accepts <b>sub-categories</b> for bookings - the list therefore only shows expense sub-categories with their full path.",
+  choose_acc: "(choose account)",
+  no_cat: "-",
+  acc_lbl: "Account for expenses (EBK_ACCOUNT_ID)",
+  defcat_lbl: "Default category for unmatched senders",
+  catmap_lbl: "CATEGORY_MAP (JSON, keywords &#8594; category)",
+  catmap_hint: "Keywords are matched against correspondent and title (case-insensitive). Category names must be sub-categories in ezBookkeeping.",
+  tag_lbl: "Tag for automatic bookings",
+  reqtype_lbl: "Required document type (optional)",
+  tz_lbl: "Timezone",
+  wtok_lbl: "Webhook token",
+  wgen: "Generate webhook token",
+  dry_lbl: "Start with DRY_RUN=true (log only, no bookings)",
+  strict_lbl: "AMOUNT_STRICT (only keyword-bound amounts)",
+  save_btn: "Save and start the bridge service",
+  saving: "Saving and starting ...",
+  saved_ok: "Service started. Health check passed.",
+  saved_start_fail: "Service start reported: {s}. ",
+  saved_health_fail: "Health check FAILED - check the logs.",
+  wtok_missing: "Generate a webhook token first.",
+  del_test_lbl: "Delete the 0.01 EUR test booking afterwards",
+  ctest_btn: "Run connection test (Paperless read access + 0.01 EUR test booking)",
+  ctest_run: "Running connection test ...",
+  ct_pp: "Paperless read", ct_ok: "OK", ct_fail: "FAILED",
+  ct_book: "Test booking", ct_created: "created (ID {i})", ct_del: "deleted again", ct_nodel: "NOT deleted (please remove manually)",
+  cat_used: "Test booking uses category '{c}' (default category not set or not a sub-category - first available sub-category was used).",
+  wf_title: "Workflow in Paperless-ngx",
+  wf_intro: "Create it in Paperless-ngx (English UI) like this:",
+  wf_1: "In the left sidebar open <code>Workflows</code> &#8594; <code>Add workflow</code>.",
+  wf_2: "Set a name (e.g. <code>Paperledger</code>), sort order (e.g. <code>1</code>) and switch <code>Enabled</code> on.",
+  wf_3: "Trigger: <code>Add trigger</code> &#8594; type <code>Document added</code>. Optional filter: <code>Advanced filters</code> &#8594; <code>Has any of these tags</code> &#8594; e.g. tag <code>Rechnung</code>.",
+  wf_4: "Action: <code>Add action</code> &#8594; type <code>Webhook</code> and then:",
+  wf_url_note: "Webhook URL: <b>http</b> (not https) and port <b>8080</b> (the bridge service) - not 8081 (this setup page)!",
+  wf_toggles: "Enable <code>Use parameters for webhook content</code> and <code>Send webhook payload as JSON</code>.",
+  wf_params: "Add the webhook parameters as individual key/value pairs (there is no JSON input field):",
+  wf_header: "Webhook header: <code>X-Webhook-Token</code> &#8594; value of <code>WEBHOOK_TOKEN</code> - the button below shows the token.",
+  wf_5: "Save. <code>Document added</code> only fires for <b>new</b> documents; process existing ones with the manual test below.",
+  wf_manual: "Manual test for existing documents:",
+  reveal_btn: "Show webhook token",
+  tok_notconf: "(not configured yet)",
+  finish_btn: "Complete setup",
+  finish_msg: "Setup complete. This page stays available - you can adjust the configuration here at any time.",
+  log_title: "Activity: processed bookings",
+  log_btn: "Show processed bookings",
+  log_refresh: "Refresh",
+  log_empty: "No automatic bookings yet: tag '{t}' does not exist in ezBookkeeping (it is created with the first booking).",
+  log_none: "No bookings with tag '{t}' found.",
+  log_dry: "Note: the service runs in dry-run mode - no bookings are created.",
+  log_cols: ["Date", "Amount", "Account", "Category", "Comment"],
+  log_test: "Test"
+}};
+
+let LANG = localStorage.getItem("pl_lang");
+if (!LANG) LANG = (navigator.language || "en").toLowerCase().indexOf("de") === 0 ? "de" : "en";
+function t(k){ return (I18N[LANG] && I18N[LANG][k]) !== undefined ? I18N[LANG][k] : (I18N.en[k] !== undefined ? I18N.en[k] : k); }
+function tf(k, repl){ let s = t(k); for (const key in repl) s = s.split("{" + key + "}").join(repl[key]); return s; }
+
+function applyTheme(){
+  const pref = localStorage.getItem("pl_theme") || "system";
+  const dark = pref === "dark" || (pref === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  document.documentElement.classList.toggle("light", !dark);
+}
+applyTheme();
+window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", applyTheme);
+function warnDays(){ const v = parseInt(localStorage.getItem("pl_warn_days") || "14", 10); return isNaN(v) ? 14 : v; }
+
+function esc(s){const d=document.createElement("div");d.textContent=s==null?"":s;return d.innerHTML;}
 
 async function api(path, body) {
   const res = await fetch(path, {
@@ -1793,22 +2129,50 @@ async function api(path, body) {
     headers: {"Content-Type": "application/json"},
     body: body ? JSON.stringify(body) : undefined
   });
-  if (res.status === 401) { showLogin(""); throw new Error("not logged in"); }
+  if (res.status === 401) { data.logged = false; showLogin(""); throw new Error("not logged in"); }
   return res.json();
 }
-function esc(s){const d=document.createElement("div");d.textContent=s==null?"":s;return d.innerHTML;}
+
+function applyI18n(){
+  document.getElementById("alphaBox").innerHTML = "<b>" + t("alpha") + "</b> " + t("alpha_text");
+  document.getElementById("subtitle").innerHTML = "&#183; " + t("subtitle");
+  document.getElementById("settingsBtn").textContent = t("settings");
+  document.getElementById("lblLang").textContent = t("language");
+  document.getElementById("lblTheme").textContent = t("appearance");
+  const th = document.getElementById("selTheme");
+  th.options[0].textContent = t("th_system");
+  th.options[1].textContent = t("th_light");
+  th.options[2].textContent = t("th_dark");
+  document.getElementById("lblWarn").textContent = t("warn_days");
+}
+
+document.getElementById("settingsBtn").onclick = () => {
+  document.getElementById("settingsCard").classList.toggle("hidden");
+};
+document.getElementById("selLang").onchange = function(){
+  localStorage.setItem("pl_lang", this.value); LANG = this.value;
+  applyI18n();
+  if (data.logged) render(); else showLogin("");
+};
+document.getElementById("selTheme").onchange = function(){
+  localStorage.setItem("pl_theme", this.value); applyTheme();
+};
+document.getElementById("warnDays").onchange = function(){
+  const v = parseInt(this.value, 10);
+  if (!isNaN(v)) localStorage.setItem("pl_warn_days", String(v));
+  renderExpiry();
+};
 
 function showLogin(errMsg){
   app.innerHTML =
-  '<div class="card"><h2>Log in</h2>' +
+  '<div class="card"><h2>' + t("login_title") + '</h2>' +
   (errMsg ? '<div class="status err">' + esc(errMsg) + '</div>' : '') +
-  '<label>E-mail address</label>' +
+  '<label>' + t("email") + '</label>' +
   '<input type="text" id="lemail" autocomplete="username">' +
-  '<label>Password</label>' +
+  '<label>' + t("password") + '</label>' +
   '<input type="password" id="lpass" autocomplete="current-password">' +
-  '<button id="go">Log in</button>' +
-  '<div class="hint">Use the e-mail address and password you chose during the installation. ' +
-  'After 5 failed attempts the login locks for 15 minutes.</div></div>';
+  '<button id="go">' + t("login_btn") + '</button>' +
+  '<div class="hint">' + t("login_hint") + '</div></div>';
   document.getElementById("go").onclick = async () => {
     const res = await fetch("/api/login", {
       method: "POST",
@@ -1816,82 +2180,94 @@ function showLogin(errMsg){
       body: JSON.stringify({email: document.getElementById("lemail").value.trim(),
                             password: document.getElementById("lpass").value})
     });
-    if (res.status === 200) { render(); }
+    if (res.status === 200) { data.logged = true; init(); }
     else if (res.status === 429) { showLogin((await res.json()).error); }
-    else { showLogin("E-mail or password is wrong."); }
+    else { showLogin(t("login_wrong")); }
   };
   document.getElementById("lemail").focus();
 }
 
 async function logout(){
   await fetch("/api/logout", {method: "POST"});
+  data.logged = false;
   showLogin("");
 }
 
 function stepNav(n){
   return '<div class="steps">' +
-   [1,2,3,4].map(i => "<span class='" + (i<=n?"on":"") + "'>Step " +
-   ["Services","Booking","Save","Test &amp; workflow"][i-1] + "</span>").join("") +
+   [1,2,3,4].map(i => "<span class='" + (i<=n?"on":"") + "'>" +
+   t("steps")[i-1] + "</span>").join("") +
    '</div>';
 }
 
 function render(){
   app.innerHTML =
-  '<div class="card"><h2>1 &#183; Services</h2>' +
-   '<button class="sec" id="scan">Scan network (optional)</button>' +
+  '<div class="card"><h2>1 &#183; ' + t("steps")[0] + '</h2>' +
+   '<button class="sec" id="scan">' + t("scan_btn") + '</button>' +
    '<div id="scanout" class="status"></div><hr>' +
-   '<h3>Paperless-ngx</h3>' +
-   '<div class="row"><div><label>URL</label><input type="text" id="ppUrl" placeholder="http://192.168.1.10:8000"></div>' +
-   '<div><label>API token</label><input type="password" id="ppTok"></div></div>' +
-   '<div class="hint"><b>Where to find the token:</b> Paperless-ngx &#8594; Settings &#8594; API Access &#8594; Create Token. ' +
-   'The token is shown only once.</div>' +
-   '<button id="ppTest">Test connection</button><div id="ppStatus" class="status"></div><hr>' +
-   '<h3>ezBookkeeping</h3>' +
-   '<div class="row"><div><label>URL</label><input type="text" id="ebkUrl" placeholder="https://192.168.1.20 or https://ezbookkeeping.example.com"></div>' +
-   '<div><label>API token</label><input type="password" id="ebkTok"></div></div>' +
-   '<div class="hint"><b>Where to find the token:</b> web UI &#8594; User Settings &#8594; Security &#8594; Generate API Token. ' +
-   'If that button is missing, set <code>enable_generate_api_token = true</code> in the ezBookkeeping configuration ' +
-   '(LXC: <code>/opt/ezbookkeeping/conf/ezbookkeeping.ini</code>, section <code>[security]</code>; ' +
-   'Docker: <code>EBK_SECURITY_ENABLE_API_TOKEN=true</code>) and restart ezBookkeeping first.</div>' +
-   '<button id="ebkTest">Test connection</button><div id="ebkStatus" class="status"></div>' +
+   '<h3>' + t("pp") + '</h3>' +
+   '<div class="row"><div><label>' + t("url") + '</label><input type="text" id="ppUrl" placeholder="http://192.168.1.10:8000"></div>' +
+   '<div><label>' + t("api_token") + '</label><input type="password" id="ppTok"></div></div>' +
+   '<div class="hint">' + t("pp_tok_hint") + '</div>' +
+   '<button id="ppTest">' + t("test_conn") + '</button><div id="ppStatus" class="status"></div><hr>' +
+   '<h3>' + t("ebk") + '</h3>' +
+   '<div class="row"><div><label>' + t("url") + '</label><input type="text" id="ebkUrl" placeholder="https://192.168.1.20 or https://ezbookkeeping.example.com"></div>' +
+   '<div><label>' + t("api_token") + '</label><input type="password" id="ebkTok"></div></div>' +
+   '<div class="row"><div><label>' + t("tok_until") + '</label><input type="date" id="tokExp"></div></div>' +
+   '<div class="hint">' + t("ebk_tok_hint") + '</div>' +
+   '<button id="ebkTest">' + t("test_conn") + '</button><div id="ebkStatus" class="status"></div>' +
+   '<div id="expState" class="status"></div>' +
   '</div>' +
-  '<div class="card"><h2>2 &#183; Booking</h2>' +
-   '<div class="row"><div><label>Account for expenses (EBK_ACCOUNT_ID)</label><select id="acc"></select></div>' +
-   '<div><label>Default category for unmatched senders</label><select id="defcat"></select></div></div>' +
-   '<label>CATEGORY_MAP (JSON, keywords &#8594; category)</label>' +
+  '<div class="card"><h2>2 &#183; ' + t("steps")[1] + '</h2>' +
+   '<div class="row"><div><label>' + t("acc_lbl") + '</label><select id="acc"></select></div>' +
+   '<div><label>' + t("defcat_lbl") + '</label><select id="defcat"></select></div></div>' +
+   '<div class="hint">' + t("cat_hint") + '</div>' +
+   '<label>' + t("catmap_lbl") + '</label>' +
    '<textarea id="catmap">[{"category": "Abonnements", "match": ["twitch", "gift sub"]}]</textarea>' +
-   '<div class="hint">Keywords are matched against correspondent and title (case-insensitive). ' +
-   'Category names must exist in ezBookkeeping.</div>' +
-   '<div class="row"><div><label>Tag for automatic bookings</label><input type="text" id="tag" value="Paperless"></div>' +
-   '<div><label>Required document type (optional)</label><input type="text" id="reqtype" placeholder="Rechnung"></div>' +
-   '<div><label>Timezone</label><input type="text" id="tz" value="Europe/Berlin"></div></div>' +
-   '<div class="row"><div><label>Webhook token</label><input type="text" id="wtok"></div></div>' +
-   '<button class="sec" id="wgen">Generate webhook token</button>' +
-   '<div class="check"><input type="checkbox" id="dry" checked><label style="margin:0" for="dry">Start with DRY_RUN=true (log only, no bookings)</label></div>' +
-   '<div class="check"><input type="checkbox" id="strict" checked><label style="margin:0" for="strict">AMOUNT_STRICT (only keyword-bound amounts)</label></div>' +
+   '<div class="hint">' + t("catmap_hint") + '</div>' +
+   '<div class="row"><div><label>' + t("tag_lbl") + '</label><input type="text" id="tag" value="Paperless"></div>' +
+   '<div><label>' + t("reqtype_lbl") + '</label><input type="text" id="reqtype" placeholder="Rechnung"></div>' +
+   '<div><label>' + t("tz_lbl") + '</label><input type="text" id="tz" value="Europe/Berlin"></div></div>' +
+   '<div class="row"><div><label>' + t("wtok_lbl") + '</label><input type="text" id="wtok"></div></div>' +
+   '<button class="sec" id="wgen">' + t("wgen") + '</button>' +
+   '<div class="check"><input type="checkbox" id="dry" checked><label style="margin:0" for="dry">' + t("dry_lbl") + '</label></div>' +
+   '<div class="check"><input type="checkbox" id="strict" checked><label style="margin:0" for="strict">' + t("strict_lbl") + '</label></div>' +
   '</div>' +
-  '<div class="card"><h2>3 &#183; Save</h2>' +
+  '<div class="card"><h2>3 &#183; ' + t("steps")[2] + '</h2>' +
    '<div id="sum" class="mono"></div>' +
-   '<button id="save">Save and start the bridge service</button>' +
+   '<button id="save">' + t("save_btn") + '</button>' +
    '<div id="saveStatus" class="status"></div>' +
   '</div>' +
-  '<div class="card hidden" id="wf"><h2>4 &#183; Test &amp; workflow</h2>' +
-   '<div class="check"><input type="checkbox" id="delTest" checked><label style="margin:0" for="delTest">Delete the 0.01 EUR test booking afterwards</label></div>' +
-   '<button id="ctest">Run connection test (Paperless read + 0.01 EUR test booking)</button>' +
+  '<div class="card hidden" id="wf"><h2>4 &#183; ' + t("steps")[3] + '</h2>' +
+   '<div class="check"><input type="checkbox" id="delTest" checked><label style="margin:0" for="delTest">' + t("del_test_lbl") + '</label></div>' +
+   '<button id="ctest">' + t("ctest_btn") + '</button>' +
    '<div id="testStatus" class="status"></div><hr>' +
-   '<h3>Workflow in Paperless-ngx</h3>' +
-   '<div>1. Settings &#8594; Workflows &#8594; New<br>' +
-   '2. Trigger: <b>Document Added</b><br>' +
-   '3. Filter: document type (e.g. your invoice type) or a matching tag<br>' +
-   '4. Action: <b>Webhook</b> with:<div class="mono" id="curl"></div></div>' +
-   '<div class="hint">Header: <code>X-Webhook-Token</code> &#8594; value of <code>WEBHOOK_TOKEN</code> in the .env. ' +
-   '<button class="sec" id="reveal">Show webhook token</button> <span id="tokOut" class="mono"></span></div>' +
-   '<div class="hint">Manual test for existing documents (Document Added only fires for new ones):' +
+   '<h3>' + t("wf_title") + '</h3>' +
+   '<div>' + t("wf_intro") + '</div>' +
+   '<ol class="wf">' +
+   '<li>' + t("wf_1") + '</li>' +
+   '<li>' + t("wf_2") + '</li>' +
+   '<li>' + t("wf_3") + '</li>' +
+   '<li>' + t("wf_4") + '<ul class="wfkv">' +
+   '<li class="mono" id="curl"></li>' +
+   '<li>' + t("wf_url_note") + '</li>' +
+   '<li>' + t("wf_toggles") + '</li>' +
+   '<li>' + t("wf_params") + '</li>' +
+   '<li class="mono">event &#8594; document_added<br>id &#8594; {{ id }}<br>title &#8594; {{ title }}<br>correspondent &#8594; {{ correspondent }}<br>doc_url &#8594; {{ doc_url }}</li>' +
+   '<li>' + t("wf_header") + '</li></ul></li>' +
+   '<li>' + t("wf_5") + '</li>' +
+   '</ol>' +
+   '<div class="hint"><button class="sec" id="reveal" style="margin:0">' + t("reveal_btn") + '</button> <span id="tokOut" class="mono"></span></div>' +
+   '<div class="hint">' + t("wf_manual") +
    '<div class="mono" id="curl2"></div></div>' +
-   '<hr><button class="sec" id="finish">Finish and disable this setup server</button>' +
-  ' <button class="sec" id="logoutBtn">Log out</button>' +
-   '<div class="hint">The setup page is no longer needed afterwards. You can re-enable it later with ' +
-   '<code>systemctl start paperledger-setup</code>.</div>' +
+   '<hr><button class="sec" id="finish">' + t("finish_btn") + '</button>' +
+   ' <button class="sec" id="logoutBtn">' + t("logout") + '</button>' +
+   '<div class="hint">' + t("finish_msg") + '</div>' +
+  '</div>' +
+  '<div class="card"><h2>' + t("log_title") + '</h2>' +
+   '<button class="sec" id="logBtn">' + t("log_btn") + '</button>' +
+   ' <button class="sec hidden" id="logRefresh" style="margin-top:10px">' + t("log_refresh") + '</button>' +
+   '<div id="logOut" class="status"></div>' +
   '</div>' +
   stepNav(3);
 
@@ -1904,11 +2280,34 @@ function render(){
   document.getElementById("reveal").onclick = reveal;
   document.getElementById("finish").onclick = finish;
   document.getElementById("logoutBtn").onclick = logout;
+  document.getElementById("logBtn").onclick = loadLog;
+  document.getElementById("logRefresh").onclick = loadLog;
+  if (data.state && data.state.configured) {
+    document.getElementById("wf").classList.remove("hidden");
+    setWfUrl(data.state.webhook_url || "");
+  }
   if (data.pp.url) document.getElementById("ppUrl").value = data.pp.url;
   if (data.ebk.url) document.getElementById("ebkUrl").value = data.ebk.url;
+  if (data.state && data.state.token_expiry && data.state.token_expiry.date) {
+    document.getElementById("tokExp").value = data.state.token_expiry.date;
+  }
+  renderExpiry();
   updateSummary();
-  ["ppUrl","ppTok","ebkUrl","ebkTok","acc","defcat","catmap","tag","reqtype","tz","wtok","dry","strict"]
+  ["ppUrl","ppTok","ebkUrl","ebkTok","tokExp","acc","defcat","catmap","tag","reqtype","tz","wtok","dry","strict"]
     .forEach(id => { const el = document.getElementById(id); if (el) el.onchange = updateSummary; });
+}
+
+function renderExpiry(){
+  const el = document.getElementById("expState");
+  if (!el) return;
+  const te = (data.state || {}).token_expiry;
+  if (!te || !te.date) { el.className = "status"; el.textContent = t("tok_none"); return; }
+  const d = new Date(te.date + "T00:00:00");
+  const today = new Date(); today.setHours(0,0,0,0);
+  const days = Math.round((d - today) / 86400000);
+  if (days < 0) { el.className = "status err"; el.textContent = tf("tok_expired", {d: te.date}); }
+  else { el.className = "status " + (days <= warnDays() ? "warn" : "ok");
+         el.textContent = tf("tok_in", {d: te.date, n: days}); }
 }
 
 function fillSelect(id, items, noneLabel){
@@ -1919,14 +2318,14 @@ function fillSelect(id, items, noneLabel){
 
 async function scanNet(){
   const out = document.getElementById("scanout");
-  out.textContent = "Scanning the local /24 network ...";
+  out.textContent = t("scanning");
   const r = await api("/api/scan", {});
   if (r.error){ out.className = "status err"; out.textContent = r.error; return; }
   let html = "";
-  (r.paperless||[]).forEach(u => html += "<span class='tag' onclick='pick(\"pp\",\"" + u + "\")'>" + esc(u) + " &#183; Paperless</span>");
-  (r.ebk||[]).forEach(u => html += "<span class='tag' onclick='pick(\"ebk\",\"" + u + "\")'>" + esc(u) + " &#183; ezBookkeeping</span>");
+  (r.paperless||[]).forEach(u => html += "<span class='tag' onclick='pick(\"pp\",\"" + u + "\")'>" + esc(u) + " &#183; " + t("pp") + "</span>");
+  (r.ebk||[]).forEach(u => html += "<span class='tag' onclick='pick(\"ebk\",\"" + u + "\")'>" + esc(u) + " &#183; " + t("ebk") + "</span>");
   out.className = "status";
-  out.innerHTML = html ? "Click a result to use it:<br>" + html : "No services found.";
+  out.innerHTML = html ? t("scan_pick") + "<br>" + html : t("scan_none");
 }
 window.pick = (svc, url) => {
   document.getElementById(svc === "pp" ? "ppUrl" : "ebkUrl").value = url;
@@ -1934,7 +2333,7 @@ window.pick = (svc, url) => {
 
 async function testPp(){
   const st = document.getElementById("ppStatus");
-  st.textContent = "Testing ...";
+  st.textContent = t("testing");
   const r = await api("/api/check/paperless",
     {url: document.getElementById("ppUrl").value.trim(),
      token: document.getElementById("ppTok").value.trim()});
@@ -1942,7 +2341,7 @@ async function testPp(){
     data.pp = {url: r.url, token: document.getElementById("ppTok").value.trim()};
     document.getElementById("ppUrl").value = r.url;
     st.className = "status ok";
-    st.textContent = "OK - connection works (" + r.count + " documents)." +
+    st.textContent = tf("pp_ok", {n: r.count}) +
       (r.notes && r.notes.length ? " " + r.notes.join(" ") : "");
   } else {
     st.className = "status err";
@@ -1953,7 +2352,7 @@ async function testPp(){
 
 async function testEbk(){
   const st = document.getElementById("ebkStatus");
-  st.textContent = "Testing ...";
+  st.textContent = t("testing");
   const r = await api("/api/check/ebk",
     {url: document.getElementById("ebkUrl").value.trim(),
      token: document.getElementById("ebkTok").value.trim()});
@@ -1962,11 +2361,10 @@ async function testEbk(){
     document.getElementById("ebkUrl").value = r.url;
     data.accounts = r.accounts || [];
     data.categories = r.categories || [];
-    fillSelect("acc", data.accounts, "(choose account)");
-    fillSelect("defcat", data.categories, "(none)");
+    fillSelect("acc", data.accounts, t("choose_acc"));
+    fillSelect("defcat", data.categories, t("no_cat"));
     st.className = "status ok";
-    st.textContent = "OK - token works, " + data.accounts.length + " accounts, " +
-      data.categories.length + " categories loaded." +
+    st.textContent = tf("ebk_ok", {a: data.accounts.length, c: data.categories.length}) +
       (r.notes && r.notes.length ? " " + r.notes.join(" ") : "");
   } else {
     st.className = "status err";
@@ -1989,6 +2387,7 @@ function cfg(){
     paperless_token: document.getElementById("ppTok").value.trim(),
     ebk_url: document.getElementById("ebkUrl").value.trim(),
     ebk_token: document.getElementById("ebkTok").value.trim(),
+    ebk_token_expiry: document.getElementById("tokExp").value,
     account_id: document.getElementById("acc").value,
     default_category: (document.getElementById("defcat").selectedOptions[0] || {}).text || "",
     category_map: document.getElementById("catmap").value.trim() || "[]",
@@ -2004,35 +2403,45 @@ function cfg(){
 function updateSummary(){
   const c = cfg();
   document.getElementById("sum").textContent =
-    "Paperless:    " + c.paperless_url + "\n" +
+    "Paperless:     " + c.paperless_url + "\n" +
     "ezBookkeeping: " + c.ebk_url + "\n" +
-    "Account ID:   " + c.account_id + "\n" +
-    "Dry-Run:      " + (c.dry_run ? "yes" : "no") + "\n" +
+    "Account ID:    " + c.account_id + "\n" +
+    "Dry-Run:       " + (c.dry_run ? "yes" : "no") + "\n" +
+    "Token bis:     " + (c.ebk_token_expiry || "-") + "\n" +
     "Webhook token: " + (c.webhook_token ? "(set)" : "(missing)");
+}
+
+function setWfUrl(u){
+  const el = document.getElementById("curl");
+  if (el && u) el.textContent = u;
+  const c2 = document.getElementById("curl2");
+  if (c2 && u) c2.textContent =
+      "curl -X POST " + u + " \\\n" +
+      "  -H 'Content-Type: application/json' \\\n" +
+      "  -H 'X-Webhook-Token: <WEBHOOK_TOKEN>' \\\n" +
+      "  -d '{\"event\":\"document_added\",\"id\":\"<DOCUMENT-ID>\"}'";
+}
+
+async function refreshState(){
+  try { data.state = await api("/api/state"); } catch (e) { /* handled via login */ }
 }
 
 async function save(){
   const st = document.getElementById("saveStatus");
   const c = cfg();
-  if (!c.webhook_token){ st.className = "status err"; st.textContent = "Generate a webhook token first."; return; }
-  st.textContent = "Saving and starting ...";
+  if (!c.webhook_token){ st.className = "status err"; st.textContent = t("wtok_missing"); return; }
+  st.textContent = t("saving");
   const r = await api("/api/save", c);
   if (r.ok){
     st.className = "status " + (r.healthz ? "ok" : "err");
-    st.textContent = (r.service_started ? "Service started. " : "Service start reported: " + r.service_started + ". ") +
-      (r.healthz ? "Health check passed." : "Health check FAILED - check the logs.");
+    st.textContent = (r.service_started ? t("saved_ok") : tf("saved_start_fail", {s: r.service_started})) +
+      (r.healthz ? "" : t("saved_health_fail"));
     const wf = document.getElementById("wf");
     wf.classList.remove("hidden");
-    document.getElementById("curl").textContent =
-      "URL:  " + r.webhook_url + "\n" +
-      'Body: {"event":"document_added","id":"{{ id }}","title":"{{ title }}",' +
-      '"correspondent":"{{ correspondent }}","doc_url":"{{ doc_url }}"}';
-    document.getElementById("curl2").textContent =
-      "curl -X POST " + r.webhook_url + " \\\n" +
-      "  -H 'Content-Type: application/json' \\\n" +
-      "  -H 'X-Webhook-Token: <WEBHOOK_TOKEN>' \\\n" +
-      '  -d \'{"event":"document_added","id":"<DOCUMENT-ID>"}\'';
+    setWfUrl(r.webhook_url);
     wf.scrollIntoView({behavior: "smooth"});
+    await refreshState();
+    renderExpiry();
   } else {
     st.className = "status err";
     st.textContent = r.error || "failed";
@@ -2041,33 +2450,69 @@ async function save(){
 
 async function ctest(){
   const st = document.getElementById("testStatus");
-  st.textContent = "Running connection test ...";
+  st.textContent = t("ctest_run");
   const r = await api("/api/test", {keep: !document.getElementById("delTest").checked});
-  if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
-  let msg = "Paperless read: " + (r.paperless_read ? "OK" : "FAILED") + " | ";
-  msg += "Test booking: " + (r.booked_id ? "created (" + r.booked_id + ")" : "FAILED");
-  if (r.deleted !== undefined) msg += " | deleted again: " + (r.deleted ? "yes" : "NO (please delete manually)");
+  let extra = "";
+  if (r.category_used) extra = " " + tf("cat_used", {c: r.category_used});
+  if (r.error){ st.className = "status err"; st.textContent = r.error + extra; return; }
+  let msg = t("ct_pp") + ": " + (r.paperless_read ? t("ct_ok") : t("ct_fail")) + " | ";
+  msg += t("ct_book") + ": " + (r.booked_id ? tf("ct_created", {i: r.booked_id}) : t("ct_fail"));
+  if (r.deleted !== undefined) msg += " | " + (r.deleted ? t("ct_del") : t("ct_nodel"));
+  msg += extra;
   st.className = "status " + (r.paperless_read && r.booked_id ? "ok" : "err");
   st.textContent = msg;
 }
 
 async function reveal(){
   const r = await api("/api/reveal", {});
-  document.getElementById("tokOut").textContent = r.token || "(not configured yet)";
+  document.getElementById("tokOut").textContent = r.token || t("tok_notconf");
 }
 
 async function finish(){
-  if (!confirm("Disable the setup server now?")) return;
   await api("/api/finish", {});
-  app.innerHTML = '<div class="card"><h2>Setup finished</h2>' +
-   '<p>The setup server has been disabled. The bridge keeps running as ' +
-   '<code>paperledger</code>.</p></div>';
+  document.getElementById("testStatus").className = "status ok";
+  document.getElementById("testStatus").textContent = t("finish_msg");
 }
 
-(async function init(){
-  try { await api("/api/state"); render(); }
-  catch (e) { showLogin(""); }
-})();
+async function loadLog(){
+  const out = document.getElementById("logOut");
+  const r = await api("/api/log", {});
+  document.getElementById("logRefresh").classList.remove("hidden");
+  let html = "";
+  if (r.dry_run) html += '<div class="status warn">' + t("log_dry") + '</div>';
+  if (!r.ok){
+    out.innerHTML = ""; out.className = "status err"; out.textContent = r.error || ""; return;
+  }
+  if (r.note){ out.className = "status"; out.textContent = tf("log_empty", {t: r.tag}); return; }
+  if (!r.items.length){ out.className = "status"; out.textContent = tf("log_none", {t: r.tag}); return; }
+  const cols = t("log_cols");
+  html += '<table class="log"><tr>' + cols.map(c => "<th>" + c + "</th>").join("") + "</tr>";
+  r.items.forEach(it => {
+    const d = it.time ? new Date(it.time * 1000).toLocaleString() : "?";
+    const amt = (typeof it.amount === "number" ? (it.amount / 100).toFixed(2) : it.amount);
+    html += "<tr><td>" + esc(d) + "</td><td>" + esc(String(amt)) + "</td><td>" +
+            esc(it.account) + "</td><td>" + esc(it.category) + "</td><td>" +
+            esc(it.comment) + (it.test ? ' <span class="badge">' + t("log_test") + "</span>" : "") +
+            "</td></tr>";
+  });
+  html += "</table>";
+  out.className = "status";
+  out.innerHTML = html;
+}
+
+applyI18n();
+document.getElementById("selLang").value = LANG;
+document.getElementById("selTheme").value = localStorage.getItem("pl_theme") || "system";
+document.getElementById("warnDays").value = warnDays();
+
+async function init(){
+  try {
+    data.state = await api("/api/state");
+    data.logged = true;
+    render();
+  } catch (e) { showLogin(""); }
+}
+init();
 </script>
 </body>
 </html>
@@ -2123,7 +2568,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(401, {"error": "not logged in"})
                 return
             self._json(200, {"configured": os.path.exists(ENV_PATH),
-                             "bridge_running": service_active(BRIDGE_SERVICE)})
+                             "bridge_running": service_active(BRIDGE_SERVICE),
+                             "dry_run": (env_read("DRY_RUN") or "true").lower() != "false"
+                                        if os.path.exists(ENV_PATH) else None,
+                             "token_expiry": token_expiry_info(),
+                             "webhook_url": "http://%s:%d/webhook/paperless"
+                                            % (container_ip(), BRIDGE_PORT)})
         else:
             self._json(404, {"error": "not found"})
 
@@ -2187,6 +2637,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"token": env_read("WEBHOOK_TOKEN")})
         elif self.path == "/api/finish":
             self._json(200, do_finish())
+        elif self.path == "/api/log":
+            self._json(200, do_log())
         else:
             self._json(404, {"error": "not found"})
 
@@ -2554,9 +3006,10 @@ if [ "$WEB_MODE" = 1 ]; then
   echo "   4. At the end the page shows the exact webhook configuration"
   echo "      for the Paperless-ngx workflow."
   echo ""
-  echo " The setup server can be disabled from the page itself."
-  echo " Re-enable it later with:"
-  echo "   pct exec $CTID -- systemctl start $SETUP_SERVICE"
+  echo " The setup page stays available for later adjustments (language,"
+  echo " light/dark theme, API token expiry reminder, activity log)."
+  echo " Stop it - if you ever need to - with:"
+  echo "   pct exec $CTID -- systemctl stop $SETUP_SERVICE"
   echo ""
   echo " Change the setup page password later with:"
   echo "   pct exec $CTID -- python3 $APP_DIR/setup_server.py --set-login"
