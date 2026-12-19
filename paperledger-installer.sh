@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + ALPHA notice - this project is in early testing
 # ---------------------------------------------------------------------------
-VERSION="0.0.5d"
+VERSION="0.0.5e"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -2191,8 +2191,9 @@ def do_updatecheck():
         pass
 
     def fetch(branch):
+        # Cache-Busting gegen veraltete DNS-/Proxy-Caches
         url = ("https://raw.githubusercontent.com/Athanasie/paperledger/"
-               "%s/VERSION" % branch)
+               "%s/VERSION?nc=%d" % (branch, int(time.time() * 1000)))
         req = urllib.request.Request(url)
         if tok:
             req.add_header("Authorization", "Bearer " + tok)
@@ -3937,7 +3938,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.5d' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.5e' > "$TMP/stage/VERSION"
 
 
 cat > "$TMP/stage/update" <<'UPDATE_EOF'
@@ -3970,7 +3971,7 @@ PL_GH_TOKEN=""
 dl() { # $1 = file name; $2 = optional base URL; $3 = optional destination
   local base="${2:-$BASE_URL}" dest="${3:-$TMP/$1}"
   echo "  downloading $1 ..."
-  BASE_URL="$base" PL_GH_TOKEN="$PL_GH_TOKEN" DEST="$dest" FILE="$1" \
+  BASE_URL="$base" PL_GH_TOKEN="$PL_GH_TOKEN" DEST="$dest" FILE="$1" PL_NOCACHE="$(date +%s%N)" \
   python3 - <<'DLPYEOF' || return 1
 import os, socket, sys, urllib.request, urllib.error
 # IPv4 bevorzugen: ein kaputtes IPv6-Routing laesst urllib auf jeder
@@ -3983,6 +3984,11 @@ def _ipv4_first(*a, **k):
     return res
 socket.getaddrinfo = _ipv4_first
 url = os.environ["BASE_URL"] + "/" + os.environ["FILE"]
+# Cache-Busting: Proxys/DNS-Caches sollen nie veraltete Dateien
+# ausliefern (raw.githubusercontent nutzt den Query-String im Cache-Key).
+nc = os.environ.get("PL_NOCACHE", "").strip()
+if nc:
+    url += "?nc=" + nc
 req = urllib.request.Request(url)
 tok = os.environ.get("PL_GH_TOKEN", "").strip()
 if tok:

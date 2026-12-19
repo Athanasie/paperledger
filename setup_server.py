@@ -469,8 +469,9 @@ def do_updatecheck():
         pass
 
     def fetch(branch):
+        # Cache-Busting gegen veraltete DNS-/Proxy-Caches
         url = ("https://raw.githubusercontent.com/Athanasie/paperledger/"
-               "%s/VERSION" % branch)
+               "%s/VERSION?nc=%d" % (branch, int(time.time() * 1000)))
         req = urllib.request.Request(url)
         if tok:
             req.add_header("Authorization", "Bearer " + tok)

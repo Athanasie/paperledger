@@ -37,6 +37,12 @@ and this project adheres to
 
 ### Fixed
 
+- Update command / update check: DNS or proxy caches between the
+  container and GitHub could serve an outdated VERSION file, so an
+  update on the nightly channel reported "Already up to date" although
+  a newer nightly build existed. All downloads and the version check
+  now carry a cache-busting query parameter that no caching layer
+  ignores.
 - The setup page banner showed "0.0.0" on nightly builds: the version
   check rejected the letter suffix (0.0.5a, 0.0.5b, ...) and fell back
   to the placeholder. Letter versions now display correctly everywhere.

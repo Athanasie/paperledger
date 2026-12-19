@@ -27,7 +27,7 @@ PL_GH_TOKEN=""
 dl() { # $1 = file name; $2 = optional base URL; $3 = optional destination
   local base="${2:-$BASE_URL}" dest="${3:-$TMP/$1}"
   echo "  downloading $1 ..."
-  BASE_URL="$base" PL_GH_TOKEN="$PL_GH_TOKEN" DEST="$dest" FILE="$1" \
+  BASE_URL="$base" PL_GH_TOKEN="$PL_GH_TOKEN" DEST="$dest" FILE="$1" PL_NOCACHE="$(date +%s%N)" \
   python3 - <<'DLPYEOF' || return 1
 import os, socket, sys, urllib.request, urllib.error
 # IPv4 bevorzugen: ein kaputtes IPv6-Routing laesst urllib auf jeder
@@ -40,6 +40,11 @@ def _ipv4_first(*a, **k):
     return res
 socket.getaddrinfo = _ipv4_first
 url = os.environ["BASE_URL"] + "/" + os.environ["FILE"]
+# Cache-Busting: Proxys/DNS-Caches sollen nie veraltete Dateien
+# ausliefern (raw.githubusercontent nutzt den Query-String im Cache-Key).
+nc = os.environ.get("PL_NOCACHE", "").strip()
+if nc:
+    url += "?nc=" + nc
 req = urllib.request.Request(url)
 tok = os.environ.get("PL_GH_TOKEN", "").strip()
 if tok:
