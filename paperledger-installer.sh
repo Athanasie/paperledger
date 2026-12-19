@@ -1975,15 +1975,24 @@ def append_to_bundle(pem):
 
 
 def add_hosts_entry(ip, name):
+    """
+    Make 'name' resolve to 'ip' via /etc/hosts.
+    Returns "ok" (already mapped to ip or entry added), "other:<ip>" (the
+    name is already mapped to a DIFFERENT address - nothing changed) or
+    "error" (hosts file not writable).
+    """
     try:
         with open("/etc/hosts", "r", encoding="utf-8") as fh:
-            hosts = fh.read()
-        if name not in hosts:
-            with open("/etc/hosts", "a", encoding="utf-8") as fh:
-                fh.write("%s %s\n" % (ip, name))
-        return True
+            lines = fh.read().splitlines()
+        for line in lines:
+            parts = line.split()
+            if len(parts) >= 2 and name in parts[1:]:
+                return "ok" if parts[0] == ip else "other:%s" % parts[0]
+        with open("/etc/hosts", "a", encoding="utf-8") as fh:
+            fh.write("%s %s\n" % (ip, name))
+        return "ok"
     except OSError:
-        return False
+        return "error"
 
 
 def resolve_tls(url):
@@ -2024,12 +2033,29 @@ def resolve_tls(url):
                 # connect address: resolve host (or use it directly if it is an IP)
                 addr = host if re.match(r"^\d+\.\d+\.\d+\.\d+$", host) else \
                     socket.gethostbyname(host)
-                if add_hosts_entry(addr, chosen):
+                status = add_hosts_entry(addr, chosen)
+                if status == "ok":
                     new_netloc = chosen if p.port is None else "%s:%d" % (chosen, p.port)
                     url = urllib.parse.urlunparse((p.scheme, new_netloc, p.path,
                                                    p.params, p.query, p.fragment))
                     append_to_bundle(pem)
-                    notes.append("URL rewritten to https://%s (hosts entry added)." % chosen)
+                    notes.append(
+                        "Note: you entered an address whose certificate is only "
+                        "valid for '%s'. The URL was therefore rewritten to "
+                        "https://%s; inside this container that name resolves "
+                        "to %s, so the connection still reaches the instance "
+                        "you entered. If you run several instances with the "
+                        "same certificate, use distinct hostnames instead."
+                        % (chosen, chosen, addr))
+                elif status.startswith("other:"):
+                    other = status.split(":", 1)[1]
+                    notes.append(
+                        "Certificate is for '%s', but that name already resolves "
+                        "to %s inside this container (probably another "
+                        "instance). The URL was NOT rewritten; the address is "
+                        "used exactly as entered. Fix: use a dedicated "
+                        "hostname/DNS entry per instance or remove the old "
+                        "entry from /etc/hosts." % (chosen, other))
                 else:
                     notes.append("Could not add the /etc/hosts entry for %s." % chosen)
             else:
@@ -3033,7 +3059,8 @@ async function testPp(){
       (r.notes && r.notes.length ? " " + r.notes.join(" ") : "");
   } else {
     st.className = "status err";
-    st.textContent = r.error || "failed";
+    st.textContent = (r.error || "failed") +
+      (r.notes && r.notes.length ? " " + r.notes.join(" ") : "");
   }
   updateSummary();
 }
@@ -3056,7 +3083,8 @@ async function testEbk(){
       (r.notes && r.notes.length ? " " + r.notes.join(" ") : "");
   } else {
     st.className = "status err";
-    st.textContent = r.error || "failed";
+    st.textContent = (r.error || "failed") +
+      (r.notes && r.notes.length ? " " + r.notes.join(" ") : "");
   }
   updateSummary();
 }

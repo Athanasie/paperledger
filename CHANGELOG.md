@@ -10,10 +10,24 @@ and this project adheres to
 
 ### Fixed
 
-- The setup page showed a hardcoded "v0.0.1" in its alpha notice. The
-  version is now read from the `VERSION` file at request time and injected
-  into the page, so it always matches the installed version (the `update`
-  command refreshes both together).
+- Setup page / connection test: when the entered address (e.g. an IP) is
+  not covered by the server certificate, the URL was silently rewritten to
+  the certificate's DNS name. If that name already resolved to a
+  different address inside the container (several instances sharing one
+  certificate), the setup could silently talk to the wrong instance.
+  The rewrite now only happens if the name actually resolves back to the
+  entered address; otherwise the address is used exactly as entered and
+  an explicit warning with the remedy is shown.
+
+### Changed
+
+- The certificate/URL rewrite is now explained in detail in the result
+  of the connection test, and test notes are also shown when the test
+  fails (they were previously only visible on success).
+- The setup page no longer shows a hardcoded version: it is read from
+  the `VERSION` file at request time and injected into the page, so it
+  always matches the installed version (the `update` command refreshes
+  both together).
 
 ## [0.0.3] - 2026-12-19
 
