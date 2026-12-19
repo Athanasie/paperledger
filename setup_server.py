@@ -7,7 +7,15 @@ Serves a single setup page and a small JSON API that validates the user
 input against Paperless-ngx and ezBookkeeping, writes the .env, starts the
 bridge service and runs a connection test. Python standard library only.
 
-Endpoints (all POST/GET JSON, guarded by the X-Setup-Token header):
+The page requires a login (e-mail + password). The credentials are stored
+only as a PBKDF2 hash in setup.auth, created by the installer or with
+  python3 setup_server.py --set-login
+A successful login creates a server-side session (HttpOnly cookie).
+Failed attempts are rate limited (5 tries, then 15 minutes lockout).
+
+Endpoints (JSON, guarded by the session cookie):
+  POST /api/login          e-mail + password -> session cookie
+  POST /api/logout         invalidate the session
   GET  /api/state          configured? bridge running?
   POST /api/scan           optional /24 network scan for both services
   POST /api/check/paperless
@@ -18,10 +26,12 @@ Endpoints (all POST/GET JSON, guarded by the X-Setup-Token header):
   POST /api/finish         stop and disable this setup server
 """
 
+import hashlib
 import hmac
 import json
 import os
 import re
+import secrets
 import socket
 import ssl
 import subprocess
@@ -36,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP_DIR = os.environ.get("BRIDGE_APP_DIR", "/opt/paperledger")
 ENV_PATH = os.path.join(APP_DIR, ".env")
-TOKEN_PATH = os.path.join(APP_DIR, "setup.token")
+AUTH_PATH = os.path.join(APP_DIR, "setup.auth")
 BUNDLE_PATH = os.path.join(APP_DIR, "server-certs.pem")
 SETUP_SERVICE = "paperledger-setup"
 BRIDGE_SERVICE = "paperledger"
@@ -51,26 +61,142 @@ LOG = lambda *a: print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, file=sys.stdout, 
 # helpers
 # ---------------------------------------------------------------------------
 
-def load_setup_token():
+# ---------------------------------------------------------------------------
+# login (e-mail + password, PBKDF2), sessions, rate limiting
+# ---------------------------------------------------------------------------
+
+PBKDF2_ITERATIONS = 240000
+SESSION_TTL = 12 * 3600
+SESSION_COOKIE = "plsetup_session"
+MAX_FAILS = 5
+LOCKOUT_SECONDS = 900
+
+SESSIONS = {}
+SESSIONS_LOCK = threading.Lock()
+FAILED = {}
+FAILED_LOCK = threading.Lock()
+TLS_ON = False
+
+
+def norm_email(email):
+    return (email or "").strip().lower()
+
+
+def hash_password(password, salt_hex, iterations=PBKDF2_ITERATIONS):
+    return hashlib.pbkdf2_hmac("sha256", (password or "").encode("utf-8"),
+                               bytes.fromhex(salt_hex), iterations).hex()
+
+
+def load_auth():
     try:
-        with open(TOKEN_PATH, "r", encoding="utf-8") as fh:
-            tok = fh.read().strip()
-            if tok:
-                return tok
-    except OSError:
+        with open(AUTH_PATH, "r", encoding="utf-8") as fh:
+            a = json.load(fh)
+        if a.get("email") and a.get("salt") and a.get("hash"):
+            return a
+    except (OSError, ValueError):
         pass
-    import secrets
-    tok = secrets.token_hex(24)
-    try:
-        with open(TOKEN_PATH, "w", encoding="utf-8") as fh:
-            fh.write(tok + "\n")
-        os.chmod(TOKEN_PATH, 0o600)
-    except OSError:
-        pass
+    return None
+
+
+def check_login(email, password):
+    """Constant-time check; always runs the hash to avoid timing leaks."""
+    a = load_auth()
+    if not a:
+        time.sleep(0.5)
+        return False
+    calc = hash_password(password, a["salt"], int(a.get("iterations") or PBKDF2_ITERATIONS))
+    return (hmac.compare_digest(norm_email(email), a["email"])
+            and hmac.compare_digest(calc, a["hash"]))
+
+
+def create_session():
+    tok = secrets.token_hex(32)
+    now = time.time()
+    with SESSIONS_LOCK:
+        for k in [k for k, v in SESSIONS.items() if v < now]:
+            del SESSIONS[k]
+        SESSIONS[tok] = now + SESSION_TTL
     return tok
 
 
-SETUP_TOKEN = load_setup_token()
+def session_valid(tok):
+    with SESSIONS_LOCK:
+        exp = SESSIONS.get(tok)
+        if exp is not None and exp > time.time():
+            SESSIONS[tok] = time.time() + SESSION_TTL
+            return True
+    return False
+
+
+def drop_session(tok):
+    with SESSIONS_LOCK:
+        SESSIONS.pop(tok, None)
+
+
+def fail_lockout_left(ip):
+    with FAILED_LOCK:
+        rec = FAILED.get(ip)
+        if rec and rec[1] > time.time():
+            return int(rec[1] - time.time())
+    return 0
+
+
+def fail_register(ip):
+    with FAILED_LOCK:
+        rec = FAILED.get(ip) or [0, 0.0]
+        rec[0] += 1
+        if rec[0] >= MAX_FAILS:
+            rec = [0, time.time() + LOCKOUT_SECONDS]
+        FAILED[ip] = rec
+
+
+def fail_reset(ip):
+    with FAILED_LOCK:
+        FAILED.pop(ip, None)
+
+
+def read_password():
+    pf = os.environ.get("SETUP_PASS_FILE")
+    if pf:
+        with open(pf, "r", encoding="utf-8") as fh:
+            return fh.read().strip("\r\n")
+    return os.environ.get("SETUP_PASS") or ""
+
+
+def cmd_set_login():
+    """Create or replace the login credentials (setup.auth)."""
+    import getpass
+    email = norm_email(os.environ.get("SETUP_EMAIL"))
+    password = read_password()
+    if not email or not password:
+        while True:
+            email = norm_email(input("E-mail address for the setup login: "))
+            if re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+                break
+            print("Please enter a valid e-mail address.")
+        while True:
+            password = getpass.getpass("Password (min. 8 characters): ")
+            if len(password) >= 8:
+                break
+            print("Password too short (min. 8 characters).")
+        if getpass.getpass("Repeat password: ") != password:
+            print("Passwords do not match.")
+            return 1
+    if len(password) < 8:
+        print("Password too short (min. 8 characters).")
+        return 1
+    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+        print("Invalid e-mail address.")
+        return 1
+    salt = secrets.token_hex(16)
+    rec = {"email": email, "salt": salt,
+           "hash": hash_password(password, salt),
+           "iterations": PBKDF2_ITERATIONS}
+    with open(AUTH_PATH, "w", encoding="utf-8") as fh:
+        json.dump(rec, fh)
+    os.chmod(AUTH_PATH, 0o600)
+    print("Login credentials written to %s" % AUTH_PATH)
+    return 0
 
 
 def container_ip():
@@ -580,34 +706,47 @@ Do not use it with real bookkeeping data.</div>
 <script>
 "use strict";
 const app = document.getElementById("app");
-let token = sessionStorage.getItem("setupToken") || "";
 let data = {accounts: [], categories: [], pp: {}, ebk: {}};
 
 async function api(path, body) {
   const res = await fetch(path, {
     method: body ? "POST" : "GET",
-    headers: {"Content-Type": "application/json", "X-Setup-Token": token},
+    headers: {"Content-Type": "application/json"},
     body: body ? JSON.stringify(body) : undefined
   });
-  if (res.status === 401) { showToken(true); throw new Error("unlocked elsewhere? token wrong"); }
+  if (res.status === 401) { showLogin(""); throw new Error("not logged in"); }
   return res.json();
 }
 function esc(s){const d=document.createElement("div");d.textContent=s==null?"":s;return d.innerHTML;}
 
-function showToken(bad){
+function showLogin(errMsg){
   app.innerHTML =
-  '<div class="card"><h2>Unlock</h2>' +
-  (bad ? '<div class="status err">Setup token is wrong.</div>' : '') +
-  '<label>Setup token (shown in the installer terminal output)</label>' +
-  '<input type="password" id="tk">' +
-  '<button id="go">Unlock</button>' +
-  '<div class="hint">The installer printed a line like: <b>Setup token: xxxx</b>. ' +
-  'Paste it here. The token protects this setup page from other devices on your network.</div></div>';
+  '<div class="card"><h2>Log in</h2>' +
+  (errMsg ? '<div class="status err">' + esc(errMsg) + '</div>' : '') +
+  '<label>E-mail address</label>' +
+  '<input type="text" id="lemail" autocomplete="username">' +
+  '<label>Password</label>' +
+  '<input type="password" id="lpass" autocomplete="current-password">' +
+  '<button id="go">Log in</button>' +
+  '<div class="hint">Use the e-mail address and password you chose during the installation. ' +
+  'After 5 failed attempts the login locks for 15 minutes.</div></div>';
   document.getElementById("go").onclick = async () => {
-    token = document.getElementById("tk").value.trim();
-    try { await api("/api/state"); sessionStorage.setItem("setupToken", token); render(); }
-    catch (e) { showToken(true); }
+    const res = await fetch("/api/login", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({email: document.getElementById("lemail").value.trim(),
+                            password: document.getElementById("lpass").value})
+    });
+    if (res.status === 200) { render(); }
+    else if (res.status === 429) { showLogin((await res.json()).error); }
+    else { showLogin("E-mail or password is wrong."); }
   };
+  document.getElementById("lemail").focus();
+}
+
+async function logout(){
+  await fetch("/api/logout", {method: "POST"});
+  showLogin("");
 }
 
 function stepNav(n){
@@ -671,6 +810,7 @@ function render(){
    '<div class="hint">Manual test for existing documents (Document Added only fires for new ones):' +
    '<div class="mono" id="curl2"></div></div>' +
    '<hr><button class="sec" id="finish">Finish and disable this setup server</button>' +
+  ' <button class="sec" id="logoutBtn">Log out</button>' +
    '<div class="hint">The setup page is no longer needed afterwards. You can re-enable it later with ' +
    '<code>systemctl start paperledger-setup</code>.</div>' +
   '</div>' +
@@ -684,6 +824,7 @@ function render(){
   document.getElementById("ctest").onclick = ctest;
   document.getElementById("reveal").onclick = reveal;
   document.getElementById("finish").onclick = finish;
+  document.getElementById("logoutBtn").onclick = logout;
   if (data.pp.url) document.getElementById("ppUrl").value = data.pp.url;
   if (data.ebk.url) document.getElementById("ebkUrl").value = data.ebk.url;
   updateSummary();
@@ -845,9 +986,8 @@ async function finish(){
 }
 
 (async function init(){
-  if (!token){ showToken(false); return; }
   try { await api("/api/state"); render(); }
-  catch (e) { showToken(false); }
+  catch (e) { showLogin(""); }
 })();
 </script>
 </body>
@@ -873,9 +1013,16 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _session_token(self):
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == SESSION_COOKIE:
+                return v
+        return ""
+
     def _authed(self):
-        got = (self.headers.get("X-Setup-Token") or "").encode("utf-8")
-        return hmac.compare_digest(SETUP_TOKEN.encode("utf-8"), got)
+        tok = self._session_token()
+        return bool(tok) and session_valid(tok)
 
     def _body(self):
         try:
@@ -894,7 +1041,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         elif self.path == "/api/state":
             if not self._authed():
-                self._json(401, {"error": "invalid setup token"})
+                self._json(401, {"error": "not logged in"})
                 return
             self._json(200, {"configured": os.path.exists(ENV_PATH),
                              "bridge_running": service_active(BRIDGE_SERVICE)})
@@ -902,8 +1049,48 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not found"})
 
     def do_POST(self):
+        if self.path == "/api/login":
+            ip = self.client_address[0]
+            left = fail_lockout_left(ip)
+            if left:
+                self._json(429, {"error": "Too many failed attempts. "
+                                          "Try again in %d seconds." % left})
+                return
+            payload = self._body()
+            if check_login(payload.get("email", ""), payload.get("password", "")):
+                fail_reset(ip)
+                tok = create_session()
+                body = json.dumps({"ok": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                cookie = "%s=%s; HttpOnly; SameSite=Lax; Path=/" % (SESSION_COOKIE, tok)
+                if TLS_ON:
+                    cookie += "; Secure"
+                self.send_header("Set-Cookie", cookie)
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                fail_register(ip)
+                time.sleep(0.5)
+                self._json(401, {"error": "E-mail or password is wrong."})
+            return
+        if self.path == "/api/logout":
+            tok = self._session_token()
+            if tok:
+                drop_session(tok)
+            cookie = "%s=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0" % SESSION_COOKIE
+            body = json.dumps({"ok": True}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Set-Cookie", cookie)
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if not self._authed():
-            self._json(401, {"error": "invalid setup token"})
+            self._json(401, {"error": "not logged in"})
             return
         payload = self._body()
         if self.path == "/api/scan":
@@ -926,9 +1113,29 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    if "--set-login" in sys.argv:
+        sys.exit(cmd_set_login())
+    global TLS_ON
+    if load_auth() is None:
+        LOG("No login credentials found (%s)." % AUTH_PATH)
+        LOG("Create them first: python3 setup_server.py --set-login")
+        sys.exit(1)
     host = os.environ.get("SETUP_HOST", "0.0.0.0")
-    LOG("Setup server listening on http://%s:%d (setup token required)" % (container_ip(), SETUP_PORT))
+    cert = os.environ.get("SETUP_TLS_CERT") or ""
+    key = os.environ.get("SETUP_TLS_KEY") or ""
+    scheme = "http"
     httpd = ThreadingHTTPServer((host, SETUP_PORT), Handler)
+    if cert and key and os.path.exists(cert) and os.path.exists(key):
+        try:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(cert, key)
+            httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+            scheme = "https"
+            TLS_ON = True
+        except (ssl.SSLError, OSError) as exc:
+            LOG("TLS setup failed (%s) - falling back to HTTP." % exc)
+    LOG("Setup server listening on %s://%s:%d (login: e-mail + password)"
+        % (scheme, container_ip(), SETUP_PORT))
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

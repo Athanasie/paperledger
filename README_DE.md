@@ -43,10 +43,11 @@ ezBookkeeping (Ausgangsbuchung mit Tag "Paperless")
 **Vor der Installation muss nichts vorbereitet werden.** Der LXC-Installer
 fragt nur die Proxmox-Daten ab (CT-ID, Storage, Netzwerk). Alle URLs,
 API-Tokens und Buchungsoptionen werden danach auf der Einrichtungsseite
-(`http://<LXC-IP>:8081`) eingetragen — jeder Wert wird dort live gegen Ihre
-Dienste geprüft, und Hinweise zeigen, wo er zu finden ist. Die drei
-Abschnitte unten sind die Referenz für diese Phase — die Schritte sind erst
-nötig, wenn die Einrichtungsseite die Werte abfragt.
+(`http(s)://<LXC-IP>:8081`, durch ein E-Mail- und Passwort-Login geschützt)
+eingetragen — jeder Wert wird dort live gegen Ihre Dienste geprüft, und
+Hinweise zeigen, wo er zu finden ist. Die drei Abschnitte unten sind die
+Referenz für diese Phase — die Schritte sind erst nötig, wenn die
+Einrichtungsseite die Werte abfragt.
 
 ### 1. ezBookkeeping: API-Token aktivieren und erzeugen
 
@@ -144,8 +145,14 @@ Es legt einen kleinen unprivilegierten Debian-12-LXC an und installiert
 alles vollständig automatisch:
 
 - der Installer fragt nur die LXC-Details ab (ID, Storage, Netzwerk); die
-  gesamte Dienstkonfiguration erfolgt danach auf einer kleinen,
-  token-geschützten Einrichtungsseite unter `http://<LXC-IP>:8081`
+  gesamte Dienstkonfiguration erfolgt danach auf einer login-geschützten
+  Einrichtungsseite unter `http(s)://<LXC-IP>:8081` — E-Mail-Adresse und
+  Passwort für das Login werden bei der Installation gewählt, das Passwort
+  liegt nur als PBKDF2-Hash im Container (Änderung später mit
+  `setup_server.py --set-login`)
+- die Einrichtungsseite kann per HTTPS ausgeliefert werden: Zertifikat und
+  Key bei der Installation angeben, oder HTTP belassen und ein eigener
+  Reverse Proxy (z.B. Nginx Proxy Manager) davor schalten
 - die Einrichtungsseite (`setup_server.py`, nur Python-Standardbibliothek)
   führt durch die komplette Konfiguration und zeigt an jedem Feld, wo der
   Wert zu finden ist:

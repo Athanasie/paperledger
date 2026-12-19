@@ -17,8 +17,12 @@
 #      bash paperledger-installer.sh --env-file .env --state-db state.db
 #
 #  Default flow (no --env-file): the installer sets up the container and
-#  starts a small token-protected setup web page:
-#      http://<LXC-IP>:8081
+#  starts a login-protected setup web page (e-mail + password, chosen
+#  during installation; the password is stored only as a PBKDF2 hash).
+#  HTTPS is optional: provide a certificate + key from this host, or leave
+#  the page on HTTP behind your own reverse proxy (e.g. Nginx Proxy
+#  Manager).
+#      http(s)://<LXC-IP>:8081
 #  All URLs, API tokens and booking options are entered there, validated
 #  live against both services, and saved to the .env inside the container.
 #
@@ -125,6 +129,15 @@ ui_confirm(){ # $1=text -> 0=yes 1=no
   local a=""; printf '%s [y/N]: ' "$1" >&2; IFS= read -r a
   case "$a" in j|J|y|Y) return 0 ;; *) return 1 ;; esac
 }
+ui_password(){ # $1=text -> value on stdout (hidden input)
+  local v=""
+  if [ "$HAS_WHIP" = 1 ]; then
+    v=$(whiptail --backtitle "$APP_NAME installer" --passwordbox "$1" 12 76 3>&1 1>&2 2>&3) || abort
+  else
+    printf '%s' "$1" >&2; IFS= read -rs v; echo >&2
+  fi
+  printf '%s' "$v"
+}
 
 # ---------------------------------------------------------------------------
 # 1) Configuration mode: web setup (default) or --env-file (headless)
@@ -162,6 +175,44 @@ if [ -z "$NET_IP" ] && [ -z "$NET_DHCP" ]; then
     NET_IP=$(ui_input "Static IP with prefix (e.g. 192.168.1.60/24)" "")
     NET_GW=$(ui_input "Gateway" "${HOST_GW}")
     [ -n "$NET_IP" ] || die "No static IP provided."
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# 2b) Setup page login + optional TLS certificate (web mode only)
+# ---------------------------------------------------------------------------
+SETUP_SCHEME="http"
+SETUP_UNIT_TLS=""
+if [ "$WEB_MODE" = 1 ]; then
+  SETUP_EMAIL=""
+  while [ -z "$SETUP_EMAIL" ]; do
+    SETUP_EMAIL=$(ui_input "E-mail address for the setup page login" "")
+    if ! printf '%s' "$SETUP_EMAIL" | grep -qE '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$'; then
+      msg_err "Please enter a valid e-mail address."
+      SETUP_EMAIL=""
+    fi
+  done
+  SETUP_PASS=""
+  while [ ${#SETUP_PASS} -lt 8 ]; do
+    SETUP_PASS=$(ui_password "Password for the setup page login (min. 8 characters)")
+    if [ ${#SETUP_PASS} -lt 8 ]; then
+      msg_err "Password too short (min. 8 characters)."
+    fi
+  done
+  SETUP_PASS2=$(ui_password "Repeat the password")
+  [ "$SETUP_PASS" = "$SETUP_PASS2" ] || die "Passwords do not match."
+
+  if ui_confirm "Serve the setup page with HTTPS (certificate from this host)?"; then
+    SETUP_CERT=$(ui_input "Path to the certificate (PEM, e.g. /root/paperledger/fullchain.pem)" "")
+    SETUP_KEY=$(ui_input "Path to the private key (PEM)" "")
+    [ -f "$SETUP_CERT" ] || die "Certificate not found: $SETUP_CERT"
+    [ -f "$SETUP_KEY" ] || die "Key not found: $SETUP_KEY"
+    SETUP_SCHEME="https"
+    SETUP_UNIT_TLS="Environment=SETUP_TLS_CERT=$APP_DIR/setup-cert.pem
+Environment=SETUP_TLS_KEY=$APP_DIR/setup-key.pem"
+  else
+    msg_info "The setup page uses HTTP. Put a reverse proxy (e.g. Nginx Proxy"
+    msg_info "Manager) in front of it if you want TLS that way."
   fi
 fi
 
@@ -964,7 +1015,15 @@ Serves a single setup page and a small JSON API that validates the user
 input against Paperless-ngx and ezBookkeeping, writes the .env, starts the
 bridge service and runs a connection test. Python standard library only.
 
-Endpoints (all POST/GET JSON, guarded by the X-Setup-Token header):
+The page requires a login (e-mail + password). The credentials are stored
+only as a PBKDF2 hash in setup.auth, created by the installer or with
+  python3 setup_server.py --set-login
+A successful login creates a server-side session (HttpOnly cookie).
+Failed attempts are rate limited (5 tries, then 15 minutes lockout).
+
+Endpoints (JSON, guarded by the session cookie):
+  POST /api/login          e-mail + password -> session cookie
+  POST /api/logout         invalidate the session
   GET  /api/state          configured? bridge running?
   POST /api/scan           optional /24 network scan for both services
   POST /api/check/paperless
@@ -975,10 +1034,12 @@ Endpoints (all POST/GET JSON, guarded by the X-Setup-Token header):
   POST /api/finish         stop and disable this setup server
 """
 
+import hashlib
 import hmac
 import json
 import os
 import re
+import secrets
 import socket
 import ssl
 import subprocess
@@ -993,7 +1054,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP_DIR = os.environ.get("BRIDGE_APP_DIR", "/opt/paperledger")
 ENV_PATH = os.path.join(APP_DIR, ".env")
-TOKEN_PATH = os.path.join(APP_DIR, "setup.token")
+AUTH_PATH = os.path.join(APP_DIR, "setup.auth")
 BUNDLE_PATH = os.path.join(APP_DIR, "server-certs.pem")
 SETUP_SERVICE = "paperledger-setup"
 BRIDGE_SERVICE = "paperledger"
@@ -1008,26 +1069,142 @@ LOG = lambda *a: print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, file=sys.stdout, 
 # helpers
 # ---------------------------------------------------------------------------
 
-def load_setup_token():
+# ---------------------------------------------------------------------------
+# login (e-mail + password, PBKDF2), sessions, rate limiting
+# ---------------------------------------------------------------------------
+
+PBKDF2_ITERATIONS = 240000
+SESSION_TTL = 12 * 3600
+SESSION_COOKIE = "plsetup_session"
+MAX_FAILS = 5
+LOCKOUT_SECONDS = 900
+
+SESSIONS = {}
+SESSIONS_LOCK = threading.Lock()
+FAILED = {}
+FAILED_LOCK = threading.Lock()
+TLS_ON = False
+
+
+def norm_email(email):
+    return (email or "").strip().lower()
+
+
+def hash_password(password, salt_hex, iterations=PBKDF2_ITERATIONS):
+    return hashlib.pbkdf2_hmac("sha256", (password or "").encode("utf-8"),
+                               bytes.fromhex(salt_hex), iterations).hex()
+
+
+def load_auth():
     try:
-        with open(TOKEN_PATH, "r", encoding="utf-8") as fh:
-            tok = fh.read().strip()
-            if tok:
-                return tok
-    except OSError:
+        with open(AUTH_PATH, "r", encoding="utf-8") as fh:
+            a = json.load(fh)
+        if a.get("email") and a.get("salt") and a.get("hash"):
+            return a
+    except (OSError, ValueError):
         pass
-    import secrets
-    tok = secrets.token_hex(24)
-    try:
-        with open(TOKEN_PATH, "w", encoding="utf-8") as fh:
-            fh.write(tok + "\n")
-        os.chmod(TOKEN_PATH, 0o600)
-    except OSError:
-        pass
+    return None
+
+
+def check_login(email, password):
+    """Constant-time check; always runs the hash to avoid timing leaks."""
+    a = load_auth()
+    if not a:
+        time.sleep(0.5)
+        return False
+    calc = hash_password(password, a["salt"], int(a.get("iterations") or PBKDF2_ITERATIONS))
+    return (hmac.compare_digest(norm_email(email), a["email"])
+            and hmac.compare_digest(calc, a["hash"]))
+
+
+def create_session():
+    tok = secrets.token_hex(32)
+    now = time.time()
+    with SESSIONS_LOCK:
+        for k in [k for k, v in SESSIONS.items() if v < now]:
+            del SESSIONS[k]
+        SESSIONS[tok] = now + SESSION_TTL
     return tok
 
 
-SETUP_TOKEN = load_setup_token()
+def session_valid(tok):
+    with SESSIONS_LOCK:
+        exp = SESSIONS.get(tok)
+        if exp is not None and exp > time.time():
+            SESSIONS[tok] = time.time() + SESSION_TTL
+            return True
+    return False
+
+
+def drop_session(tok):
+    with SESSIONS_LOCK:
+        SESSIONS.pop(tok, None)
+
+
+def fail_lockout_left(ip):
+    with FAILED_LOCK:
+        rec = FAILED.get(ip)
+        if rec and rec[1] > time.time():
+            return int(rec[1] - time.time())
+    return 0
+
+
+def fail_register(ip):
+    with FAILED_LOCK:
+        rec = FAILED.get(ip) or [0, 0.0]
+        rec[0] += 1
+        if rec[0] >= MAX_FAILS:
+            rec = [0, time.time() + LOCKOUT_SECONDS]
+        FAILED[ip] = rec
+
+
+def fail_reset(ip):
+    with FAILED_LOCK:
+        FAILED.pop(ip, None)
+
+
+def read_password():
+    pf = os.environ.get("SETUP_PASS_FILE")
+    if pf:
+        with open(pf, "r", encoding="utf-8") as fh:
+            return fh.read().strip("\r\n")
+    return os.environ.get("SETUP_PASS") or ""
+
+
+def cmd_set_login():
+    """Create or replace the login credentials (setup.auth)."""
+    import getpass
+    email = norm_email(os.environ.get("SETUP_EMAIL"))
+    password = read_password()
+    if not email or not password:
+        while True:
+            email = norm_email(input("E-mail address for the setup login: "))
+            if re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+                break
+            print("Please enter a valid e-mail address.")
+        while True:
+            password = getpass.getpass("Password (min. 8 characters): ")
+            if len(password) >= 8:
+                break
+            print("Password too short (min. 8 characters).")
+        if getpass.getpass("Repeat password: ") != password:
+            print("Passwords do not match.")
+            return 1
+    if len(password) < 8:
+        print("Password too short (min. 8 characters).")
+        return 1
+    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+        print("Invalid e-mail address.")
+        return 1
+    salt = secrets.token_hex(16)
+    rec = {"email": email, "salt": salt,
+           "hash": hash_password(password, salt),
+           "iterations": PBKDF2_ITERATIONS}
+    with open(AUTH_PATH, "w", encoding="utf-8") as fh:
+        json.dump(rec, fh)
+    os.chmod(AUTH_PATH, 0o600)
+    print("Login credentials written to %s" % AUTH_PATH)
+    return 0
 
 
 def container_ip():
@@ -1537,34 +1714,47 @@ Do not use it with real bookkeeping data.</div>
 <script>
 "use strict";
 const app = document.getElementById("app");
-let token = sessionStorage.getItem("setupToken") || "";
 let data = {accounts: [], categories: [], pp: {}, ebk: {}};
 
 async function api(path, body) {
   const res = await fetch(path, {
     method: body ? "POST" : "GET",
-    headers: {"Content-Type": "application/json", "X-Setup-Token": token},
+    headers: {"Content-Type": "application/json"},
     body: body ? JSON.stringify(body) : undefined
   });
-  if (res.status === 401) { showToken(true); throw new Error("unlocked elsewhere? token wrong"); }
+  if (res.status === 401) { showLogin(""); throw new Error("not logged in"); }
   return res.json();
 }
 function esc(s){const d=document.createElement("div");d.textContent=s==null?"":s;return d.innerHTML;}
 
-function showToken(bad){
+function showLogin(errMsg){
   app.innerHTML =
-  '<div class="card"><h2>Unlock</h2>' +
-  (bad ? '<div class="status err">Setup token is wrong.</div>' : '') +
-  '<label>Setup token (shown in the installer terminal output)</label>' +
-  '<input type="password" id="tk">' +
-  '<button id="go">Unlock</button>' +
-  '<div class="hint">The installer printed a line like: <b>Setup token: xxxx</b>. ' +
-  'Paste it here. The token protects this setup page from other devices on your network.</div></div>';
+  '<div class="card"><h2>Log in</h2>' +
+  (errMsg ? '<div class="status err">' + esc(errMsg) + '</div>' : '') +
+  '<label>E-mail address</label>' +
+  '<input type="text" id="lemail" autocomplete="username">' +
+  '<label>Password</label>' +
+  '<input type="password" id="lpass" autocomplete="current-password">' +
+  '<button id="go">Log in</button>' +
+  '<div class="hint">Use the e-mail address and password you chose during the installation. ' +
+  'After 5 failed attempts the login locks for 15 minutes.</div></div>';
   document.getElementById("go").onclick = async () => {
-    token = document.getElementById("tk").value.trim();
-    try { await api("/api/state"); sessionStorage.setItem("setupToken", token); render(); }
-    catch (e) { showToken(true); }
+    const res = await fetch("/api/login", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({email: document.getElementById("lemail").value.trim(),
+                            password: document.getElementById("lpass").value})
+    });
+    if (res.status === 200) { render(); }
+    else if (res.status === 429) { showLogin((await res.json()).error); }
+    else { showLogin("E-mail or password is wrong."); }
   };
+  document.getElementById("lemail").focus();
+}
+
+async function logout(){
+  await fetch("/api/logout", {method: "POST"});
+  showLogin("");
 }
 
 function stepNav(n){
@@ -1628,6 +1818,7 @@ function render(){
    '<div class="hint">Manual test for existing documents (Document Added only fires for new ones):' +
    '<div class="mono" id="curl2"></div></div>' +
    '<hr><button class="sec" id="finish">Finish and disable this setup server</button>' +
+  ' <button class="sec" id="logoutBtn">Log out</button>' +
    '<div class="hint">The setup page is no longer needed afterwards. You can re-enable it later with ' +
    '<code>systemctl start paperledger-setup</code>.</div>' +
   '</div>' +
@@ -1641,6 +1832,7 @@ function render(){
   document.getElementById("ctest").onclick = ctest;
   document.getElementById("reveal").onclick = reveal;
   document.getElementById("finish").onclick = finish;
+  document.getElementById("logoutBtn").onclick = logout;
   if (data.pp.url) document.getElementById("ppUrl").value = data.pp.url;
   if (data.ebk.url) document.getElementById("ebkUrl").value = data.ebk.url;
   updateSummary();
@@ -1802,9 +1994,8 @@ async function finish(){
 }
 
 (async function init(){
-  if (!token){ showToken(false); return; }
   try { await api("/api/state"); render(); }
-  catch (e) { showToken(false); }
+  catch (e) { showLogin(""); }
 })();
 </script>
 </body>
@@ -1830,9 +2021,16 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _session_token(self):
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == SESSION_COOKIE:
+                return v
+        return ""
+
     def _authed(self):
-        got = (self.headers.get("X-Setup-Token") or "").encode("utf-8")
-        return hmac.compare_digest(SETUP_TOKEN.encode("utf-8"), got)
+        tok = self._session_token()
+        return bool(tok) and session_valid(tok)
 
     def _body(self):
         try:
@@ -1851,7 +2049,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         elif self.path == "/api/state":
             if not self._authed():
-                self._json(401, {"error": "invalid setup token"})
+                self._json(401, {"error": "not logged in"})
                 return
             self._json(200, {"configured": os.path.exists(ENV_PATH),
                              "bridge_running": service_active(BRIDGE_SERVICE)})
@@ -1859,8 +2057,48 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not found"})
 
     def do_POST(self):
+        if self.path == "/api/login":
+            ip = self.client_address[0]
+            left = fail_lockout_left(ip)
+            if left:
+                self._json(429, {"error": "Too many failed attempts. "
+                                          "Try again in %d seconds." % left})
+                return
+            payload = self._body()
+            if check_login(payload.get("email", ""), payload.get("password", "")):
+                fail_reset(ip)
+                tok = create_session()
+                body = json.dumps({"ok": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                cookie = "%s=%s; HttpOnly; SameSite=Lax; Path=/" % (SESSION_COOKIE, tok)
+                if TLS_ON:
+                    cookie += "; Secure"
+                self.send_header("Set-Cookie", cookie)
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                fail_register(ip)
+                time.sleep(0.5)
+                self._json(401, {"error": "E-mail or password is wrong."})
+            return
+        if self.path == "/api/logout":
+            tok = self._session_token()
+            if tok:
+                drop_session(tok)
+            cookie = "%s=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0" % SESSION_COOKIE
+            body = json.dumps({"ok": True}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Set-Cookie", cookie)
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if not self._authed():
-            self._json(401, {"error": "invalid setup token"})
+            self._json(401, {"error": "not logged in"})
             return
         payload = self._body()
         if self.path == "/api/scan":
@@ -1883,9 +2121,29 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    if "--set-login" in sys.argv:
+        sys.exit(cmd_set_login())
+    global TLS_ON
+    if load_auth() is None:
+        LOG("No login credentials found (%s)." % AUTH_PATH)
+        LOG("Create them first: python3 setup_server.py --set-login")
+        sys.exit(1)
     host = os.environ.get("SETUP_HOST", "0.0.0.0")
-    LOG("Setup server listening on http://%s:%d (setup token required)" % (container_ip(), SETUP_PORT))
+    cert = os.environ.get("SETUP_TLS_CERT") or ""
+    key = os.environ.get("SETUP_TLS_KEY") or ""
+    scheme = "http"
     httpd = ThreadingHTTPServer((host, SETUP_PORT), Handler)
+    if cert and key and os.path.exists(cert) and os.path.exists(key):
+        try:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(cert, key)
+            httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+            scheme = "https"
+            TLS_ON = True
+        except (ssl.SSLError, OSError) as exc:
+            LOG("TLS setup failed (%s) - falling back to HTTP." % exc)
+    LOG("Setup server listening on %s://%s:%d (login: e-mail + password)"
+        % (scheme, container_ip(), SETUP_PORT))
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -1896,11 +2154,6 @@ if __name__ == "__main__":
     main()
 SETUP_PY_EOF
 
-
-# setup token for the web UI
-SETUP_TOKEN=$(openssl rand -hex 24)
-printf '%s\n' "$SETUP_TOKEN" > "$TMP/stage/setup.token"
-chmod 600 "$TMP/stage/setup.token"
 
 cat > "$TMP/stage/$SERVICE_NAME.service" <<UNITEOF
 [Unit]
@@ -1929,6 +2182,7 @@ WorkingDirectory=$APP_DIR
 ExecStart=/usr/bin/python3 $APP_DIR/setup_server.py
 Restart=on-failure
 RestartSec=5
+$SETUP_UNIT_TLS
 
 [Install]
 WantedBy=multi-user.target
@@ -1990,8 +2244,26 @@ msg_info "Transferring files..."
 pct exec "$CTID" -- mkdir -p "$APP_DIR"
 pct push "$CTID" "$TMP/stage/paperledger.py" "$APP_DIR/paperledger.py" || die "Upload of the service failed."
 pct push "$CTID" "$TMP/stage/setup_server.py" "$APP_DIR/setup_server.py" || die "Upload of the setup server failed."
-pct push "$CTID" "$TMP/stage/setup.token" "$APP_DIR/setup.token" || die "Upload of the setup token failed."
-pct exec "$CTID" -- chmod 600 "$APP_DIR/setup.token"
+
+if [ "$WEB_MODE" = 1 ]; then
+  msg_info "Creating the setup page login (PBKDF2 hash)..."
+  SETUP_PASS_FILE="$TMP/setup-pass"
+  printf '%s' "$SETUP_PASS" > "$SETUP_PASS_FILE"; chmod 600 "$SETUP_PASS_FILE"
+  pct push "$CTID" "$SETUP_PASS_FILE" /tmp/setup-pass >/dev/null
+  pct exec "$CTID" -- env SETUP_EMAIL="$SETUP_EMAIL" SETUP_PASS_FILE=/tmp/setup-pass \
+    python3 "$APP_DIR/setup_server.py" --set-login >/dev/null \
+    || die "Could not create the setup page login."
+  pct exec "$CTID" -- rm -f /tmp/setup-pass
+  rm -f "$SETUP_PASS_FILE"
+  msg_ok "Setup page login created (user: $SETUP_EMAIL)."
+fi
+
+if [ "$SETUP_SCHEME" = "https" ]; then
+  pct push "$CTID" "$SETUP_CERT" "$APP_DIR/setup-cert.pem" >/dev/null || die "Upload of the certificate failed."
+  pct push "$CTID" "$SETUP_KEY" "$APP_DIR/setup-key.pem" >/dev/null || die "Upload of the key failed."
+  pct exec "$CTID" -- chmod 600 "$APP_DIR/setup-key.pem"
+  msg_ok "TLS certificate installed - the setup page uses HTTPS."
+fi
 
 if [ -n "$CERT_STAGE" ]; then
   pct push "$CTID" "$CERT_STAGE" "$APP_DIR/ebk-server.pem" >/dev/null
@@ -2021,11 +2293,13 @@ if [ "$WEB_MODE" = 1 ]; then
   pct exec "$CTID" -- systemctl enable --now "$SETUP_SERVICE" >/dev/null 2>&1 \
     || die "Could not start the setup server."
   SETUP_OK=""
+  SETUP_CURL_OPTS="-sm3"
+  [ "$SETUP_SCHEME" = "https" ] && SETUP_CURL_OPTS="-sm3k"
   for i in $(seq 1 20); do
-    curl -sm3 -o /dev/null "http://$CT_IP:8081/" && SETUP_OK=1 && break
+    curl $SETUP_CURL_OPTS -o /dev/null "$SETUP_SCHEME://$CT_IP:8081/" && SETUP_OK=1 && break
     sleep 2
   done
-  [ -n "$SETUP_OK" ] && msg_ok "Setup web page is up: http://$CT_IP:8081/" \
+  [ -n "$SETUP_OK" ] && msg_ok "Setup web page is up: $SETUP_SCHEME://$CT_IP:8081/" \
     || msg_err "Setup web page did not answer - check: pct exec $CTID -- systemctl status $SETUP_SERVICE"
 else
   pct exec "$CTID" -- systemctl enable --now "$SERVICE_NAME" >/dev/null 2>&1 \
@@ -2182,9 +2456,11 @@ if [ "$WEB_MODE" = 1 ]; then
   echo ""
   echo " NEXT STEP - configure in your browser:"
   echo ""
-  echo "   1. Open:  http://$CT_IP:8081/"
-  echo "   2. Setup token (enter it on the page):"
-  echo "        $SETUP_TOKEN"
+  echo "   1. Open:  $SETUP_SCHEME://$CT_IP:8081/"
+  echo "   2. Log in with the e-mail address you configured:"
+  echo "        $SETUP_EMAIL"
+  echo "      (the password was set during installation and is stored"
+  echo "       only as a hash in the container)"
   echo "   3. The page validates Paperless-ngx and ezBookkeeping (URLs,"
   echo "      API tokens, optional network scan), lets you pick the booking"
   echo "      account, writes the .env, starts the bridge service and runs"
@@ -2196,11 +2472,19 @@ if [ "$WEB_MODE" = 1 ]; then
   echo " Re-enable it later with:"
   echo "   pct exec $CTID -- systemctl start $SETUP_SERVICE"
   echo ""
+  echo " Change the setup page password later with:"
+  echo "   pct exec $CTID -- python3 $APP_DIR/setup_server.py --set-login"
+  echo ""
   echo " Show bridge logs:"
   echo "   pct exec $CTID -- journalctl -u $SERVICE_NAME -f"
 else
   echo " DRY_RUN in the container: ${DRY_NOW:-not set}"
   echo " Show logs     : pct exec $CTID -- journalctl -u $SERVICE_NAME -f"
+  echo ""
+  echo " The setup web page is installed but disabled. To use it later,"
+  echo " first create a login, then start it:"
+  echo "   pct exec $CTID -- python3 $APP_DIR/setup_server.py --set-login"
+  echo "   pct exec $CTID -- systemctl enable --now $SETUP_SERVICE"
   echo ""
   echo "---------------------------------------------------------------"
   echo " Next step: create the workflow in Paperless-ngx"
