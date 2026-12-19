@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.7] - 2026-12-20
+
+### Changed
+
+- Project status raised from **Alpha** to **Beta**: the installer banner,
+  the setup page and the READMEs now state "BETA (v0.0.7)" and describe
+  the review workflow (check the bookings with the tag "Paperless"
+  before closing the month) instead of a blanket "do not use".
+- README (EN/DE) brought up to date with the current feature set:
+  per-correspondent category assignment (instead of writing the
+  CATEGORY_MAP JSON by hand), the bridge's own journal as activity log,
+  update channels (Main/Nightly) including the "Switch to the latest
+  Main release" dialog, the update command's download timing and
+  contents-API downloads, `UPDATE_CHANNEL` in the configuration table,
+  and the corrected Paperless-ngx token hint (the profile token remains
+  permanently visible; regenerating invalidates the old one).
+
 ## [0.0.6] - 2026-12-19
 
 ### Added
@@ -261,6 +278,7 @@ and this project adheres to
 - README (EN/DE), `env.example`, LICENSE, NOTICE, alpha disclaimer.
 
 [Unreleased]: https://github.com/Athanasie/paperledger/compare/v0.0.5...HEAD
+[0.0.7]: https://github.com/Athanasie/paperledger/compare/v0.0.6...v0.0.7
 [0.0.6]: https://github.com/Athanasie/paperledger/compare/v0.0.5...v0.0.6
 [0.0.5]: https://github.com/Athanasie/paperledger/compare/v0.0.4...v0.0.5
 [0.0.4]: https://github.com/Athanasie/paperledger/compare/v0.0.3...v0.0.4

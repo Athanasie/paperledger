@@ -1,8 +1,8 @@
-> **STATUS: ALPHA (v0.0.2) — NOCH NICHT FERTIG.** Dieses Projekt befindet
-> sich in der frühen Testphase. Es kann unvollständig oder fehlerhaft sein
-> und die Brücke kann falsche, fehlende oder doppelte Buchungen erzeugen.
-> **Nicht** mit echten Buchhaltungsdaten verwenden. Keine Gewährleistung —
-> siehe `LICENSE` und `NOTICE`.
+> **STATUS: BETA (v0.0.7) — IN TESTPHASE.** Die Kernfunktionen stehen, aber
+> dieses Projekt befindet sich weiterhin in der Beta-Phase. Die Brücke kann
+> falsche, fehlende oder doppelte Buchungen erzeugen — prüfen Sie die
+> Buchungen mit dem Tag „Paperless“, bevor Sie den Monat abschließen.
+> Keine Gewährleistung — siehe `LICENSE` und `NOTICE`.
 
 [English](README.md) | Deutsch | [Changelog](CHANGELOG.md)
 
@@ -78,9 +78,10 @@ als `EBK_TOKEN` ab:
 ### 2. Paperless-ngx: API-Token erzeugen
 
 1. Oben rechts auf den Benutzernamen klicken → „Mein Profil“ →
-   „API-Authentifizierungstoken“. Token kopieren oder neu generieren —
-   es wird nur einmal angezeigt. Es gibt keine separaten Tokens; dieses
-   Token wird als `PAPERLESS_TOKEN` gesetzt.
+   „API-Authentifizierungstoken“. Token kopieren oder neu generieren — der
+   Token bleibt im Profil dauerhaft sichtbar und kann jederzeit kopiert
+   werden; beim Neugenerieren wird der alte Token ungültig. Es gibt keine
+   separaten Tokens; dieses Token wird als `PAPERLESS_TOKEN` gesetzt.
 
 ### 3. Workflow in Paperless-ngx anlegen
 
@@ -138,7 +139,7 @@ Kopieren Sie `.env.example` zu `.env` und tragen Sie Ihre Werte ein:
 | `EBK_TOKEN_EXPIRY` | nein | Ablaufdatum (JJJJ-MM-TT) des EBK-Tokens; die Einrichtungsseite zeigt einen Countdown und warnt rechtzeitig |
 | `EBK_ACCOUNT_ID` | ja | ID des Buchungskontos für Ausgaben |
 | `EBK_DEFAULT_CATEGORY` | nein | Kategorie für nicht zugeordnete Absender |
-| `CATEGORY_MAP` | nein | JSON: Absender-Schlüsselwörter → Kategoriename (siehe unten) |
+| `CATEGORY_MAP` | nein | JSON: Absender-Schlüsselwörter → Kategoriename; wird von der Einrichtungsseite aus der Absender-Zuordnung erzeugt (siehe unten) |
 | `EBK_TAG_NAME` | nein | Tag für Auto-Buchungen (Standard: `Paperless`; wird bei Bedarf angelegt) |
 | `EBK_TIMEZONE` | nein | Zeitzone (Standard: `Europe/Berlin`) |
 | `REQUIRED_DOCUMENT_TYPE` | nein | Zusätzliche Prüfung des Dokumenttyps aufseiten der Brücke |
@@ -146,6 +147,7 @@ Kopieren Sie `.env.example` zu `.env` und tragen Sie Ihre Werte ein:
 | `BRIDGE_HOST` / `BRIDGE_PORT` | nein | Listen-Adresse (Standard: `0.0.0.0:8080`) |
 | `DRY_RUN` | nein | `true`: nur loggen, nicht buchen (zum Testen) |
 | `AMOUNT_STRICT` | nein | `true` (Standard): nur Stichwort-gebundene Beträge; `false`: Rückfall auf größten Währungsbetrag |
+| `UPDATE_CHANNEL` | nein | Branch für den `update`-Befehl: `main` (Standard) oder `nightly` — auf der Einrichtungsseite einstellbar |
 
 Beispiel für `CATEGORY_MAP`:
 
@@ -157,6 +159,11 @@ Beispiel für `CATEGORY_MAP`:
 Die Schlüsselwörter werden gegen Absendername und Dokumenttitel geprüft
 (Groß-/Kleinschreibung ist egal). Die Kategorienamen müssen in ezBookkeeping
 existieren (Unterkategorien werden einbezogen).
+
+Dieses JSON müssen Sie nicht selbst schreiben: Die Einrichtungsseite
+(Schritt 2, „Absender aus Paperless-ngx laden“) listet jeden Absender mit
+Kategorie-Auswahl — automatisch anhand des Namens vorbelegt — und erzeugt
+genau diese Zuordnung aus der Auswahl.
 
 ## Betrieb
 
@@ -199,14 +206,24 @@ alles vollständig automatisch:
     automatischer `/etc/hosts`-Eintrag — keine Code-Änderung am Dienst)
   - schreibt die .env, startet den Dienst und prüft `/healthz`
   - Verbindungstest mit einer 0,01-EUR-Testbuchung (automatisch entfernbar)
-  - Protokoll: zeigt die von paperledger erzeugten Buchungen (über den
-    ezBookkeeping-Tag)
+  - Kategorie-Zuordnung je Absender: Die Absender werden aus Paperless-ngx
+    geladen, die Kategorie wird anhand des Namens vorbelegt und ist je
+    Absender umstellbar — die CATEGORY_MAP wird daraus erzeugt
+  - Optionen: installierte Version mit Update-Prüfung, Update-Kanal
+    (Main/Nightly) und „Zur letzten Main-Version wechseln“ mit
+    Bestätigungsdialog (einmalige Downgrade-Freigabe für den nächsten
+    `update`-Lauf)
+  - Protokoll: das eigene Journal des Brückendienstes (journalctl) —
+    empfangene Webhooks, verarbeitete oder übersprungene Dokumente,
+    Buchungen bzw. Dry-Run-Notizen und Fehler; es werden keine Daten aus
+    Paperless-ngx oder ezBookkeeping gelesen
   - Schritt-für-Schritt-Anleitung für den Paperless-ngx-Workflow
 - Alternative ohne Oberfläche: `--env-file .env` spielt eine bestehende
   `.env` ein und bietet einen Verbindungstest im Terminal
 
-Direkt von GitHub laden und ausführen (bei einem privaten Repository wird ein
-Fine-grained PAT mit „Contents: Read-only" als `Authorization`-Header benötigt):
+Direkt von GitHub laden und ausführen (nur wenn Sie von Ihrer eigenen
+**privaten** Kopie dieses Repositories laden: Fine-grained PAT mit
+„Contents: Read-only" als `Authorization`-Header):
 
 ```bash
 curl -fsSL -o paperledger-installer.sh https://raw.githubusercontent.com/Athanasie/paperledger/main/paperledger-installer.sh
@@ -236,19 +253,30 @@ Anpassungen verfügbar (bei Bedarf im Container mit
 ### Installiertes LXC aktualisieren
 
 Der Installer legt im Container einen Befehl `update` ab. Er lädt die
-aktuellsten `paperledger.py`, `setup_server.py` und `VERSION` aus diesem
-Repository, prüft ihre Syntax, sichert die vorherige Version nach
-`/opt/paperledger/backup/`, startet die Dienste neu und macht bei einem
-fehlgeschlagenen Gesundheitscheck automatisch ein Rollback:
+aktuellsten `paperledger.py`, `setup_server.py`, `VERSION` und den
+update-Befehl selbst aus diesem Repository (über die GitHub-Contents-API),
+prüft ihre Syntax, zeigt die Dauer jedes Downloads an, sichert die
+vorherige Version nach `/opt/paperledger/backup/`, startet die Dienste
+neu und macht bei einem fehlgeschlagenen Gesundheitscheck automatisch
+ein Rollback:
 
 ```bash
-pct exec <CTID> -- update          # oder 'update' in der Container-Konsole
+pct exec <CTID> -- update   # oder 'update' in der Container-Konsole
 ```
 
+Der Update-Kanal wird auf der Einrichtungsseite (Optionen) gewählt:
+`Main` für stabile Versionen, `Nightly` für Test-Builds. Der
+Nightly-Kanal downgraded nie — er folgt `main`, sobald `main` aktueller
+ist. Der Weg zurück zur stabilen Version wird über den Button „Zur
+letzten Main-Version wechseln“ (Bestätigungsdialog) vorbereitet und vom
+nächsten `update`-Lauf ausgeführt.
+
 Die `.env`, das Login-Konto und die Idempotenz-Datenbank bleiben
-unangetastet. Ist das Repository privat, vorher einen schreibgeschützten
-Fine-grained-Token („Contents: Read") im Container in
+unangetastet. Nur wenn Sie Ihre eigene **private** Kopie dieses
+Repositories betreiben: vorher einen schreibgeschützten
+Fine-grained-Token („Contents: Read“) im Container in
 `/root/.paperledger_github_token` ablegen.
+
 
 ### Direkt
 
@@ -321,8 +349,9 @@ curl -X POST http://<bruecken-host>:8080/webhook/paperless \
 3. Prüfen Sie vor dem Monatsabschluss die Buchungen mit dem Tag `Paperless`.
    Die Kommentarzeile enthält die Paperless-Dokument-ID und den Titel, sodass
    jede Buchung dem Beleg eindeutig zugeordnet werden kann.
-4. Erweitern Sie `CATEGORY_MAP` schrittweise um Ihre wiederkehrenden
-   Rechnungssteller.
+4. Ordnen Sie Ihren wiederkehrenden Rechnungsstellern auf der
+   Einrichtungsseite Kategorien zu (Schritt 2, „Absender aus Paperless-ngx
+   laden“) — die `CATEGORY_MAP` wird daraus erzeugt.
 
 ## Grenzen und Ausblick
 
