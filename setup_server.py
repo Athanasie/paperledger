@@ -27,6 +27,7 @@ Endpoints (JSON, session cookie unless noted):
   POST /api/test           connection test incl. 0.01 EUR test booking
   POST /api/reveal         returns the WEBHOOK_TOKEN from the .env
   POST /api/log            bookings created by paperledger (via EBK tag)
+  POST /api/channel        set the update channel (main|nightly)
   POST /api/finish         completes the setup; the server keeps running
 """
 
@@ -400,6 +401,29 @@ def env_read(key):
     return ""
 
 
+def env_update(key, value):
+    """Setzt einen einzelnen Schluessel in der .env (anhaengen oder ersetzen)."""
+    try:
+        lines = []
+        if os.path.exists(ENV_PATH):
+            with open(ENV_PATH, "r", encoding="utf-8") as fh:
+                lines = fh.read().splitlines()
+        out, found = [], False
+        for line in lines:
+            if line.startswith(key + "="):
+                out.append("%s=%s" % (key, value))
+                found = True
+            else:
+                out.append(line)
+        if not found:
+            out.append("%s=%s" % (key, value))
+        with open(ENV_PATH, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(out) + "\n")
+        return True
+    except OSError:
+        return False
+
+
 def app_version():
     """Version from the VERSION file next to this script (written by the
     installer and refreshed by the update command); '0.0.0' if missing."""
@@ -442,6 +466,9 @@ def env_write(cfg):
         "# --- behaviour ---",
         "DRY_RUN=%s" % ("true" if cfg["dry_run"] else "false"),
         "AMOUNT_STRICT=%s" % ("true" if cfg["amount_strict"] else "false"),
+        "",
+        "# --- updates ---",
+        "UPDATE_CHANNEL=%s" % (cfg.get("update_channel") or "main"),
     ]
     with open(ENV_PATH, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
@@ -706,6 +733,7 @@ def do_save(cfg):
     cfg.setdefault("ebk_token_expiry", "")
     cfg.setdefault("dry_run", True)
     cfg.setdefault("amount_strict", True)
+    cfg.setdefault("update_channel", "main")
     env_write(cfg)
     if os.path.exists(BUNDLE_PATH):
         override_dir = "/etc/systemd/system/%s.service.d" % BRIDGE_SERVICE
@@ -946,6 +974,11 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     <div><label id="lblWarn"></label>
       <input type="text" id="warnDays" style="max-width:110px"></div>
   </div>
+  <div class="row">
+    <div><label id="lblChan"></label>
+      <select id="selChan"><option value="main"></option><option value="nightly"></option></select></div>
+  </div>
+  <div class="hint" id="chanHint"></div>
 </div>
 <div id="app"></div>
 </div>
@@ -964,6 +997,10 @@ de: {
   appearance: "Darstellung",
   th_system: "System", th_light: "Hell", th_dark: "Dunkel",
   warn_days: "Token-Ablauf-Warnung ab (Tage)",
+  update_channel: "Update-Kanal",
+  chan_main: "Main (stabile Versionen)",
+  chan_nightly: "Nightly (Test-Versionen)",
+  chan_hint: "Bestimmt, aus welchem Branch der Befehl 'update' im Container die neue Version l\u00e4dt.",
   login_title: "Anmelden",
   email: "E-Mail-Adresse",
   password: "Passwort",
@@ -1056,6 +1093,10 @@ en: {
   appearance: "Appearance",
   th_system: "System", th_light: "Light", th_dark: "Dark",
   warn_days: "Token expiry warning from (days)",
+  update_channel: "Update channel",
+  chan_main: "Main (stable releases)",
+  chan_nightly: "Nightly (test builds)",
+  chan_hint: "Chooses the branch the in-container 'update' command pulls new versions from.",
   login_title: "Log in",
   email: "E-mail address",
   password: "Password",
@@ -1177,6 +1218,11 @@ function applyI18n(){
   th.options[1].textContent = t("th_light");
   th.options[2].textContent = t("th_dark");
   document.getElementById("lblWarn").textContent = t("warn_days");
+  document.getElementById("lblChan").textContent = t("update_channel");
+  const ch = document.getElementById("selChan");
+  ch.options[0].textContent = t("chan_main");
+  ch.options[1].textContent = t("chan_nightly");
+  document.getElementById("chanHint").textContent = t("chan_hint");
 }
 
 document.getElementById("settingsBtn").onclick = () => {
@@ -1194,6 +1240,13 @@ document.getElementById("warnDays").onchange = function(){
   const v = parseInt(this.value, 10);
   if (!isNaN(v)) localStorage.setItem("pl_warn_days", String(v));
   renderExpiry();
+};
+document.getElementById("selChan").onchange = async function(){
+  // Kanal sofort im Container speichern (nur wenn schon konfiguriert,
+  // sonst uebernimmt ihn die normale Speicherung mit der Konfiguration)
+  if ((data.state || {}).configured){
+    try { await api("/api/channel", {channel: this.value}); } catch (e) { /* Login-Fehler zeigt init() */ }
+  }
 };
 
 function showLogin(errMsg){
@@ -1490,7 +1543,8 @@ function cfg(){
     timezone: document.getElementById("tz").value.trim() || "Europe/Berlin",
     webhook_token: document.getElementById("wtok").value.trim(),
     dry_run: document.getElementById("dry").checked,
-    amount_strict: document.getElementById("strict").checked
+    amount_strict: document.getElementById("strict").checked,
+    update_channel: document.getElementById("selChan").value
   };
 }
 
@@ -1632,6 +1686,7 @@ function prefillForm(){
   if (data.state.dry_run !== null && data.state.dry_run !== undefined)
     document.getElementById("dry").checked = !!data.state.dry_run;
   if (c.amount_strict !== undefined) document.getElementById("strict").checked = !!c.amount_strict;
+  if (c.update_channel) document.getElementById("selChan").value = c.update_channel;
   ["ppTok", "ebkTok", "wtok"].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.placeholder = t("tok_kept");
@@ -1745,6 +1800,7 @@ class Handler(BaseHTTPRequestHandler):
                     "required_document_type": env_read("REQUIRED_DOCUMENT_TYPE") or "",
                     "timezone": env_read("EBK_TIMEZONE") or "Europe/Berlin",
                     "amount_strict": (env_read("AMOUNT_STRICT") or "true").lower() != "false",
+                    "update_channel": env_read("UPDATE_CHANNEL") or "main",
                 }
             self._json(200, {"configured": configured,
                              "bridge_running": service_active(BRIDGE_SERVICE),
@@ -1848,6 +1904,18 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, do_test(bool(payload.get("keep"))))
         elif self.path == "/api/reveal":
             self._json(200, {"token": env_read("WEBHOOK_TOKEN")})
+        elif self.path == "/api/channel":
+            # Update-Kanal (main/nightly) ohne komplettes Speichern aendern
+            ch = payload.get("channel", "")
+            if ch not in ("main", "nightly"):
+                self._json(400, {"error": "channel must be 'main' or 'nightly'"})
+            elif not os.path.exists(ENV_PATH):
+                self._json(409, {"error": "not configured yet - saved with the main configuration"})
+            elif env_update("UPDATE_CHANNEL", ch):
+                LOG("Update channel set to '%s'" % ch)
+                self._json(200, {"ok": True, "channel": ch})
+            else:
+                self._json(500, {"error": "could not write the .env"})
         elif self.path == "/api/finish":
             self._json(200, do_finish())
         elif self.path == "/api/log":

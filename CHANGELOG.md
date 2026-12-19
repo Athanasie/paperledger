@@ -8,6 +8,44 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- Update channel setting on the setup page (Options card): Main
+  (stable releases) or Nightly (test builds). Stored as
+  `UPDATE_CHANNEL` in the .env, written together with the main
+  configuration and also changeable at any time via the dropdown.
+  It selects the branch the in-container `update` command downloads
+  from, so a nightly container stays on nightly.
+- Nightly versioning: nightly builds carry a letter suffix
+  (0.0.4a, 0.0.4b, ...), one letter per push to nightly. A release
+  drops the letter (0.0.4). The version banner, the setup page and
+  the `update` version check understand both formats.
+- `update` now updates itself: it downloads the current `update`
+  script from the repository first, syntax-checks it and installs it
+  only after the update itself ran successfully (including the
+  health check). Previously a refreshed `update` script reached the
+  container only through a full reinstall.
+
+### Fixed
+
+- The `update` command could stall for well over a minute without any
+  output: GitHub was resolved and contacted over IPv6 first, which
+  silently black-holes in some LXC networks. Downloads now prefer
+  IPv4 addresses and use 15-second timeouts; each download prints a
+  progress line instead of a silent pause.
+- Running `update` on a nightly container offered the old main
+  release as an "upgrade" (0.0.4 -> 0.0.3) because the version check
+  always compared against the main branch. The check now reads the
+  configured update channel, and a version older than the installed
+  one is only installed after explicit confirmation in the container
+  console (or refused when not interactive).
+- The `VERSION` file staged into the container contained a literal
+  `\n` (the staging printf escaped the newline twice). The extra
+  backslash was invisible in the console but broke every version
+  comparison, so `update` never recognized the installed version as
+  up to date. The file now contains the plain version and a real
+  newline.
+
 ### Fixed
 
 - Bookings without a CATEGORY_MAP match failed with 422: the setup page
