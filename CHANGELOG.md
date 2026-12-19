@@ -41,6 +41,10 @@ and this project adheres to
 
 ### Fixed
 
+- Setup page: pressing Enter after typing the password now submits the
+  login (and the first-visit account creation) directly - the fields
+  were not part of a real form, so the key did nothing. The submit
+  buttons became type="button" to avoid double submits.
 - Update command / update check: downloads no longer go through
   raw.githubusercontent.com, which DNS-based ad and privacy filters
   commonly throttle or block (measured here: 80 seconds versus 0.3

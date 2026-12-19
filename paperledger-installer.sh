@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + ALPHA notice - this project is in early testing
 # ---------------------------------------------------------------------------
-VERSION="0.0.5g"
+VERSION="0.0.5h"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -3150,12 +3150,13 @@ function showLogin(errMsg){
   app.innerHTML =
   '<div class="card"><h2>' + t("login_title") + '</h2>' +
   (errMsg ? '<div class="status err">' + esc(errMsg) + '</div>' : '') +
+  '<form id="lform">' +
   '<label>' + t("email") + '</label>' +
   '<input type="text" id="lemail" autocomplete="username">' +
   '<label>' + t("password") + '</label>' +
   '<input type="password" id="lpass" autocomplete="current-password">' +
-  '<button id="go">' + t("login_btn") + '</button>' +
-  '<div class="hint">' + t("login_hint") + '</div></div>';
+  '<button type="button" id="go">' + t("login_btn") + '</button>' +
+  '<div class="hint">' + t("login_hint") + '</form></div>';
   document.getElementById("go").onclick = async () => {
     const res = await fetch("/api/login", {
       method: "POST",
@@ -3167,6 +3168,8 @@ function showLogin(errMsg){
     else if (res.status === 429) { showLogin((await res.json()).error); }
     else { showLogin(t("login_wrong")); }
   };
+  document.getElementById("lform").onsubmit = function(){
+    document.getElementById("go").click(); return false; };
   document.getElementById("lemail").focus();
 }
 
@@ -3174,14 +3177,15 @@ function showCreateAccount(errMsg){
   app.innerHTML =
   '<div class="card"><h2>' + t("create_title") + '</h2>' +
   (errMsg ? '<div class="status err">' + esc(errMsg) + '</div>' : '') +
+  '<form id="cform">' +
   '<label>' + t("email") + '</label>' +
   '<input type="text" id="cemail" autocomplete="username">' +
   '<label>' + t("password") + '</label>' +
   '<input type="password" id="cpass" autocomplete="new-password">' +
   '<label>' + t("pw_repeat") + '</label>' +
   '<input type="password" id="cpass2" autocomplete="new-password">' +
-  '<button id="cgo">' + t("create_btn") + '</button>' +
-  '<div class="hint">' + t("create_hint") + '</div></div>';
+  '<button type="button" id="cgo">' + t("create_btn") + '</button>' +
+  '<div class="hint">' + t("create_hint") + '</form></div>';
   document.getElementById("cgo").onclick = async () => {
     const res = await fetch("/api/firstuser", {
       method: "POST",
@@ -3193,6 +3197,8 @@ function showCreateAccount(errMsg){
     if (res.status === 200) { data.logged = true; init(); }
     else { showCreateAccount((await res.json()).error); }
   };
+  document.getElementById("cform").onsubmit = function(){
+    document.getElementById("cgo").click(); return false; };
   document.getElementById("cemail").focus();
 }
 
@@ -3940,7 +3946,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.5g' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.5h' > "$TMP/stage/VERSION"
 
 
 cat > "$TMP/stage/update" <<'UPDATE_EOF'
