@@ -13,7 +13,8 @@ case "$CHANNEL" in
   nightly) ;;
   *) CHANNEL="main" ;;
 esac
-BASE_URL="https://raw.githubusercontent.com/Athanasie/paperledger/$CHANNEL"
+BRANCH="$CHANNEL"
+ALLOW_DG="$(grep '^UPDATE_ALLOW_DOWNGRADE=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -24,10 +25,12 @@ echo "paperledger update - channel: $CHANNEL - installed version: $LOCAL_VER"
 PL_GH_TOKEN=""
 [ -f "$TOKEN_FILE" ] && PL_GH_TOKEN="$(cat "$TOKEN_FILE")"
 
-dl() { # $1 = file name in the repository -> $TMP/$1
+dl() { # $1 = file name; $2 = optional branch; $3 = optional destination
+  local branch="${2:-$BRANCH}" dest="${3:-$TMP/$1}"
+  local t0="$(date +%s%N)"
   echo "  downloading $1 ..."
-  BASE_URL="$BASE_URL" PL_GH_TOKEN="$PL_GH_TOKEN" DEST="$TMP/$1" FILE="$1" \
-  python3 - <<'DLPYEOF' || return 1
+  if BRANCH="$branch" PL_GH_TOKEN="$PL_GH_TOKEN" DEST="$dest" FILE="$1" \
+     python3 - <<'DLPYEOF'
 import os, socket, sys, urllib.request, urllib.error
 # IPv4 bevorzugen: ein kaputtes IPv6-Routing laesst urllib auf jeder
 # AAAA-Adresse erst den vollen Timeout verstreichen, bevor IPv4 versucht
@@ -38,8 +41,14 @@ def _ipv4_first(*a, **k):
     res.sort(key=lambda x: 0 if x[0] == socket.AF_INET else 1)
     return res
 socket.getaddrinfo = _ipv4_first
-url = os.environ["BASE_URL"] + "/" + os.environ["FILE"]
+# Downloads laufen ueber die GitHub-Contents-API (api.github.com):
+# der raw-Host wird von manchen DNS-Filtern gedrosselt oder geblockt
+# (im Test: 80s gegen 0.3s). Die API liefert mit
+# "Accept: application/vnd.github.raw" denselben Inhalt.
+url = ("https://api.github.com/repos/Athanasie/paperledger/contents/"
+       + os.environ["FILE"] + "?ref=" + os.environ["BRANCH"])
 req = urllib.request.Request(url)
+req.add_header("Accept", "application/vnd.github.raw")
 tok = os.environ.get("PL_GH_TOKEN", "").strip()
 if tok:
     req.add_header("Authorization", "Bearer " + tok)
@@ -48,14 +57,21 @@ try:
         open(os.environ["DEST"], "wb").write(r.read())
 except urllib.error.HTTPError as e:
     print("Download of %s failed (HTTP %s)." % (os.environ["FILE"], e.code))
-    if e.code in (403, 404):
+    if e.code in (401, 403):
         print("If the repository is private, store a read-only GitHub token")
         print("(fine-grained, 'Contents: Read') in /root/.paperledger_github_token")
+    elif e.code == 404:
+        print("File or branch not found on GitHub (wrong channel?)")
     sys.exit(1)
 except Exception as e:
     print("Download of %s failed: %s" % (os.environ["FILE"], e))
     sys.exit(1)
 DLPYEOF
+  then
+    awk -v a="$t0" -v b="$(date +%s%N)" -v f="$1" 'BEGIN{printf "  %s ok (%.1fs)\n", f, (b-a)/1000000000}'
+    return 0
+  fi
+  return 1
 }
 
 rollback() {
@@ -67,19 +83,41 @@ rollback() {
 
 dl VERSION || exit 1
 REMOTE_VER="$(tr -d '\r' < "$TMP/VERSION")"
+
+# Nightly darf niemals aelter sein als main: ist main aktueller, folgt der
+# Kanal nightly main (kein Downgrade ueber den nightly-Kanal).
+if [ "$CHANNEL" = "nightly" ] && dl VERSION "main" "$TMP/VERSION.main"; then
+  MAIN_VER="$(tr -d '\r' < "$TMP/VERSION.main")"
+  NEWEST="$(printf '%s\n%s\n' "$MAIN_VER" "$REMOTE_VER" | sort -V | tail -1)"
+  if [ "$NEWEST" != "$REMOTE_VER" ]; then
+    echo "  nightly ($REMOTE_VER) is behind main ($MAIN_VER) - using main."
+    REMOTE_VER="$MAIN_VER"
+    BRANCH="main"
+  fi
+fi
+
 if [ "$REMOTE_VER" = "$LOCAL_VER" ]; then
   echo "Already up to date ($LOCAL_VER, channel $CHANNEL)."
   exit 0
 fi
 echo "New version available: $LOCAL_VER -> $REMOTE_VER (channel $CHANNEL)"
 
-# Downgrade-Schutz: 0.0.4a (nightly) sortiert bei GNU sort -V korrekt nach
-# 0.0.4 und vor 0.0.4b; ein Wechsel auf main kann trotzdem gewollt sein und
-# wird deshalb nur nach Rueckfrage ausgefuehrt.
+# Downgrade-Schutz: 0.0.5a sortiert bei GNU sort -V korrekt nach 0.0.5 und
+# vor 0.0.5b. Der nightly-Kanal downgraded niemals (er folgt main, sobald
+# main aktueller ist); auf main nur nach ausdruecklicher Rueckfrage
+# (bewusster Wechsel zum stabilen Release).
 if [ "$LOCAL_VER" != "unknown" ] && \
    [ "$REMOTE_VER" != "$(printf '%s\n%s\n' "$LOCAL_VER" "$REMOTE_VER" | sort -V | tail -1)" ]; then
+  if [ "$CHANNEL" = "nightly" ]; then
+    echo "ERROR: channel nightly would downgrade $LOCAL_VER -> $REMOTE_VER - refusing."
+    echo "Nightly never installs older versions. To switch to the stable release,"
+    echo "set the update channel to 'Main' on the setup page and run 'update' again."
+    exit 1
+  fi
   echo "WARNING: $REMOTE_VER (channel $CHANNEL) is OLDER than the installed $LOCAL_VER."
-  if [ -t 0 ]; then
+  if [ "$ALLOW_DG" = "true" ]; then
+    echo "Downgrade allowed via the setup page (one-time) - continuing."
+  elif [ -t 0 ]; then
     read -r -p "Downgrade anyway? [y/N] " ANS
     case "$ANS" in y|Y|yes|YES) ;; *) echo "Aborted - nothing was changed."; exit 0;; esac
   else
@@ -135,6 +173,7 @@ then
     install -m 0755 "$NEW_UPDATE" /usr/local/bin/update 2>/dev/null \
       && echo "  update command refreshed."
   fi
+  sed -i '/^UPDATE_ALLOW_DOWNGRADE=/d' "$ENV_FILE" 2>/dev/null || true
   echo "Update complete: $LOCAL_VER -> $REMOTE_VER (channel $CHANNEL, health check passed)."
   echo "Backup of the previous version: $BAK"
 else

@@ -6,6 +6,79 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.6] - 2026-12-19
+
+### Added
+
+- Setup page / options: while the nightly channel is selected, a button
+  "Switch to the latest Main release" appears next to the update check.
+  It opens a dialog explaining the consequences of the downgrade
+  (missing/changed nightly features, automatic backup and rollback,
+  bookings untouched) plus the note that the update must be started
+  manually in the container console. The switch must be confirmed with
+  a checkbox. On confirmation the channel is set to Main and a
+  one-time downgrade permission (UPDATE_ALLOW_DOWNGRADE) is stored in
+  the .env - the next 'update' run installs the older stable release
+  without asking again and removes the permission afterwards.
+- Setup page / options: the installed version is shown and a "check for
+  updates" button compares it against the configured update channel
+  (read-only, nothing is installed). On the nightly channel main is
+  checked as well and the newer one wins - exactly like the update
+  command. The check uses the optional read-only GitHub token from
+  /root/.paperledger_github_token when the repository is private.
+
+### Changed
+
+- Update command: each download now prints its duration ("VERSION ok
+  (3.2s)"). Slow DNS resolution, filtered proxies or unreachable IPv6
+  routes become visible in the output instead of showing up as silent
+  pauses - the first step towards diagnosing them.
+- Setup page: the CATEGORY_MAP JSON textarea is gone. Instead the page
+  loads all correspondents from Paperless-ngx (new endpoint
+  /api/correspondents), lists them in a table and offers a category
+  dropdown per correspondent. Categories are auto-suggested by matching
+  the category name inside the correspondent name; existing manual rules
+  from the stored map are applied automatically when loading. The
+  CATEGORY_MAP is generated from the selection on save - correspondents
+  without a selection fall back to the default category. Users who
+  never load the table keep their stored map unchanged.
+- Setup page / activity log: the log no longer lists bookings read from
+  ezBookkeeping (tagged transactions). It now shows the bridge service's
+  own journal (journalctl -u paperledger): webhooks received, documents
+  processed or skipped, bookings or dry-run notes, errors - newest first,
+  up to 200 entries, colour-coded by severity. No data is read from
+  Paperless-ngx or ezBookkeeping for the log.
+
+### Fixed
+
+- Setup page: pressing Enter after typing the password now submits the
+  login (and the first-visit account creation) directly - the fields
+  were not part of a real form, so the key did nothing. The submit
+  buttons became type="button" to avoid double submits.
+- Update command / update check: downloads no longer go through
+  raw.githubusercontent.com, which DNS-based ad and privacy filters
+  commonly throttle or block (measured here: 80 seconds versus 0.3
+  seconds for github.com). Both now use the GitHub contents API
+  (api.github.com, "Accept: application/vnd.github.raw") with the same
+  fine-grained token - the same route other container update tools use.
+- Update command / update check: DNS or proxy caches between the
+  container and GitHub could serve an outdated VERSION file, so an
+  update on the nightly channel reported "Already up to date" although
+  a newer nightly build existed. All downloads and the version check
+  now carry a cache-busting query parameter that no caching layer
+  ignores.
+- The setup page banner showed "0.0.0" on nightly builds: the version
+  check rejected the letter suffix (0.0.5a, 0.0.5b, ...) and fell back
+  to the placeholder. Letter versions now display correctly everywhere.
+
+- Update command / channel nightly: nightly never offers or installs an
+  older version anymore. If the main branch is newer than nightly (e.g. a
+  release was pushed to main only), the nightly channel now follows main
+  and installs that version instead ("nightly is behind main - using
+  main"). A downgrade is only possible on the 'Main' channel - the
+  deliberate switch to the stable release - and only after an explicit
+  confirmation.
+
 ## [0.0.5] - 2026-12-19
 
 ### Changed
@@ -187,6 +260,8 @@ and this project adheres to
   light/dark/system theme.
 - README (EN/DE), `env.example`, LICENSE, NOTICE, alpha disclaimer.
 
+[Unreleased]: https://github.com/Athanasie/paperledger/compare/v0.0.5...HEAD
+[0.0.6]: https://github.com/Athanasie/paperledger/compare/v0.0.5...v0.0.6
 [0.0.5]: https://github.com/Athanasie/paperledger/compare/v0.0.4...v0.0.5
 [0.0.4]: https://github.com/Athanasie/paperledger/compare/v0.0.3...v0.0.4
 [0.0.3]: https://github.com/Athanasie/paperledger/compare/v0.0.2...v0.0.3

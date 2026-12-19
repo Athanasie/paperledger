@@ -22,12 +22,17 @@ Endpoints (JSON, session cookie unless noted):
   GET  /api/state          configured? bridge running? token expiry?
   POST /api/scan           optional /24 network scan for both services
   POST /api/check/paperless
+  POST /api/correspondents  correspondents from Paperless (for the
+                           per-correspondent category assignment)
   POST /api/check/ebk      returns accounts + expense sub-categories
   POST /api/save           write .env, enable+start bridge, health check
   POST /api/test           connection test incl. 0.01 EUR test booking
   POST /api/reveal         returns the WEBHOOK_TOKEN from the .env
-  POST /api/log            bookings created by paperledger (via EBK tag)
+  POST /api/log            the bridge's own service journal
+                           (journalctl -u paperledger)
   POST /api/channel        set the update channel (main|nightly)
+  POST /api/updatecheck    installed vs. remote version (read-only)
+  POST /api/switchmain     set channel to main + allow one downgrade
   POST /api/finish         completes the setup; the server keeps running
 """
 
@@ -431,11 +436,95 @@ def app_version():
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "VERSION"), "r", encoding="utf-8") as fh:
             v = fh.read().strip()
-        if re.match(r"^\d+\.\d+\.\d+$", v):
+        if re.match(r"^\d+\.\d+\.\d+[a-z]?$", v):
             return v
     except OSError:
         pass
     return "0.0.0"
+
+
+def version_key(v):
+    """Sortierbarer Schluessel fuer Versionen mit optionalem Buchstaben."""
+    m = re.match(r"^(\d+).(\d+).(\d+)([a-z]?)$", v or "")
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4))
+
+
+def do_updatecheck():
+    """
+    Update check (read-only): installed version vs. the VERSION file of
+    the configured update channel on GitHub. On nightly, main is checked
+    as well and the newer one wins - exactly like the update command.
+    Nothing is installed here.
+    """
+    out = {"ok": False, "installed": app_version(),
+           "channel": env_read("UPDATE_CHANNEL") or "main",
+           "remote": "", "remote_channel": "", "update_available": None,
+           "note": ""}
+    tok = ""
+    try:
+        with open("/root/.paperledger_github_token", "r", encoding="utf-8") as fh:
+            tok = fh.read().strip()
+    except OSError:
+        pass
+
+    def fetch(branch):
+        # Via GitHub-Contents-API: der raw-Host wird von manchen
+        # DNS-Filtern gedrosselt oder geblockt.
+        url = ("https://api.github.com/repos/Athanasie/paperledger/"
+               "contents/VERSION?ref=%s" % branch)
+        req = urllib.request.Request(url)
+        req.add_header("Accept", "application/vnd.github.raw")
+        if tok:
+            req.add_header("Authorization", "Bearer " + tok)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.read().decode("utf-8", "replace").strip()
+
+    orig_getaddrinfo = socket.getaddrinfo
+
+    def _ipv4_first(*a, **k):
+        res = orig_getaddrinfo(*a, **k)
+        res.sort(key=lambda x: 0 if x[0] == socket.AF_INET else 1)
+        return res
+
+    socket.getaddrinfo = _ipv4_first
+    try:
+        try:
+            remote = fetch(out["channel"])
+        except urllib.error.HTTPError as e:
+            if e.code in (403, 404):
+                out["error"] = ("GitHub returned HTTP %s - if the repository is"
+                                " private, store a read-only token in"
+                                " /root/.paperledger_github_token") % e.code
+            else:
+                out["error"] = "GitHub returned HTTP %s" % e.code
+            return out
+        except Exception as e:
+            out["error"] = "could not reach GitHub: %s" % e
+            return out
+        out["remote"] = remote
+        out["remote_channel"] = out["channel"]
+        if out["channel"] == "nightly":
+            try:
+                main_v = fetch("main")
+            except Exception:
+                main_v = ""
+            km, kr = version_key(main_v), version_key(remote)
+            if main_v and (kr is None or (km is not None and km > kr)):
+                out["remote"] = main_v
+                out["remote_channel"] = "main"
+                out["note"] = ("nightly is behind main - the update command"
+                               " would use main as well.")
+    finally:
+        socket.getaddrinfo = orig_getaddrinfo
+    ki, kr = version_key(out["installed"]), version_key(out["remote"])
+    if ki is not None and kr is not None:
+        out["update_available"] = kr > ki
+    else:
+        out["update_available"] = out["remote"] not in ("", out["installed"])
+    out["ok"] = True
+    return out
 
 
 def env_write(cfg):
@@ -620,6 +709,45 @@ def do_check_paperless(url, token):
                 "error": "Unreachable: %s" % body.get("error", "")}
     return {"ok": False, "url": url, "notes": notes,
             "error": "Unexpected HTTP %d" % st}
+
+
+def do_correspondents():
+    """
+    Correspondents from Paperless-ngx. The setup page uses them for
+    the per-correspondent category assignment: categories are
+    auto-suggested by name and adjustable via dropdown - the
+    CATEGORY_MAP is generated from the selection, so nobody has to
+    write JSON anymore.
+    """
+    url = env_read("PAPERLESS_URL")
+    tok = env_read("PAPERLESS_TOKEN")
+    if not url or not tok:
+        return {"ok": False, "error": "not configured yet"}
+    url, notes = resolve_tls(url.rstrip("/"))
+    items = []
+    page = 1
+    while page <= 10:
+        st, body = call_api(
+            "GET", "%s/api/correspondents/?page=%d&page_size=200" % (url, page),
+            {"Authorization": "Token " + tok})
+        if st != 200:
+            if st in (401, 403):
+                return {"ok": False, "notes": notes,
+                        "error": "Token rejected (HTTP %d)" % st}
+            if st == 0:
+                return {"ok": False, "notes": notes,
+                        "error": "Unreachable: %s" % body.get("error", "")}
+            return {"ok": False, "notes": notes,
+                    "error": "Unexpected HTTP %d" % st}
+        for it in body.get("results") or []:
+            name = str(it.get("name", "")).strip()
+            if name:
+                items.append({"id": str(it.get("id", "")), "name": name})
+        if not body.get("next"):
+            break
+        page += 1
+    items.sort(key=lambda x: x["name"].lower())
+    return {"ok": True, "notes": notes, "items": items}
 
 
 def do_check_ebk(url, token):
@@ -842,50 +970,53 @@ def do_finish():
 
 def do_log():
     """
-    Activity log: the bookings paperledger created in ezBookkeeping,
-    found via the tag (default 'Paperless') in the transaction list.
+    Activity log: the bridge's own service journal (journalctl -u
+    paperledger). Only what the paperledger service itself logged -
+    nothing is read from Paperless-ngx or ezBookkeeping.
     """
     out = {"ok": False, "items": [], "dry_run": None}
-    ebk_url = env_read("EBK_URL")
-    ebk_tok = env_read("EBK_TOKEN")
-    tz = env_read("EBK_TIMEZONE") or "Europe/Berlin"
-    tag_name = env_read("EBK_TAG_NAME") or "Paperless"
     out["dry_run"] = (env_read("DRY_RUN") or "true").lower() != "false"
-    if not ebk_url or not ebk_tok:
+    if not env_read("EBK_URL"):
         out["error"] = "not configured yet"
         return out
-    auth = {"Authorization": "Bearer " + ebk_tok, "X-Timezone-Name": tz}
-    tag_id = None
-    st, body = call_api("GET", ebk_url + "/api/v1/transaction/tags/list.json", auth)
-    if st == 200:
-        for t in body.get("result") or []:
-            if str(t.get("name", "")).lower() == tag_name.lower():
-                tag_id = str(t.get("id"))
-                break
-    out["tag"] = tag_name
-    if not tag_id:
-        out["note"] = ("Tag '%s' does not exist in ezBookkeeping yet - "
-                       "no automatic bookings so far." % tag_name)
-        out["ok"] = True
+    try:
+        r = subprocess.run(
+            ["journalctl", "-u", BRIDGE_SERVICE, "--no-pager", "-n", "200",
+             "-o", "json", "--output-fields",
+             "__REALTIME_TIMESTAMP,PRIORITY,MESSAGE"],
+            capture_output=True, text=True, timeout=15)
+    except FileNotFoundError:
+        out["error"] = "journalctl is not available in this container"
         return out
-    st, body = call_api("GET", ebk_url + "/api/v1/transactions/list.json?page=1&count=50&tagId=" + tag_id, auth)
-    if st != 200:
-        out["error"] = "ezBookkeeping list failed (HTTP %s)%s" % (
-            st, ": " + (body.get("errorMessage") or "") if isinstance(body, dict) and body.get("errorMessage") else "")
+    except Exception as exc:
+        out["error"] = "could not read the service journal: %s" % exc
         return out
-    for it in (body.get("result") or {}).get("items") or []:
-        acct = it.get("sourceAccount") or {}
-        cat = it.get("category") or {}
-        out["items"].append({
-            "id": str(it.get("id")),
-            "time": it.get("time"),
-            "amount": it.get("sourceAmount"),
-            "type": it.get("type"),
-            "account": acct.get("name") if isinstance(acct, dict) else str(acct),
-            "category": cat.get("name") if isinstance(cat, dict) else str(cat),
-            "comment": it.get("comment") or "",
-            "test": "connection test" in (it.get("comment") or "").lower(),
-        })
+    if r.returncode != 0:
+        out["error"] = "journalctl failed (rc %s)" % r.returncode
+        return out
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ent = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ent, dict):
+            continue
+        msg = ent.get("MESSAGE")
+        if not isinstance(msg, str) or not msg.strip():
+            continue
+        ts = None
+        try:
+            raw = float(ent.get("__REALTIME_TIMESTAMP") or 0)
+            ts = raw / 1000000.0 if raw > 0 else None
+        except (TypeError, ValueError):
+            pass
+        prio = str(ent.get("PRIORITY") or "")
+        level = "err" if prio in ("2", "3") else ("warn" if prio == "4" else "info")
+        out["items"].append({"time": ts, "level": level, "msg": msg})
+    out["items"].reverse()  # journalctl liefert aelteste zuerst - neueste zuerst
     out["ok"] = True
     return out
 
@@ -952,6 +1083,11 @@ hr{border:0;border-top:1px solid var(--line);margin:18px 0}
 table.log{width:100%;border-collapse:collapse;font-size:13px;margin-top:10px}
 table.log th,table.log td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}
 table.log th{color:var(--dim);font-weight:400}
+table.log td.lvl-err{color:var(--err)}
+table.log td.lvl-warn{color:var(--warn)}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;z-index:50}
+.modal.hidden{display:none}
+.modal .mcard{background:var(--card);border:1px solid var(--line);border-radius:10px;max-width:520px;padding:20px;margin:16px}
 .badge{display:inline-block;background:var(--tag);border-radius:6px;padding:1px 6px;font-size:11px}
 ol.wf{margin:8px 0 0;padding-left:22px}
 ol.wf li{margin-bottom:8px}
@@ -979,6 +1115,22 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <select id="selChan"><option value="main"></option><option value="nightly"></option></select></div>
   </div>
   <div class="hint" id="chanHint"></div>
+  <div class="row">
+    <div><label id="lblVer"></label>
+      <span id="verOut" class="mono"></span></div>
+    <div><button class="sec" id="verBtn"></button>
+      <button class="sec hidden" id="mainBtn"></button></div>
+  </div>
+  <div class="hint" id="verRes"></div>
+  <div class="modal hidden" id="dgModal">
+    <div class="mcard">
+      <h2 id="dgTitle"></h2>
+      <div class="hint" id="dgText"></div>
+      <div class="check"><input type="checkbox" id="dgChk"><label style="margin:0" for="dgChk" id="dgChkLbl"></label></div>
+      <button class="sec" id="dgCancel"></button>
+      <button class="sec" id="dgGo" disabled></button>
+    </div>
+  </div>
 </div>
 <div id="app"></div>
 </div>
@@ -1001,6 +1153,18 @@ de: {
   chan_main: "Main (stabile Versionen)",
   chan_nightly: "Nightly (Test-Versionen)",
   chan_hint: "Bestimmt, aus welchem Branch der Befehl 'update' im Container die neue Version l\u00e4dt.",
+  ver_label: "Version",
+  ver_check: "Nach Updates suchen",
+  ver_checking: "Pr\u00fcfe GitHub ...",
+  ver_current: "Kein Update verf\u00fcgbar: {i} ist aktuell (Kanal {c}).",
+  ver_available: "Neue Version verf\u00fcgbar: {i} -> {r}. 'update' in der Container-Konsole ausf\u00fchren.",
+  main_btn: "Zur letzten Main-Version wechseln",
+  dg_title: "Zur letzten stabilen Version wechseln?",
+  dg_text: "Der Update-Kanal wird auf Main gestellt und der n\u00e4chste 'update'-Lauf im Container installiert die letzte stabile Version - auch wenn sie \u00e4lter ist als die installierte Nightly (Downgrade). Funktionen j\u00fcngerer Nightly-Versionen k\u00f6nnen danach fehlen oder sich anders verhalten. Es wird automatisch ein Backup angelegt und bei einem Fehler zur\u00fcckgerollt; Buchungen in ezBookkeeping werden nicht ver\u00e4ndert. Der Wechsel wird nicht automatisch ausgef\u00fchrt: Starte danach das Update manuell in der Container-Konsole ('update' bzw. pct exec <Container-ID> -- update).",
+  dg_chk: "Ich m\u00f6chte bewusst zur stabilen Version zur\u00fcckkehren (Downgrade durchf\u00fchren)",
+  dg_cancel: "Abbrechen",
+  dg_go: "Wechsel vorbereiten",
+  dg_done: "Kanal auf Main gestellt, Downgrade einmalig freigegeben. Jetzt 'update' in der Container-Konsole ausf\u00fchren - es installiert die letzte stabile Version.",
   login_title: "Anmelden",
   email: "E-Mail-Adresse",
   password: "Passwort",
@@ -1038,8 +1202,14 @@ de: {
   no_cat: "-",
   acc_lbl: "Konto f\u00fcr Ausgaben (EBK_ACCOUNT_ID)",
   defcat_lbl: "Standardkategorie f\u00fcr nicht zugeordnete Absender",
-  catmap_lbl: "CATEGORY_MAP (JSON, Schl\u00fcsselw\u00f6rter &#8594; Kategorie)",
-  catmap_hint: "Schl\u00fcsselw\u00f6rter werden gegen Absender und Titel gepr\u00fcft (Gro\u00df-/Kleinschreibung egal). Kategorienamen m\u00fcssen Unterkategorien in ezBookkeeping sein - nur der reine Name (z. B. <code>Abonnements</code>), nicht der volle Pfad.",
+  cat_lbl: "Kategorie je Absender (statt CATEGORY_MAP-JSON)",
+  cat_load: "Absender aus Paperless-ngx laden",
+  cat_hint2: "Die Absender werden aus Paperless-ngx geladen; die Kategorie wird anhand des Namens automatisch vorgeschlagen und kann je Absender umgestellt werden. Absender ohne Auswahl erhalten die Standardkategorie. (Bestehende manuelle Regeln aus der gespeicherten Kategorie-Zuordnung werden beim Laden automatisch angewendet.)",
+  cat_std: "(Standardkategorie)",
+  cat_col_corr: "Absender",
+  cat_col_cat: "Kategorie",
+  cat_none: "Keine Absender in Paperless-ngx gefunden.",
+  cat_need: "Zuerst beide Verbindungen testen (Schritt 1), dann die Absender laden.",
   tag_lbl: "Tag f\u00fcr automatische Buchungen",
   reqtype_lbl: "Erforderlicher Dokumenttyp (optional)",
   tz_lbl: "Zeitzone",
@@ -1075,14 +1245,13 @@ de: {
   tok_notconf: "(noch nicht konfiguriert)",
   finish_btn: "Einrichtung abschlie\u00dfen",
   finish_msg: "Einrichtung abgeschlossen. Diese Seite bleibt verf\u00fcgbar - die Konfiguration kann jederzeit hier angepasst werden.",
-  log_title: "Protokoll: verarbeitete Buchungen",
-  log_btn: "Verarbeitete Buchungen anzeigen",
+  log_title: "Protokoll des Br\u00fcckendienstes",
+  log_btn: "Protokoll anzeigen",
   log_refresh: "Aktualisieren",
-  log_empty: "Noch keine automatischen Buchungen: Tag '{t}' existiert noch nicht in ezBookkeeping (er wird mit der ersten Buchung angelegt).",
-  log_none: "Keine Buchungen mit Tag '{t}' gefunden.",
+  log_none: "Noch keine Eintr\u00e4ge - der Dienst hat bisher keine Vorg\u00e4nge protokolliert.",
   log_dry: "Achtung: Der Dienst l\u00e4uft im Dry-Run - es werden keine Buchungen erzeugt.",
-  log_cols: ["Datum", "Betrag", "Konto", "Kategorie", "Kommentar"],
-  log_test: "Test"
+  log_cols: ["Zeit", "Vorgang"],
+  log_hint: "Zeigt ausschlie\u00dflich die Meldungen des eigenen Dienstes (journalctl) - keine Daten aus Paperless-ngx oder ezBookkeeping."
 },
 en: {
   alpha: "ALPHA SOFTWARE (v__PL_VERSION__) - NOT READY FOR USE.",
@@ -1097,6 +1266,18 @@ en: {
   chan_main: "Main (stable releases)",
   chan_nightly: "Nightly (test builds)",
   chan_hint: "Chooses the branch the in-container 'update' command pulls new versions from.",
+  ver_label: "Version",
+  ver_check: "Check for updates",
+  ver_checking: "Checking GitHub ...",
+  ver_current: "No update available: {i} is up to date (channel {c}).",
+  ver_available: "New version available: {i} -> {r}. Run 'update' in the container console.",
+  main_btn: "Switch to the latest Main release",
+  dg_title: "Switch to the latest stable release?",
+  dg_text: "The update channel is set to Main and the next 'update' run in the container installs the latest stable release - even if it is older than the installed nightly build (downgrade). Features of newer nightly builds may be missing or behave differently afterwards. A backup is created automatically and rolled back on failure; bookings in ezBookkeeping are not changed. The switch is not performed automatically: run the update manually in the container console afterwards ('update' or pct exec <container-id> -- update).",
+  dg_chk: "I knowingly want to return to the stable release (perform the downgrade)",
+  dg_cancel: "Cancel",
+  dg_go: "Prepare switch",
+  dg_done: "Channel set to Main, downgrade allowed once. Now run 'update' in the container console - it installs the latest stable release.",
   login_title: "Log in",
   email: "E-mail address",
   password: "Password",
@@ -1134,8 +1315,14 @@ en: {
   no_cat: "-",
   acc_lbl: "Account for expenses (EBK_ACCOUNT_ID)",
   defcat_lbl: "Default category for unmatched senders",
-  catmap_lbl: "CATEGORY_MAP (JSON, keywords &#8594; category)",
-  catmap_hint: "Keywords are matched against correspondent and title (case-insensitive). Category names must be sub-categories in ezBookkeeping - the plain name only (e.g. <code>Subscriptions</code>), not the full path.",
+  cat_lbl: "Category per correspondent (instead of the CATEGORY_MAP JSON)",
+  cat_load: "Load correspondents from Paperless-ngx",
+  cat_hint2: "The correspondents are loaded from Paperless-ngx; the category is suggested automatically by name and can be changed per correspondent. Correspondents without a selection get the default category. (Existing manual rules from the stored category map are applied automatically when loading.)",
+  cat_std: "(default category)",
+  cat_col_corr: "Correspondent",
+  cat_col_cat: "Category",
+  cat_none: "No correspondents found in Paperless-ngx.",
+  cat_need: "Test both connections first (step 1), then load the correspondents.",
   tag_lbl: "Tag for automatic bookings",
   reqtype_lbl: "Required document type (optional)",
   tz_lbl: "Timezone",
@@ -1171,14 +1358,13 @@ en: {
   tok_notconf: "(not configured yet)",
   finish_btn: "Complete setup",
   finish_msg: "Setup complete. This page stays available - you can adjust the configuration here at any time.",
-  log_title: "Activity: processed bookings",
-  log_btn: "Show processed bookings",
+  log_title: "Bridge service log",
+  log_btn: "Show log",
   log_refresh: "Refresh",
-  log_empty: "No automatic bookings yet: tag '{t}' does not exist in ezBookkeeping (it is created with the first booking).",
-  log_none: "No bookings with tag '{t}' found.",
+  log_none: "No entries yet - the service has not logged any activity so far.",
   log_dry: "Note: the service runs in dry-run mode - no bookings are created.",
-  log_cols: ["Date", "Amount", "Account", "Category", "Comment"],
-  log_test: "Test"
+  log_cols: ["Time", "Event"],
+  log_hint: "Shows only the messages of the paperledger service itself (journalctl) - no data from Paperless-ngx or ezBookkeeping."
 }};
 
 let LANG = localStorage.getItem("pl_lang");
@@ -1223,6 +1409,14 @@ function applyI18n(){
   ch.options[0].textContent = t("chan_main");
   ch.options[1].textContent = t("chan_nightly");
   document.getElementById("chanHint").textContent = t("chan_hint");
+  document.getElementById("lblVer").textContent = t("ver_label");
+  document.getElementById("verBtn").textContent = t("ver_check");
+  document.getElementById("mainBtn").textContent = t("main_btn");
+  document.getElementById("dgTitle").textContent = t("dg_title");
+  document.getElementById("dgText").textContent = t("dg_text");
+  document.getElementById("dgChkLbl").textContent = t("dg_chk");
+  document.getElementById("dgCancel").textContent = t("dg_cancel");
+  document.getElementById("dgGo").textContent = t("dg_go");
 }
 
 document.getElementById("settingsBtn").onclick = () => {
@@ -1247,18 +1441,62 @@ document.getElementById("selChan").onchange = async function(){
   if ((data.state || {}).configured){
     try { await api("/api/channel", {channel: this.value}); } catch (e) { /* Login-Fehler zeigt init() */ }
   }
+  updMainBtnVis();
+};
+document.getElementById("verBtn").onclick = async function(){
+  const btn = this, res = document.getElementById("verRes");
+  btn.disabled = true;
+  res.textContent = t("ver_checking");
+  try {
+    const r = await api("/api/updatecheck", {});
+    if (!r.ok){ res.textContent = r.error || ""; return; }
+    let msg = r.update_available
+      ? tf("ver_available", {i: r.installed, r: r.remote})
+      : tf("ver_current", {i: r.installed, c: r.channel});
+    if (r.note) msg += " " + r.note;
+    res.textContent = msg;
+  } catch (e) { res.textContent = String(e); }
+  finally { btn.disabled = false; }
+};
+function updMainBtnVis(){
+  const ch = document.getElementById("selChan").value;
+  document.getElementById("mainBtn").classList.toggle("hidden", ch !== "nightly");
+}
+document.getElementById("mainBtn").onclick = function(){
+  document.getElementById("dgChk").checked = false;
+  document.getElementById("dgGo").disabled = true;
+  document.getElementById("dgModal").classList.remove("hidden");
+};
+document.getElementById("dgCancel").onclick = function(){
+  document.getElementById("dgModal").classList.add("hidden");
+};
+document.getElementById("dgChk").onchange = function(){
+  document.getElementById("dgGo").disabled = !this.checked;
+};
+document.getElementById("dgGo").onclick = async function(){
+  try {
+    const r = await api("/api/switchmain", {});
+    document.getElementById("dgModal").classList.add("hidden");
+    const res = document.getElementById("verRes");
+    if (r.ok){
+      res.textContent = t("dg_done");
+      document.getElementById("selChan").value = "main";
+      updMainBtnVis();
+    } else { res.textContent = r.error || ""; }
+  } catch (e) { document.getElementById("verRes").textContent = String(e); }
 };
 
 function showLogin(errMsg){
   app.innerHTML =
   '<div class="card"><h2>' + t("login_title") + '</h2>' +
   (errMsg ? '<div class="status err">' + esc(errMsg) + '</div>' : '') +
+  '<form id="lform">' +
   '<label>' + t("email") + '</label>' +
   '<input type="text" id="lemail" autocomplete="username">' +
   '<label>' + t("password") + '</label>' +
   '<input type="password" id="lpass" autocomplete="current-password">' +
-  '<button id="go">' + t("login_btn") + '</button>' +
-  '<div class="hint">' + t("login_hint") + '</div></div>';
+  '<button type="button" id="go">' + t("login_btn") + '</button>' +
+  '<div class="hint">' + t("login_hint") + '</form></div>';
   document.getElementById("go").onclick = async () => {
     const res = await fetch("/api/login", {
       method: "POST",
@@ -1270,6 +1508,8 @@ function showLogin(errMsg){
     else if (res.status === 429) { showLogin((await res.json()).error); }
     else { showLogin(t("login_wrong")); }
   };
+  document.getElementById("lform").onsubmit = function(){
+    document.getElementById("go").click(); return false; };
   document.getElementById("lemail").focus();
 }
 
@@ -1277,14 +1517,15 @@ function showCreateAccount(errMsg){
   app.innerHTML =
   '<div class="card"><h2>' + t("create_title") + '</h2>' +
   (errMsg ? '<div class="status err">' + esc(errMsg) + '</div>' : '') +
+  '<form id="cform">' +
   '<label>' + t("email") + '</label>' +
   '<input type="text" id="cemail" autocomplete="username">' +
   '<label>' + t("password") + '</label>' +
   '<input type="password" id="cpass" autocomplete="new-password">' +
   '<label>' + t("pw_repeat") + '</label>' +
   '<input type="password" id="cpass2" autocomplete="new-password">' +
-  '<button id="cgo">' + t("create_btn") + '</button>' +
-  '<div class="hint">' + t("create_hint") + '</div></div>';
+  '<button type="button" id="cgo">' + t("create_btn") + '</button>' +
+  '<div class="hint">' + t("create_hint") + '</form></div>';
   document.getElementById("cgo").onclick = async () => {
     const res = await fetch("/api/firstuser", {
       method: "POST",
@@ -1296,6 +1537,8 @@ function showCreateAccount(errMsg){
     if (res.status === 200) { data.logged = true; init(); }
     else { showCreateAccount((await res.json()).error); }
   };
+  document.getElementById("cform").onsubmit = function(){
+    document.getElementById("cgo").click(); return false; };
   document.getElementById("cemail").focus();
 }
 
@@ -1334,9 +1577,10 @@ function render(){
    '<div class="row"><div><label>' + t("acc_lbl") + '</label><select id="acc"></select></div>' +
    '<div><label>' + t("defcat_lbl") + '</label><select id="defcat"></select></div></div>' +
    '<div class="hint">' + t("cat_hint") + '</div>' +
-   '<label>' + t("catmap_lbl") + '</label>' +
-   '<textarea id="catmap">[{"category": "Abonnements", "match": ["twitch", "gift sub"]}]</textarea>' +
-   '<div class="hint">' + t("catmap_hint") + '</div>' +
+   '<label>' + t("cat_lbl") + '</label>' +
+   '<button class="sec" id="catLoad">' + t("cat_load") + '</button>' +
+   '<div id="catRows" class="status"></div>' +
+   '<div class="hint">' + t("cat_hint2") + '</div>' +
    '<div class="row"><div><label>' + t("tag_lbl") + '</label><input type="text" id="tag" value="Paperless"></div>' +
    '<div><label>' + t("reqtype_lbl") + '</label><input type="text" id="reqtype" placeholder="Rechnung"></div>' +
    '<div><label>' + t("tz_lbl") + '</label><input type="text" id="tz" value="Europe/Berlin"></div></div>' +
@@ -1386,6 +1630,7 @@ function render(){
   document.getElementById("scan").onclick = scanNet;
   document.getElementById("ppTest").onclick = testPp;
   document.getElementById("ebkTest").onclick = testEbk;
+  document.getElementById("catLoad").onclick = loadCorrespondents;
   document.getElementById("wgen").onclick = genTok;
   document.getElementById("save").onclick = save;
   document.getElementById("ctest").onclick = ctest;
@@ -1405,7 +1650,7 @@ function render(){
   }
   renderExpiry();
   updateSummary();
-  ["ppUrl","ppTok","ebkUrl","ebkTok","tokExp","acc","defcat","catmap","tag","reqtype","tz","wtok","dry","strict"]
+  ["ppUrl","ppTok","ebkUrl","ebkTok","tokExp","acc","defcat","tag","reqtype","tz","wtok","dry","strict"]
     .forEach(id => { const el = document.getElementById(id); if (el) el.onchange = updateSummary; });
   const te = document.getElementById("tokExp");
   if (te) te.oninput = renderExpiry;
@@ -1506,6 +1751,7 @@ async function testEbk(){
     const misc = data.categories.find(c =>
       (c.name || "").trim().toLowerCase() === "verschiedenes > andere ausgaben");
     if (misc) defcat.value = misc.id;
+    if (data.correspondents) renderCatRows();
     st.className = "status ok";
     st.textContent = tf("ebk_ok", {a: data.accounts.length, c: data.categories.length}) +
       (r.notes && r.notes.length ? " " + r.notes.join(" ") : "");
@@ -1516,6 +1762,84 @@ async function testEbk(){
   }
   updateSummary();
 }
+async function loadCorrespondents(){
+  const out = document.getElementById("catRows");
+  if (!(data.categories || []).length){
+    out.className = "status"; out.textContent = t("cat_need"); return;
+  }
+  out.className = "status"; out.textContent = t("testing");
+  try {
+    const r = await api("/api/correspondents", {});
+    if (!r.ok){ out.className = "status err"; out.textContent = r.error || ""; return; }
+    data.correspondents = r.items || [];
+    if (!data.correspondents.length){ out.className = "status"; out.textContent = t("cat_none"); return; }
+    renderCatRows();
+  } catch (e) { out.className = "status err"; out.textContent = String(e); }
+}
+
+function suggestCat(corrName){
+  // Heuristik: Kategoriename im Absendernamen (laengster Treffer gewinnt)
+  const n = corrName.toLowerCase();
+  let best = "", bestLen = 0;
+  for (const c of data.categories || []){
+    const b = (c.bare || "").trim().toLowerCase();
+    if (b && n.includes(b) && b.length > bestLen){ best = String(c.id); bestLen = b.length; }
+  }
+  return best;
+}
+
+function renderCatRows(){
+  const out = document.getElementById("catRows");
+  if (!out || !data.correspondents) return;
+  data.catAssign = {};
+  let html = '<table class="log"><tr><th>' + t("cat_col_corr") + '</th><th>' + t("cat_col_cat") + '</th></tr>';
+  data.correspondents.forEach((c, i) => {
+    let sel = suggestCat(c.name);
+    for (const rule of data.savedCatMap || []){
+      if ((rule.match || []).some(m => c.name.toLowerCase().includes(String(m).toLowerCase()))){
+        const cat = (data.categories || []).find(x => x.bare === rule.category);
+        if (cat){ sel = String(cat.id); break; }
+      }
+    }
+    data.catAssign[c.name] = sel;
+    html += '<tr><td>' + esc(c.name) + '</td><td>' +
+      '<select class="catSel" data-idx="' + i + '">' +
+      "<option value=''>" + esc(t("cat_std")) + "</option>" +
+      (data.categories || []).map(x =>
+        "<option value='" + esc(String(x.id)) + "'"
+        + (String(x.id) === String(sel) ? " selected" : "")
+        + ">" + esc(x.name) + "</option>").join("") +
+      '</select></td></tr>';
+  });
+  html += '</table>';
+  out.className = "status";
+  out.innerHTML = html;
+  out.querySelectorAll("select.catSel").forEach(s => {
+    s.onchange = function(){
+      data.catAssign[data.correspondents[+this.dataset.idx].name] = this.value;
+      updateSummary();
+    };
+  });
+  updateSummary();
+}
+
+function buildCatMap(){
+  // Kategorie-Zuordnung aus der Tabelle; solange keine Absender
+  // geladen sind, bleibt die gespeicherte CATEGORY_MAP unveraendert.
+  if (!data.correspondents){
+    return (data.savedCatMap && data.savedCatMap.length)
+      ? JSON.stringify(data.savedCatMap) : "[]";
+  }
+  const rules = [];
+  for (const corr of data.correspondents){
+    const id = data.catAssign[corr.name];
+    if (!id) continue;
+    const cat = (data.categories || []).find(x => String(x.id) === String(id));
+    if (cat) rules.push({category: cat.bare, match: [corr.name]});
+  }
+  return JSON.stringify(rules);
+}
+
 
 function genTok(){
   const a = new Uint8Array(32);
@@ -1537,7 +1861,7 @@ function cfg(){
     // nicht den vollen Pfad aus der Anzeige
     default_category: ((data.categories || []).find(c =>
       String(c.id) === String(document.getElementById("defcat").value)) || {}).bare || "",
-    category_map: document.getElementById("catmap").value.trim() || "[]",
+    category_map: buildCatMap(),
     tag_name: document.getElementById("tag").value.trim() || "Paperless",
     required_document_type: document.getElementById("reqtype").value.trim(),
     timezone: document.getElementById("tz").value.trim() || "Europe/Berlin",
@@ -1637,17 +1961,14 @@ async function loadLog(){
   if (!r.ok){
     out.innerHTML = ""; out.className = "status err"; out.textContent = r.error || ""; return;
   }
-  if (r.note){ out.className = "status"; out.textContent = tf("log_empty", {t: r.tag}); return; }
-  if (!r.items.length){ out.className = "status"; out.textContent = tf("log_none", {t: r.tag}); return; }
+  html += '<div class="hint">' + t("log_hint") + '</div>';
+  if (!r.items.length){ out.className = "status"; out.textContent = t("log_none"); return; }
   const cols = t("log_cols");
   html += '<table class="log"><tr>' + cols.map(c => "<th>" + c + "</th>").join("") + "</tr>";
   r.items.forEach(it => {
     const d = it.time ? new Date(it.time * 1000).toLocaleString() : "?";
-    const amt = (typeof it.amount === "number" ? (it.amount / 100).toFixed(2) : it.amount);
-    html += "<tr><td>" + esc(d) + "</td><td>" + esc(String(amt)) + "</td><td>" +
-            esc(it.account) + "</td><td>" + esc(it.category) + "</td><td>" +
-            esc(it.comment) + (it.test ? ' <span class="badge">' + t("log_test") + "</span>" : "") +
-            "</td></tr>";
+    html += "<tr><td>" + esc(d) + "</td><td class=" + "lvl-" + (it.level || "info") + "" + ">" +
+            esc(it.msg) + "</td></tr>";
   });
   html += "</table>";
   out.className = "status";
@@ -1675,6 +1996,9 @@ function prefillForm(){
   // Nach einem Seiten-Reload das Formular aus der gespeicherten
   // Konfiguration fuellen. Geheimnisse (Tokens) kommen nie zurueck -
   // ihre Felder zeigen einen Hinweis und leer = gespeicherten Wert behalten.
+  if ((data.state || {}).version)
+    document.getElementById("verOut").textContent = data.state.version;
+  updMainBtnVis();
   const c = (data.state || {}).config;
   if (!c) return;
   if (c.paperless_url) document.getElementById("ppUrl").value = c.paperless_url;
@@ -1682,7 +2006,7 @@ function prefillForm(){
   document.getElementById("tag").value = c.tag_name || "Paperless";
   document.getElementById("reqtype").value = c.required_document_type || "";
   document.getElementById("tz").value = c.timezone || "Europe/Berlin";
-  document.getElementById("catmap").value = c.category_map || "[]";
+  try { data.savedCatMap = JSON.parse(c.category_map || "[]"); } catch (e) { data.savedCatMap = []; }
   if (data.state.dry_run !== null && data.state.dry_run !== undefined)
     document.getElementById("dry").checked = !!data.state.dry_run;
   if (c.amount_strict !== undefined) document.getElementById("strict").checked = !!c.amount_strict;
@@ -1803,6 +2127,7 @@ class Handler(BaseHTTPRequestHandler):
                     "update_channel": env_read("UPDATE_CHANNEL") or "main",
                 }
             self._json(200, {"configured": configured,
+                             "version": app_version(),
                              "bridge_running": service_active(BRIDGE_SERVICE),
                              "dry_run": (env_read("DRY_RUN") or "true").lower() != "false"
                                         if configured else None,
@@ -1896,6 +2221,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, do_scan(subnet))
         elif self.path == "/api/check/paperless":
             self._json(200, do_check_paperless(payload.get("url", ""), payload.get("token", "")))
+        elif self.path == "/api/correspondents":
+            self._json(200, do_correspondents())
         elif self.path == "/api/check/ebk":
             self._json(200, do_check_ebk(payload.get("url", ""), payload.get("token", "")))
         elif self.path == "/api/save":
@@ -1914,6 +2241,19 @@ class Handler(BaseHTTPRequestHandler):
             elif env_update("UPDATE_CHANNEL", ch):
                 LOG("Update channel set to '%s'" % ch)
                 self._json(200, {"ok": True, "channel": ch})
+            else:
+                self._json(500, {"error": "could not write the .env"})
+        elif self.path == "/api/updatecheck":
+            self._json(200, do_updatecheck())
+        elif self.path == "/api/switchmain":
+            # Kanal auf Main stellen und EINMALIG ein Downgrade freigeben;
+            # der update-Befehl entfernt die Freigabe nach dem Lauf selbst.
+            if not os.path.exists(ENV_PATH):
+                self._json(409, {"error": "not configured yet"})
+            elif env_update("UPDATE_CHANNEL", "main") and \
+                    env_update("UPDATE_ALLOW_DOWNGRADE", "true"):
+                LOG("Update channel set to 'main' (one-time downgrade allowed)")
+                self._json(200, {"ok": True})
             else:
                 self._json(500, {"error": "could not write the .env"})
         elif self.path == "/api/finish":
