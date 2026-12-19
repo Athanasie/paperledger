@@ -975,10 +975,10 @@ fi
 
 # Login-Verzoegerung: pam_systemd wartet in (unprivilegierten) LXCs beim
 # Login ~25s auf eine systemd-logind-Session. Der Container braucht keine
-# systemd-Sessions - pam_systemd deaktivieren (Datei bekommt einen
-# Hinweiskommentar, nichts geht verloren).
+# systemd-Sessions - pam_systemd deaktivieren (Zeile wird auskommentiert,
+# bewusst ohne Backslash-Escapes, damit das Muster robust bleibt).
 if pct exec "$CTID" -- grep -Eq '^session[[:space:]][^#]*pam_systemd' /etc/pam.d/common-session 2>/dev/null; then
-  pct exec "$CTID" -- sed -i 's|^\(session[[:space:]][^#]*pam_systemd\.so.*\)$|# paperledger installer: pam_systemd causes a ~25s login delay in LXC\n#\1|' /etc/pam.d/common-session
+  pct exec "$CTID" -- sed -i '/pam_systemd/ s/^session/#session/' /etc/pam.d/common-session
   msg_ok "Console login delay fixed (pam_systemd disabled, see /etc/pam.d/common-session)."
 fi
 
