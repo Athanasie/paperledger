@@ -661,6 +661,19 @@ def do_save(cfg):
         cfg["ebk_url"] = "https://" + cfg["ebk_url"]
     cfg["paperless_url"] = cfg["paperless_url"].rstrip("/")
     cfg["ebk_url"] = cfg["ebk_url"].rstrip("/")
+    # TLS wie beim Verbindungstest: Adressen, die das Zertifikat nicht
+    # abdeckt (z.B. IP statt Hostname), auf den Zertifikatsnamen umschreiben
+    # (inkl. /etc/hosts-Eintrag und CA-Bundle), damit der Dienst nie eine
+    # URL bekommt, deren TLS-Pruefung fehlschlaegt.
+    notes = []
+    fixed_url, more = resolve_tls(cfg["paperless_url"])
+    if more:
+        notes.extend(more)
+    cfg["paperless_url"] = fixed_url
+    fixed_url, more = resolve_tls(cfg["ebk_url"])
+    if more:
+        notes.extend(more)
+    cfg["ebk_url"] = fixed_url
     cfg.setdefault("tag_name", "Paperless")
     cfg.setdefault("default_category", "")
     cfg.setdefault("category_map", "[]")
@@ -690,7 +703,8 @@ def do_save(cfg):
             time.sleep(1)
     return {"ok": True, "service_started": started, "healthz": healthz,
             "webhook_url": "http://%s:%d/webhook/paperless" % (container_ip(), BRIDGE_PORT),
-            "dry_run": cfg["dry_run"]}
+            "dry_run": cfg["dry_run"], "notes": notes,
+            "paperless_url": cfg["paperless_url"], "ebk_url": cfg["ebk_url"]}
 
 
 def do_test(keep):
@@ -1474,10 +1488,13 @@ async function save(){
   if (r.ok){
     st.className = "status " + (r.healthz ? "ok" : "err");
     st.textContent = (r.service_started ? t("saved_ok") : tf("saved_start_fail", {s: r.service_started})) +
-      (r.healthz ? "" : t("saved_health_fail"));
+      (r.healthz ? "" : t("saved_health_fail")) +
+      (r.notes && r.notes.length ? "\n" + r.notes.join("\n") : "");
     const wf = document.getElementById("wf");
     wf.classList.remove("hidden");
     setWfUrl(r.webhook_url);
+    if (r.ebk_url) document.getElementById("ebkUrl").value = r.ebk_url;
+    if (r.paperless_url) document.getElementById("ppUrl").value = r.paperless_url;
     wf.scrollIntoView({behavior: "smooth"});
     await refreshState();
     renderExpiry();

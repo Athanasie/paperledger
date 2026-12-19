@@ -10,6 +10,13 @@ and this project adheres to
 
 ### Fixed
 
+- Setup page / saving: the certificate/URL normalization now also runs
+  when saving, not only during the connection test. A saved address that
+  the certificate does not cover (e.g. an IP with a hostname certificate)
+  is rewritten to the certificate's name before the .env is written, so
+  the bridge can no longer end up with a URL whose TLS verification
+  fails. The saved (possibly rewritten) URLs are shown in the form after
+  saving.
 - Setup page / connection test: when the entered address (e.g. an IP) is
   not covered by the server certificate, the URL was silently rewritten to
   the certificate's DNS name. If that name already resolved to a
