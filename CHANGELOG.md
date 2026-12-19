@@ -10,6 +10,16 @@ and this project adheres to
 
 ### Added
 
+- Setup page / options: while the nightly channel is selected, a button
+  "Switch to the latest Main release" appears next to the update check.
+  It opens a dialog explaining the consequences of the downgrade
+  (missing/changed nightly features, automatic backup and rollback,
+  bookings untouched) plus the note that the update must be started
+  manually in the container console. The switch must be confirmed with
+  a checkbox. On confirmation the channel is set to Main and a
+  one-time downgrade permission (UPDATE_ALLOW_DOWNGRADE) is stored in
+  the .env - the next 'update' run installs the older stable release
+  without asking again and removes the permission afterwards.
 - Setup page / options: the installed version is shown and a "check for
   updates" button compares it against the configured update channel
   (read-only, nothing is installed). On the nightly channel main is

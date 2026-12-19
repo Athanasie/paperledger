@@ -14,6 +14,7 @@ case "$CHANNEL" in
   *) CHANNEL="main" ;;
 esac
 BRANCH="$CHANNEL"
+ALLOW_DG="$(grep '^UPDATE_ALLOW_DOWNGRADE=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -114,7 +115,9 @@ if [ "$LOCAL_VER" != "unknown" ] && \
     exit 1
   fi
   echo "WARNING: $REMOTE_VER (channel $CHANNEL) is OLDER than the installed $LOCAL_VER."
-  if [ -t 0 ]; then
+  if [ "$ALLOW_DG" = "true" ]; then
+    echo "Downgrade allowed via the setup page (one-time) - continuing."
+  elif [ -t 0 ]; then
     read -r -p "Downgrade anyway? [y/N] " ANS
     case "$ANS" in y|Y|yes|YES) ;; *) echo "Aborted - nothing was changed."; exit 0;; esac
   else
@@ -170,6 +173,7 @@ then
     install -m 0755 "$NEW_UPDATE" /usr/local/bin/update 2>/dev/null \
       && echo "  update command refreshed."
   fi
+  sed -i '/^UPDATE_ALLOW_DOWNGRADE=/d' "$ENV_FILE" 2>/dev/null || true
   echo "Update complete: $LOCAL_VER -> $REMOTE_VER (channel $CHANNEL, health check passed)."
   echo "Backup of the previous version: $BAK"
 else

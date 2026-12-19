@@ -32,6 +32,7 @@ Endpoints (JSON, session cookie unless noted):
                            (journalctl -u paperledger)
   POST /api/channel        set the update channel (main|nightly)
   POST /api/updatecheck    installed vs. remote version (read-only)
+  POST /api/switchmain     set channel to main + allow one downgrade
   POST /api/finish         completes the setup; the server keeps running
 """
 
@@ -1084,6 +1085,9 @@ table.log th,table.log td{border-bottom:1px solid var(--line);padding:6px 8px;te
 table.log th{color:var(--dim);font-weight:400}
 table.log td.lvl-err{color:var(--err)}
 table.log td.lvl-warn{color:var(--warn)}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;z-index:50}
+.modal.hidden{display:none}
+.modal .mcard{background:var(--card);border:1px solid var(--line);border-radius:10px;max-width:520px;padding:20px;margin:16px}
 .badge{display:inline-block;background:var(--tag);border-radius:6px;padding:1px 6px;font-size:11px}
 ol.wf{margin:8px 0 0;padding-left:22px}
 ol.wf li{margin-bottom:8px}
@@ -1114,9 +1118,19 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
   <div class="row">
     <div><label id="lblVer"></label>
       <span id="verOut" class="mono"></span></div>
-    <div><button class="sec" id="verBtn"></button></div>
+    <div><button class="sec" id="verBtn"></button>
+      <button class="sec hidden" id="mainBtn"></button></div>
   </div>
   <div class="hint" id="verRes"></div>
+  <div class="modal hidden" id="dgModal">
+    <div class="mcard">
+      <h2 id="dgTitle"></h2>
+      <div class="hint" id="dgText"></div>
+      <div class="check"><input type="checkbox" id="dgChk"><label style="margin:0" for="dgChk" id="dgChkLbl"></label></div>
+      <button class="sec" id="dgCancel"></button>
+      <button class="sec" id="dgGo" disabled></button>
+    </div>
+  </div>
 </div>
 <div id="app"></div>
 </div>
@@ -1144,6 +1158,13 @@ de: {
   ver_checking: "Pr\u00fcfe GitHub ...",
   ver_current: "Kein Update verf\u00fcgbar: {i} ist aktuell (Kanal {c}).",
   ver_available: "Neue Version verf\u00fcgbar: {i} -> {r}. 'update' in der Container-Konsole ausf\u00fchren.",
+  main_btn: "Zur letzten Main-Version wechseln",
+  dg_title: "Zur letzten stabilen Version wechseln?",
+  dg_text: "Der Update-Kanal wird auf Main gestellt und der n\u00e4chste 'update'-Lauf im Container installiert die letzte stabile Version - auch wenn sie \u00e4lter ist als die installierte Nightly (Downgrade). Funktionen j\u00fcngerer Nightly-Versionen k\u00f6nnen danach fehlen oder sich anders verhalten. Es wird automatisch ein Backup angelegt und bei einem Fehler zur\u00fcckgerollt; Buchungen in ezBookkeeping werden nicht ver\u00e4ndert. Der Wechsel wird nicht automatisch ausgef\u00fchrt: Starte danach das Update manuell in der Container-Konsole ('update' bzw. pct exec <Container-ID> -- update).",
+  dg_chk: "Ich m\u00f6chte bewusst zur stabilen Version zur\u00fcckkehren (Downgrade durchf\u00fchren)",
+  dg_cancel: "Abbrechen",
+  dg_go: "Wechsel vorbereiten",
+  dg_done: "Kanal auf Main gestellt, Downgrade einmalig freigegeben. Jetzt 'update' in der Container-Konsole ausf\u00fchren - es installiert die letzte stabile Version.",
   login_title: "Anmelden",
   email: "E-Mail-Adresse",
   password: "Passwort",
@@ -1250,6 +1271,13 @@ en: {
   ver_checking: "Checking GitHub ...",
   ver_current: "No update available: {i} is up to date (channel {c}).",
   ver_available: "New version available: {i} -> {r}. Run 'update' in the container console.",
+  main_btn: "Switch to the latest Main release",
+  dg_title: "Switch to the latest stable release?",
+  dg_text: "The update channel is set to Main and the next 'update' run in the container installs the latest stable release - even if it is older than the installed nightly build (downgrade). Features of newer nightly builds may be missing or behave differently afterwards. A backup is created automatically and rolled back on failure; bookings in ezBookkeeping are not changed. The switch is not performed automatically: run the update manually in the container console afterwards ('update' or pct exec <container-id> -- update).",
+  dg_chk: "I knowingly want to return to the stable release (perform the downgrade)",
+  dg_cancel: "Cancel",
+  dg_go: "Prepare switch",
+  dg_done: "Channel set to Main, downgrade allowed once. Now run 'update' in the container console - it installs the latest stable release.",
   login_title: "Log in",
   email: "E-mail address",
   password: "Password",
@@ -1383,6 +1411,12 @@ function applyI18n(){
   document.getElementById("chanHint").textContent = t("chan_hint");
   document.getElementById("lblVer").textContent = t("ver_label");
   document.getElementById("verBtn").textContent = t("ver_check");
+  document.getElementById("mainBtn").textContent = t("main_btn");
+  document.getElementById("dgTitle").textContent = t("dg_title");
+  document.getElementById("dgText").textContent = t("dg_text");
+  document.getElementById("dgChkLbl").textContent = t("dg_chk");
+  document.getElementById("dgCancel").textContent = t("dg_cancel");
+  document.getElementById("dgGo").textContent = t("dg_go");
 }
 
 document.getElementById("settingsBtn").onclick = () => {
@@ -1407,6 +1441,7 @@ document.getElementById("selChan").onchange = async function(){
   if ((data.state || {}).configured){
     try { await api("/api/channel", {channel: this.value}); } catch (e) { /* Login-Fehler zeigt init() */ }
   }
+  updMainBtnVis();
 };
 document.getElementById("verBtn").onclick = async function(){
   const btn = this, res = document.getElementById("verRes");
@@ -1422,6 +1457,33 @@ document.getElementById("verBtn").onclick = async function(){
     res.textContent = msg;
   } catch (e) { res.textContent = String(e); }
   finally { btn.disabled = false; }
+};
+function updMainBtnVis(){
+  const ch = document.getElementById("selChan").value;
+  document.getElementById("mainBtn").classList.toggle("hidden", ch !== "nightly");
+}
+document.getElementById("mainBtn").onclick = function(){
+  document.getElementById("dgChk").checked = false;
+  document.getElementById("dgGo").disabled = true;
+  document.getElementById("dgModal").classList.remove("hidden");
+};
+document.getElementById("dgCancel").onclick = function(){
+  document.getElementById("dgModal").classList.add("hidden");
+};
+document.getElementById("dgChk").onchange = function(){
+  document.getElementById("dgGo").disabled = !this.checked;
+};
+document.getElementById("dgGo").onclick = async function(){
+  try {
+    const r = await api("/api/switchmain", {});
+    document.getElementById("dgModal").classList.add("hidden");
+    const res = document.getElementById("verRes");
+    if (r.ok){
+      res.textContent = t("dg_done");
+      document.getElementById("selChan").value = "main";
+      updMainBtnVis();
+    } else { res.textContent = r.error || ""; }
+  } catch (e) { document.getElementById("verRes").textContent = String(e); }
 };
 
 function showLogin(errMsg){
@@ -1936,6 +1998,7 @@ function prefillForm(){
   // ihre Felder zeigen einen Hinweis und leer = gespeicherten Wert behalten.
   if ((data.state || {}).version)
     document.getElementById("verOut").textContent = data.state.version;
+  updMainBtnVis();
   const c = (data.state || {}).config;
   if (!c) return;
   if (c.paperless_url) document.getElementById("ppUrl").value = c.paperless_url;
@@ -2182,6 +2245,17 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(500, {"error": "could not write the .env"})
         elif self.path == "/api/updatecheck":
             self._json(200, do_updatecheck())
+        elif self.path == "/api/switchmain":
+            # Kanal auf Main stellen und EINMALIG ein Downgrade freigeben;
+            # der update-Befehl entfernt die Freigabe nach dem Lauf selbst.
+            if not os.path.exists(ENV_PATH):
+                self._json(409, {"error": "not configured yet"})
+            elif env_update("UPDATE_CHANNEL", "main") and \
+                    env_update("UPDATE_ALLOW_DOWNGRADE", "true"):
+                LOG("Update channel set to 'main' (one-time downgrade allowed)")
+                self._json(200, {"ok": True})
+            else:
+                self._json(500, {"error": "could not write the .env"})
         elif self.path == "/api/finish":
             self._json(200, do_finish())
         elif self.path == "/api/log":
