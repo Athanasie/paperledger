@@ -12,9 +12,11 @@ and this project adheres to
 
 - Installer: leaving the root password blank locked the root account
   (pct create without --password keeps the template's locked account), so
-  the promised console login did not work at all. The installer now
-  removes the root password (`passwd -d root`) in that case - the console
-  accepts 'root' without a password, as the wizard says.
+  the promised console login did not work at all. Without a password the
+  console now opens a root shell directly - no username, no password.
+  (systemd getty autologin for getty@tty1, console-getty and
+  serial-getty@; a root password set during the wizard still asks for
+  login on the console as usual.)
 - Setup page / saving: the certificate/URL normalization now also runs
   when saving, not only during the connection test. A saved address that
   the certificate does not cover (e.g. an IP with a hostname certificate)

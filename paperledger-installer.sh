@@ -560,7 +560,7 @@ advanced_wizard(){
       fi
       ;;
     2)
-      if wiz_password "ROOT PASSWORD" "Set a root password for the container\n(leave blank to log in as 'root' without a password on the console)"; then
+      if wiz_password "ROOT PASSWORD" "Set a root password for the container\n(leave blank to get a root shell on the console without any prompt)"; then
         PW="$WIZ_VALUE"
         if [ -n "$PW" ]; then
           case "$PW" in *" "*) wiz_msg "Password cannot contain spaces."; continue ;; esac
@@ -775,7 +775,7 @@ advanced_wizard(){
       local ipv6_desc="auto"
       [ "$IPV6_MODE" = "static" ] && ipv6_desc="$IPV6_ADDR"
       [ "$IPV6_MODE" = "none" ] && ipv6_desc="disabled"
-      local pw_desc="(none - console login as root without password)"
+      local pw_desc="(none - console autologin as root)"
       [ -n "$PW" ] && pw_desc="(set)"
       local tls_desc="self-signed certificate"
       [ "$TLS_CHOICE" = "2" ] && tls_desc="Proxmox host certificate"
@@ -942,11 +942,35 @@ if [ -z "$PW" ]; then
   # promised console login (username 'root', no password).
   for i in $(seq 1 5); do
     if pct exec "$CTID" -- passwd -d root >/dev/null 2>&1; then
-      msg_ok "Console login enabled: user 'root' without a password (as configured)."
+      msg_ok "Root password removed (console: automatic login as root)."
       break
     fi
     sleep 2
   done
+  # Getty-Autologin: die Konsole zeigt direkt eine Root-Shell, ganz ohne
+  # Nutzer- oder Passworteingabe. Deckt alle Gettys ab, die eine LXC-Konsole
+  # bedienen koennen (getty@tty1, console-getty, serial-getty@*).
+  for svc in getty@tty1.service console-getty.service serial-getty@.service; do
+    name=$(echo "$svc" | tr '@' '_')
+    if [ "$svc" = "getty@tty1.service" ]; then
+      exec_line='ExecStart=-/sbin/agetty --autologin root --noclear %I $TERM'
+    elif [ "$svc" = "console-getty.service" ]; then
+      exec_line='ExecStart=-/sbin/agetty --autologin root --noclear --keep-baud console 115200,38400,9600 $TERM'
+    else
+      exec_line='ExecStart=-/sbin/agetty --autologin root --keep-baud %I 115200,38400,9600 $TERM'
+    fi
+    pct exec "$CTID" -- mkdir -p "/etc/systemd/system/${svc}.d" || true
+    cat > "$TMP/stage/autologin-$name.conf" <<AUTOLOGINEOF
+# PaperLedger: automatic root login on the container console
+[Service]
+ExecStart=
+$exec_line
+Type=idle
+AUTOLOGINEOF
+    pct push "$CTID" "$TMP/stage/autologin-$name.conf" "/etc/systemd/system/${svc}.d/autologin.conf" >/dev/null || die "Upload of the autologin override ($svc) failed."
+  done
+  pct exec "$CTID" -- sh -c 'systemctl daemon-reload && { systemctl try-restart getty@tty1 console-getty 2>/dev/null || true; }' || true
+  msg_ok "Console autologin installed (the console opens a root shell directly)."
 fi
 
 msg_info "Installing python3 in the container (waiting for network)..."
