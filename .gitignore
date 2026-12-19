@@ -1,0 +1,7 @@
+.env
+state.db
+state.db-journal
+*.orig
+*.log
+*.pem
+__pycache__/
