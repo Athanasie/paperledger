@@ -564,10 +564,16 @@ padding:8px 10px;border-radius:6px;overflow:auto;font-size:13px}
 color:var(--dim);font-size:13px;min-width:100px}
 .steps span.on{border-color:var(--acc);color:var(--tx)}
 .hidden{display:none}
+.alpha{background:#3a1414;border:1px solid #7a2020;border-left:4px solid var(--err);
+border-radius:8px;padding:12px 16px;margin:14px 0;color:#ffb3b3;font-size:14px;
+font-weight:600}
 hr{border:0;border-top:1px solid var(--line);margin:18px 0}
 </style>
 </head>
 <body><div class="wrap">
+<div class="alpha">ALPHA SOFTWARE (v0.0.1) &mdash; NOT READY FOR USE. This project is
+in early testing. The bridge may create wrong, missing or duplicate bookings.
+Do not use it with real bookkeeping data.</div>
 <h1>Paperless &#8594; ezBookkeeping Bridge <small>&#183; setup</small></h1>
 <div id="app"></div>
 </div>

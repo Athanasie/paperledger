@@ -1,3 +1,8 @@
+> **STATUS: ALPHA (v0.0.1) — NOT READY FOR USE.** This project is in early
+> testing. It may be incomplete or broken and the bridge may create wrong,
+> missing or duplicate bookings. Do **not** use it with real bookkeeping
+> data. No warranty — see `LICENSE` and `NOTICE`.
+
 English | [Deutsch](README_DE.md)
 
 # Paperless-ngx → ezBookkeeping Bridge

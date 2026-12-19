@@ -1,3 +1,9 @@
+> **STATUS: ALPHA (v0.0.1) — NOCH NICHT FERTIG.** Dieses Projekt befindet
+> sich in der frühen Testphase. Es kann unvollständig oder fehlerhaft sein
+> und die Brücke kann falsche, fehlende oder doppelte Buchungen erzeugen.
+> **Nicht** mit echten Buchhaltungsdaten verwenden. Keine Gewährleistung —
+> siehe `LICENSE` und `NOTICE`.
+
 [English](README.md) | Deutsch
 
 # Paperless-ngx â†’ ezBookkeeping BrÃ¼cke

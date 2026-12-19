@@ -72,6 +72,26 @@ while [ $# -gt 0 ]; do
 done
 
 # ---------------------------------------------------------------------------
+# ALPHA notice - this project is in early testing
+# ---------------------------------------------------------------------------
+VERSION="0.0.1-alpha"
+echo
+echo -e "${RD}=============================================================${RST}"
+echo -e "${RD} ALPHA SOFTWARE (${VERSION}) - NOT READY FOR PRODUCTION USE ${RST}"
+echo -e "${RD}-------------------------------------------------------------${RST}"
+echo    " This project is in early testing. Features may be incomplete or"
+echo    " broken, and the bridge may create wrong, missing or duplicate"
+echo    " bookings. Do NOT use it with real bookkeeping data."
+echo -e "${RD}=============================================================${RST}"
+printf 'Continue anyway? [y/N] '
+ALPHA_ANSWER=""
+IFS= read -r ALPHA_ANSWER
+case "$ALPHA_ANSWER" in
+  y|Y|j|J) echo -e "${GN}OK:${RST} continuing at your own risk." ;;
+  *) echo "Aborted."; exit 1 ;;
+esac
+
+# ---------------------------------------------------------------------------
 # Pre-flight checks
 # ---------------------------------------------------------------------------
 [ "$(id -u)" -eq 0 ] || die "Please run as root on the Proxmox host."
@@ -1501,10 +1521,16 @@ padding:8px 10px;border-radius:6px;overflow:auto;font-size:13px}
 color:var(--dim);font-size:13px;min-width:100px}
 .steps span.on{border-color:var(--acc);color:var(--tx)}
 .hidden{display:none}
+.alpha{background:#3a1414;border:1px solid #7a2020;border-left:4px solid var(--err);
+border-radius:8px;padding:12px 16px;margin:14px 0;color:#ffb3b3;font-size:14px;
+font-weight:600}
 hr{border:0;border-top:1px solid var(--line);margin:18px 0}
 </style>
 </head>
 <body><div class="wrap">
+<div class="alpha">ALPHA SOFTWARE (v0.0.1) &mdash; NOT READY FOR USE. This project is
+in early testing. The bridge may create wrong, missing or duplicate bookings.
+Do not use it with real bookkeeping data.</div>
 <h1>Paperless &#8594; ezBookkeeping Bridge <small>&#183; setup</small></h1>
 <div id="app"></div>
 </div>
