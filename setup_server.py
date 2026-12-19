@@ -1141,8 +1141,8 @@ let data = {accounts: [], categories: [], pp: {}, ebk: {}, state: {}, logged: fa
 
 const I18N = {
 de: {
-  alpha: "ALPHA-SOFTWARE (v__PL_VERSION__) - NOCH NICHT FERTIG.",
-  alpha_text: "Dieses Projekt befindet sich in der fr\u00fchen Testphase. Die Br\u00fccke kann falsche, fehlende oder doppelte Buchungen erzeugen. Nicht mit echten Buchhaltungsdaten verwenden.",
+  alpha: "BETA-SOFTWARE (v__PL_VERSION__) - IN TESTPHASE.",
+  alpha_text: "Dieses Projekt befindet sich in der Beta-Phase: die Kernfunktionen stehen, Fehler sind dennoch m\u00f6glich. Die Br\u00fccke kann falsche, fehlende oder doppelte Buchungen erzeugen - pr\u00fcfe die Buchungen mit dem Tag 'Paperless', bevor du den Monat abschlie\u00dft.",
   subtitle: "Einrichtung (Paperless-ngx &#8594; ezBookkeeping)",
   settings: "Einstellungen",
   language: "Sprache",
@@ -1254,8 +1254,8 @@ de: {
   log_hint: "Zeigt ausschlie\u00dflich die Meldungen des eigenen Dienstes (journalctl) - keine Daten aus Paperless-ngx oder ezBookkeeping."
 },
 en: {
-  alpha: "ALPHA SOFTWARE (v__PL_VERSION__) - NOT READY FOR USE.",
-  alpha_text: "This project is in early testing. The bridge may create wrong, missing or duplicate bookings. Do not use it with real bookkeeping data.",
+  alpha: "BETA SOFTWARE (v__PL_VERSION__) - IN ACTIVE TESTING.",
+  alpha_text: "This project is in beta: the core features work, but bugs are still possible. The bridge may create wrong, missing or duplicate bookings - review the bookings with the tag 'Paperless' before closing the month.",
   subtitle: "setup (Paperless-ngx &#8594; ezBookkeeping)",
   settings: "Settings",
   language: "Language",

@@ -89,9 +89,9 @@ while [ $# -gt 0 ]; do
 done
 
 # ---------------------------------------------------------------------------
-# Banner + ALPHA notice - this project is in early testing
+# Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.6"
+VERSION="0.0.7"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -106,11 +106,11 @@ echo -e "${RST}"
 echo " PaperLedger  |  Proxmox VE LXC installer  |  ${VERSION}"
 echo
 echo -e "${RD}=============================================================${RST}"
-echo -e "${RD} ALPHA SOFTWARE (${VERSION}) - NOT READY FOR PRODUCTION USE ${RST}"
+echo -e "${RD} BETA SOFTWARE (${VERSION}) - IN TESTING, REVIEW YOUR BOOKINGS ${RST}"
 echo -e "${RD}-------------------------------------------------------------${RST}"
-echo    " This project is in early testing. Features may be incomplete or"
-echo    " broken, and the bridge may create wrong, missing or duplicate"
-echo    " bookings. Do NOT use it with real bookkeeping data."
+echo    " This project is in beta: the core features work, but bugs are"
+echo    " still possible. The bridge may create wrong, missing or duplicate"
+echo    " bookings - review the bookings with the tag 'Paperless'."
 echo -e "${RD}=============================================================${RST}"
 printf 'Continue anyway? [y/N] '
 ALPHA_ANSWER=""
@@ -2863,8 +2863,8 @@ let data = {accounts: [], categories: [], pp: {}, ebk: {}, state: {}, logged: fa
 
 const I18N = {
 de: {
-  alpha: "ALPHA-SOFTWARE (v__PL_VERSION__) - NOCH NICHT FERTIG.",
-  alpha_text: "Dieses Projekt befindet sich in der fr\u00fchen Testphase. Die Br\u00fccke kann falsche, fehlende oder doppelte Buchungen erzeugen. Nicht mit echten Buchhaltungsdaten verwenden.",
+  alpha: "BETA-SOFTWARE (v__PL_VERSION__) - IN TESTPHASE.",
+  alpha_text: "Dieses Projekt befindet sich in der Beta-Phase: die Kernfunktionen stehen, Fehler sind dennoch m\u00f6glich. Die Br\u00fccke kann falsche, fehlende oder doppelte Buchungen erzeugen - pr\u00fcfe die Buchungen mit dem Tag 'Paperless', bevor du den Monat abschlie\u00dft.",
   subtitle: "Einrichtung (Paperless-ngx &#8594; ezBookkeeping)",
   settings: "Einstellungen",
   language: "Sprache",
@@ -2976,8 +2976,8 @@ de: {
   log_hint: "Zeigt ausschlie\u00dflich die Meldungen des eigenen Dienstes (journalctl) - keine Daten aus Paperless-ngx oder ezBookkeeping."
 },
 en: {
-  alpha: "ALPHA SOFTWARE (v__PL_VERSION__) - NOT READY FOR USE.",
-  alpha_text: "This project is in early testing. The bridge may create wrong, missing or duplicate bookings. Do not use it with real bookkeeping data.",
+  alpha: "BETA SOFTWARE (v__PL_VERSION__) - IN ACTIVE TESTING.",
+  alpha_text: "This project is in beta: the core features work, but bugs are still possible. The bridge may create wrong, missing or duplicate bookings - review the bookings with the tag 'Paperless' before closing the month.",
   subtitle: "setup (Paperless-ngx &#8594; ezBookkeeping)",
   settings: "Settings",
   language: "Language",
@@ -4020,7 +4020,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.6' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.7' > "$TMP/stage/VERSION"
 
 
 cat > "$TMP/stage/update" <<'UPDATE_EOF'
