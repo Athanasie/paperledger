@@ -150,9 +150,10 @@ alles vollständig automatisch:
   Passwort für das Login werden bei der Installation gewählt, das Passwort
   liegt nur als PBKDF2-Hash im Container (Änderung später mit
   `setup_server.py --set-login`)
-- die Einrichtungsseite kann per HTTPS ausgeliefert werden: Zertifikat und
-  Key bei der Installation angeben, oder HTTP belassen und ein eigener
-  Reverse Proxy (z.B. Nginx Proxy Manager) davor schalten
+- die Einrichtungsseite kann per HTTPS ausgeliefert werden: bei der
+  Installation wählen zwischen einem automatisch erzeugten selbstsignierten
+  Zertifikat (im LAN empfohlen), dem Zertifikat des Proxmox-Hosts oder
+  HTTP mit einem eigenen Reverse Proxy davor (z.B. Nginx Proxy Manager)
 - die Einrichtungsseite (`setup_server.py`, nur Python-Standardbibliothek)
   führt durch die komplette Konfiguration und zeigt an jedem Feld, wo der
   Wert zu finden ist:

@@ -76,9 +76,21 @@ while [ $# -gt 0 ]; do
 done
 
 # ---------------------------------------------------------------------------
-# ALPHA notice - this project is in early testing
+# Banner + ALPHA notice - this project is in early testing
 # ---------------------------------------------------------------------------
 VERSION="0.0.1-alpha"
+echo
+echo -e "${GN}"
+cat <<'BANNER'
+ ____          ____   _____  ____   _      _____  ____    ____  _____  ____
+|  _ \    ___  |  _ \ | ____||  _ \ | |    | ____||  _ \  / ___|| ____||  _ \
+| |_) |  / _ \ | |_) ||  _|  | |_) || |    |  _|  | | | || |  _ |  _|  | |_) |
+|  __/  | | | ||  __/ | |___ |  _ < | |___ | |___ | |_| || |_| || |___ |  _ <
+|_|     | |_| ||_|    |_____||_| \_\|_____||_____||____/  \____||_____||_| \_\
+        \___/
+BANNER
+echo -e "${RST}"
+echo " PaperLedger  |  Proxmox VE LXC installer  |  ${VERSION}"
 echo
 echo -e "${RD}=============================================================${RST}"
 echo -e "${RD} ALPHA SOFTWARE (${VERSION}) - NOT READY FOR PRODUCTION USE ${RST}"
@@ -138,6 +150,35 @@ ui_password(){ # $1=text -> value on stdout (hidden input)
   fi
   printf '%s' "$v"
 }
+ui_menu(){ # $1=title $2=description, then options -> chosen index on stdout
+  local title="$1"; shift
+  local desc="$1"; shift
+  if [ "$HAS_WHIP" = 1 ]; then
+    local args=(--backtitle "$APP_NAME installer" --title "$title" --menu "$desc" 16 76 6)
+    local i=0
+    for opt in "$@"; do
+      i=$((i+1))
+      args+=("$i" "$opt")
+    done
+    whiptail "${args[@]}" 3>&1 1>&2 2>&3 || abort
+  else
+    echo "  $title" >&2
+    echo "  $desc" >&2
+    local i=0
+    for opt in "$@"; do
+      i=$((i+1))
+      echo "  $i) $opt" >&2
+    done
+    local n=""
+    while :; do
+      printf '  Choice [1-%d]: ' "$#" >&2
+      IFS= read -r n || abort
+      case "$n" in ''|*[!0-9]*) continue ;; esac
+      [ "$n" -ge 1 ] && [ "$n" -le "$#" ] && break
+    done
+    printf '%s' "$n"
+  fi
+}
 
 # ---------------------------------------------------------------------------
 # 1) Configuration mode: web setup (default) or --env-file (headless)
@@ -159,8 +200,32 @@ CTID="${CTID:-$(pvesh get /cluster/nextid 2>/dev/null || echo 100)}"
 CTID=$(ui_input "CTID (container ID)" "$CTID")
 CT_HOSTNAME="${CT_HOSTNAME:-$CT_HOSTNAME_DEFAULT}"
 CT_HOSTNAME=$(ui_input "Hostname of the container" "$CT_HOSTNAME")
-STORAGE="${STORAGE:-$STORAGE_DEFAULT}"
-STORAGE=$(ui_input "Storage for the container disk" "$STORAGE")
+STORAGE="${STORAGE:-}"
+if [ -n "$STORAGE" ]; then
+  msg_ok "Storage preset via environment: $STORAGE"
+else
+  # detect storages that can hold container disks (content includes rootdir)
+  mapfile -t STORAGE_ARR < <(pvesh get /storage --output json 2>/dev/null | python3 -c '
+import sys, json
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+for s in data:
+    if "rootdir" in (s.get("content") or []):
+        print(s.get("storage"))
+' 2>/dev/null)
+  if [ "${#STORAGE_ARR[@]}" -eq 0 ]; then
+    STORAGE=$(ui_input "Storage for the container disk (none detected - enter name)" "$STORAGE_DEFAULT")
+  elif [ "${#STORAGE_ARR[@]}" -eq 1 ]; then
+    STORAGE="${STORAGE_ARR[0]}"
+    msg_ok "Only one suitable storage found: $STORAGE"
+  else
+    STORAGE_IDX=$(ui_menu "Storage" "Select the storage for the container disk:" "${STORAGE_ARR[@]}")
+    STORAGE="${STORAGE_ARR[$((STORAGE_IDX-1))]}"
+    msg_ok "Storage: $STORAGE"
+  fi
+fi
 NET_BRIDGE="${NET_BRIDGE:-$BRIDGE_DEFAULT}"
 NET_BRIDGE=$(ui_input "Network bridge" "$NET_BRIDGE")
 
@@ -202,17 +267,23 @@ if [ "$WEB_MODE" = 1 ]; then
   SETUP_PASS2=$(ui_password "Repeat the password")
   [ "$SETUP_PASS" = "$SETUP_PASS2" ] || die "Passwords do not match."
 
-  if ui_confirm "Serve the setup page with HTTPS (certificate from this host)?"; then
-    SETUP_CERT=$(ui_input "Path to the certificate (PEM, e.g. /root/paperledger/fullchain.pem)" "")
-    SETUP_KEY=$(ui_input "Path to the private key (PEM)" "")
-    [ -f "$SETUP_CERT" ] || die "Certificate not found: $SETUP_CERT"
-    [ -f "$SETUP_KEY" ] || die "Key not found: $SETUP_KEY"
-    SETUP_SCHEME="https"
+  TLS_CHOICE=$(ui_menu "Setup page (TLS)" "How should the setup web page be served?" \
+    "HTTPS with an automatically generated self-signed certificate (recommended in the LAN)" \
+    "HTTPS with the certificate of this Proxmox host (/etc/pve/local/pve-ssl.pem)" \
+    "No HTTPS - plain HTTP (e.g. behind your own reverse proxy / Nginx Proxy Manager)")
+  case "$TLS_CHOICE" in
+    1) SETUP_SCHEME="https"; SETUP_TLS_SOURCE="selfsigned" ;;
+    2) SETUP_SCHEME="https"; SETUP_TLS_SOURCE="pve" ;;
+    *) SETUP_SCHEME="http";  SETUP_TLS_SOURCE="" ;;
+  esac
+  if [ "$SETUP_TLS_SOURCE" = "pve" ]; then
+    [ -f /etc/pve/local/pve-ssl.pem ] && [ -f /etc/pve/local/pve-ssl.key ] \
+      || die "Proxmox host certificate not found (/etc/pve/local/pve-ssl.pem)."
+    msg_ok "Using the certificate of the Proxmox host."
+  fi
+  if [ "$SETUP_SCHEME" = "https" ]; then
     SETUP_UNIT_TLS="Environment=SETUP_TLS_CERT=$APP_DIR/setup-cert.pem
 Environment=SETUP_TLS_KEY=$APP_DIR/setup-key.pem"
-  else
-    msg_info "The setup page uses HTTP. Put a reverse proxy (e.g. Nginx Proxy"
-    msg_info "Manager) in front of it if you want TLS that way."
   fi
 fi
 
@@ -2155,6 +2226,21 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
+if [ "$SETUP_SCHEME" = "https" ]; then
+  if [ "$SETUP_TLS_SOURCE" = "selfsigned" ]; then
+    msg_info "Generating a self-signed certificate for $CT_HOSTNAME ($CT_IP)..."
+    openssl req -x509 -nodes -newkey rsa:2048 -days 3650 \
+      -keyout "$TMP/stage/setup-key.pem" -out "$TMP/stage/setup-cert.pem" \
+      -subj "/CN=$CT_HOSTNAME" -addext "subjectAltName=DNS:$CT_HOSTNAME,IP:$CT_IP" \
+      >/dev/null 2>&1 || die "Certificate generation failed (openssl)."
+    msg_ok "Self-signed certificate created (valid 10 years, SAN: $CT_HOSTNAME, $CT_IP)."
+  else
+    cp /etc/pve/local/pve-ssl.pem "$TMP/stage/setup-cert.pem"
+    cp /etc/pve/local/pve-ssl.key "$TMP/stage/setup-key.pem"
+    msg_ok "Proxmox host certificate staged."
+  fi
+fi
+
 cat > "$TMP/stage/$SERVICE_NAME.service" <<UNITEOF
 [Unit]
 Description=Paperledger - automatic bookings (Paperless-ngx to ezBookkeeping)
@@ -2259,8 +2345,8 @@ if [ "$WEB_MODE" = 1 ]; then
 fi
 
 if [ "$SETUP_SCHEME" = "https" ]; then
-  pct push "$CTID" "$SETUP_CERT" "$APP_DIR/setup-cert.pem" >/dev/null || die "Upload of the certificate failed."
-  pct push "$CTID" "$SETUP_KEY" "$APP_DIR/setup-key.pem" >/dev/null || die "Upload of the key failed."
+  pct push "$CTID" "$TMP/stage/setup-cert.pem" "$APP_DIR/setup-cert.pem" >/dev/null || die "Upload of the certificate failed."
+  pct push "$CTID" "$TMP/stage/setup-key.pem" "$APP_DIR/setup-key.pem" >/dev/null || die "Upload of the key failed."
   pct exec "$CTID" -- chmod 600 "$APP_DIR/setup-key.pem"
   msg_ok "TLS certificate installed - the setup page uses HTTPS."
 fi

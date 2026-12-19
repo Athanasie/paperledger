@@ -144,9 +144,10 @@ small unprivileged Debian 12 LXC and installs everything:
   the login are chosen during installation, the password is stored only
   as a PBKDF2 hash in the container (change later with
   `setup_server.py --set-login`)
-- the setup page can be served with HTTPS: provide a certificate and key
-  during installation, or leave it on HTTP behind your own reverse proxy
-  (e.g. Nginx Proxy Manager)
+- the setup page can be served with HTTPS: choose during installation
+  between an automatically generated self-signed certificate (recommended
+  in the LAN), the certificate of the Proxmox host, or plain HTTP behind
+  your own reverse proxy (e.g. Nginx Proxy Manager)
 - the setup page (`setup_server.py`, Python stdlib only) guides through
   the whole configuration with hints where to find each API token:
   - optional /24 network scan for Paperless-ngx and ezBookkeeping
