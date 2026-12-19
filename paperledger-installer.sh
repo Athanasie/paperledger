@@ -560,7 +560,7 @@ advanced_wizard(){
       fi
       ;;
     2)
-      if wiz_password "ROOT PASSWORD" "Set a root password for the container\n(leave blank for automatic login without password)"; then
+      if wiz_password "ROOT PASSWORD" "Set a root password for the container\n(leave blank to log in as 'root' without a password on the console)"; then
         PW="$WIZ_VALUE"
         if [ -n "$PW" ]; then
           case "$PW" in *" "*) wiz_msg "Password cannot contain spaces."; continue ;; esac
@@ -775,7 +775,7 @@ advanced_wizard(){
       local ipv6_desc="auto"
       [ "$IPV6_MODE" = "static" ] && ipv6_desc="$IPV6_ADDR"
       [ "$IPV6_MODE" = "none" ] && ipv6_desc="disabled"
-      local pw_desc="(none - automatic login)"
+      local pw_desc="(none - console login as root without password)"
       [ -n "$PW" ] && pw_desc="(set)"
       local tls_desc="self-signed certificate"
       [ "$TLS_CHOICE" = "2" ] && tls_desc="Proxmox host certificate"
@@ -936,6 +936,18 @@ for i in $(seq 1 60); do
 done
 [ -n "$CT_IP" ] || die "Container did not get an IP address."
 msg_ok "Container IP: $CT_IP"
+
+if [ -z "$PW" ]; then
+  # pct create leaves root locked when no --password is given; enable the
+  # promised console login (username 'root', no password).
+  for i in $(seq 1 5); do
+    if pct exec "$CTID" -- passwd -d root >/dev/null 2>&1; then
+      msg_ok "Console login enabled: user 'root' without a password (as configured)."
+      break
+    fi
+    sleep 2
+  done
+fi
 
 msg_info "Installing python3 in the container (waiting for network)..."
 APT_OK=""

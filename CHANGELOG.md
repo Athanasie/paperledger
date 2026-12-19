@@ -10,6 +10,11 @@ and this project adheres to
 
 ### Fixed
 
+- Installer: leaving the root password blank locked the root account
+  (pct create without --password keeps the template's locked account), so
+  the promised console login did not work at all. The installer now
+  removes the root password (`passwd -d root`) in that case - the console
+  accepts 'root' without a password, as the wizard says.
 - Setup page / saving: the certificate/URL normalization now also runs
   when saving, not only during the connection test. A saved address that
   the certificate does not cover (e.g. an IP with a hostname certificate)
