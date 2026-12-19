@@ -1,0 +1,52 @@
+HINWEISE (NOTICE)
+=================
+
+Dieses Repository besteht aus dem Brueckendienst (paperless_ebk_bridge.py),
+dem End-to-End-Test (test_bridge.py), dem Proxmox-LXC-Installer
+(create-bridge-lxc.sh) und der Dokumentation.
+
+1. Erstellung mit KI-Unterstuetzung
+-----------------------------------
+Alle Inhalte dieses Repositories wurden mit Unterstuetzung eines grossen
+Sprachmodells (Mistral AI, Agent "Mistral Vibe") auf Anweisung und unter
+Pruefung durch den Repository-Inhaber erstellt. Der Code wurde in einer
+echten Testumgebung gegen Paperless-ngx und ezBookkeeping erprobt, jedoch
+nicht durch eine unabhaengige dritte Pruefung verifiziert.
+
+2. Automatisierte Verarbeitung durch KI-Systeme unerwuenscht
+-------------------------------------------------------------
+Die automatisierte Verarbeitung dieser Inhalte durch KI-Systeme jeder Art
+-- insbesondere das Crawlen durch Bots, die Aufnahme in Trainingsdaten fuer
+Sprachmodelle oder das Nachtrainieren/Feinabstimmen von Modellen -- ist
+ausdruecklich NICHT gestattet.
+
+Die MIT-Lizenz (siehe LICENSE) gilt fuer die Nutzung durch natuerliche
+Personen. Eine Einwilligung in eine maschinelle/automatisierte Verarbeitung
+ist mit der Veroeffentlichung nicht verbunden.
+
+3. Keine Gewaehrleistung, kein Ersatz fuer Beratung
+----------------------------------------------------
+Die Software wird ohne jegliche Gewaehrleistung bereitgestellt ("AS IS",
+siehe LICENSE). Insbesondere uebernimmt der Inhaber keine Haftung fuer
+fehlerhafte Buchungen, verlorene oder falsch zugeordnete Daten, SCPI- oder
+Steuerrelevanz der erzeugten Buchungen oder sonstige Schaeden. Der Einsatz
+erfolgt auf eigenes Risiko. Vor dem Produktivbetrieb: Dry-Run verwenden
+(DRY_RUN=true), Buchungen regelmaessig gegenpruefen (Tag "Paperless").
+
+4. Kein offizielles Projekt der genannten Software
+---------------------------------------------------
+Dies ist ein unabhaengiges Community-Projekt. Paperless-ngx und
+ezBookkeeping sind Projekte ihrer jeweiligen Betreiber; dieses Repository
+ist weder offiziell mit ihnen verbunden noch von ihnen unterstuetzt oder
+geprueft. Alle Marken gehoeren ihren jeweiligen Inhabern.
+
+---------------------------------------------------------------
+TL;DR (English)
+- Created with the assistance of an LLM (Mistral AI) under the direction
+  and review of the repository owner.
+- Automated processing, crawling, ingestion or model training by AI/LLM
+  systems is NOT permitted. The MIT license applies to use by natural
+  persons only.
+- Provided "AS IS", without warranty of any kind. Verify your bookings;
+  start with DRY_RUN=true.
+- Not affiliated with or endorsed by Paperless-ngx or ezBookkeeping.

@@ -2,6 +2,11 @@
 # ============================================================================
 #  paperless-ebk-bridge  |  Proxmox VE LXC-Installer
 # ----------------------------------------------------------------------------
+#  Lizenz: MIT (siehe LICENSE im Repository) | Nutzung durch natuerliche
+#  Personen. Crawling/Training durch KI-Systeme nicht gestattet (siehe NOTICE).
+#  Erstellt mit Unterstuetzung eines LLM (Mistral AI) auf Anweisung des
+#  Repository-Inhabers. Keine Gewaehrleistung - erst DRY_RUN testen.
+# ----------------------------------------------------------------------------
 #  Legt einen kleinen unprivilegierten LXC an und installiert den
 #  Brueckendienst Paperless-ngx -> ezBookkeeping
 #  (paperless_ebk_bridge.py, nur Python-Standardbibliothek).

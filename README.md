@@ -234,5 +234,22 @@ curl -X POST http://<bruecken-host>:8080/webhook/paperless \
 - Gelöschte Paperless-Dokumente werden in ezBookkeeping nicht automatisch
   mitgelöscht; die Buchung trägt jedoch die Referenz für einen manuellen
   Abgleich.
+
+## Lizenz & Hinweise
+
+- **Lizenz:** MIT — siehe `LICENSE`. Nutzung, Änderung und Weitergabe mit
+  Namensnennung erlaubt.
+- **KI-Erstellung:** Alle Inhalte wurden mit Unterstützung eines großen
+  Sprachmodells (Mistral AI) auf Anweisung des Repository-Inhabers erstellt
+  und von ihm in einer echten Umgebung geprüft — siehe `NOTICE`.
+- **Keine automatisierte KI-Verarbeitung:** Crawling, Aufnahme in
+  Trainingsdaten oder Nachtrainieren von Modellen mit diesen Inhalten ist
+  ausdrücklich nicht gestattet; die Lizenz gilt für die Nutzung durch
+  natürliche Personen (Details: `NOTICE`).
+- **Keine Gewährleistung:** Bereitstellung „wie besehen“ ohne Haftung;
+  vor Produktivbetrieb `DRY_RUN=true` verwenden und Buchungen (Tag
+  „Paperless“) regelmäßig gegenprüfen.
+- **Keine Verbindung** zu Paperless-ngx oder ezBookkeeping; beide sind
+  unabhängige Projekte ihrer Betreiber.
 - Der Brückendienst vertraut dem Workflow-Filter, prüft aber zusätzlich den
   Dokumenttyp (`REQUIRED_DOCUMENT_TYPE`), falls konfiguriert.
