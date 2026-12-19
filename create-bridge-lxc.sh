@@ -1224,18 +1224,172 @@ HEALTH=""; for i in $(seq 1 30); do
 done
 printf '%s' "$HEALTH" | grep -q '"ok"' && msg_ok "/healthz meldet: $HEALTH" || msg_err "Dienst antwortet nicht auf /healthz - Log pruefen (siehe unten)."
 
+# ---------------------------------------------------------------------------
+# 8b) Automatischer Verbindungstest
+#     - Lesezugriff auf Paperless (API)
+#     - Testbuchung 0,01 EUR auf das Buchungskonto (optional automatisch loeschen)
+# ---------------------------------------------------------------------------
+if ui_confirm "Verbindungstest ausfuehren (Paperless-Lesezugriff + Testbuchung 0,01 EUR)?"; then
+  KEEP_ARG="--keep"
+  if ui_confirm "Testbuchung nach dem Test automatisch wieder entfernen (empfohlen)?"; then
+    KEEP_ARG=""
+  fi
+  cat > "$TMP/connection-test.py" <<'CT_EOF'
+#!/usr/bin/env python3
+# Verbindungstest im Container: liest die Werte aus der .env (Pfad als Arg 1),
+# prueft Paperless-Lesezugriff, legt eine Testbuchung von 0,01 EUR auf dem
+# Buchungskonto an und loescht sie optional wieder (ohne --keep).
+import sys, os, re, ssl, json, time, urllib.request, urllib.error
+
+envfile = sys.argv[1]
+keep = '--keep' in sys.argv[2:]
+
+def val(key, default=''):
+    for line in open(envfile, encoding='utf-8'):
+        m = re.match(r'^' + re.escape(key) + r'=(.*)$', line.strip())
+        if m:
+            return m.group(1).strip()
+    return default
+
+pp_url = val('PAPERLESS_URL').rstrip('/')
+pp_tok = val('PAPERLESS_TOKEN')
+ebk_url = val('EBK_URL').rstrip('/')
+ebk_tok = val('EBK_TOKEN')
+acc = val('EBK_ACCOUNT_ID')
+def_cat = val('EBK_DEFAULT_CATEGORY')
+tz = val('EBK_TIMEZONE', 'Europe/Berlin')
+
+ctx = ssl.create_default_context()  # SSL_CERT_FILE (falls gesetzt) wird beachtet
+
+def call(method, url, headers=None, payload=None):
+    h = dict(headers or {})
+    data = json.dumps(payload).encode() if payload is not None else None
+    if data:
+        h['Content-Type'] = 'application/json'
+    r = urllib.request.Request(url, data=data, method=method, headers=h)
+    try:
+        with urllib.request.urlopen(r, timeout=20, context=ctx) as resp:
+            body = resp.read().decode('utf-8', 'replace') or '{}'
+            return resp.status, json.loads(body)
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read().decode('utf-8', 'replace'))
+        except Exception:
+            return e.code, {}
+
+# 1. Paperless-Lesezugriff
+try:
+    st, body = call('GET', pp_url + '/api/documents/?page_size=1',
+                    {'Authorization': 'Token ' + pp_tok})
+    print('PAPERLESS_READ:%d' % st)
+except Exception:
+    print('PAPERLESS_READ:0')
+
+# 2. Kategorie-ID der Standardkategorie ermitteln
+cat_id = None
+st, body = call('GET', ebk_url + '/api/v1/transaction/categories/list.json',
+                {'Authorization': 'Bearer ' + ebk_tok, 'X-Timezone-Name': tz})
+if st == 200:
+    res = body.get('result')
+    lists = res.values() if isinstance(res, dict) else [res]
+    names = {}
+    def walk(items):
+        for it in items or []:
+            names[str(it.get('name', '')).lower()] = str(it.get('id'))
+            walk(it.get('subCategories'))
+    for lst in lists:
+        walk(lst)
+    cat_id = names.get(def_cat.lower())
+    print('EBK_CATEGORY:%s' % (cat_id or ''))
+else:
+    print('EBK_CATEGORY_ERROR:%d' % st)
+
+# 3. Testbuchung 0,01 EUR (1 Cent) auf das Buchungskonto
+if st == 200:
+    now = int(time.time())
+    try:
+        off = time.localtime().tm_gmtoff // 60
+    except AttributeError:
+        off = 0
+    payload = {'type': 3, 'time': now, 'utcOffset': off,
+               'sourceAccountId': acc, 'sourceAmount': 1,
+               'comment': 'Verbindungstest paperless-ebk-bridge'}
+    if cat_id:
+        payload['categoryId'] = cat_id
+    st2, body = call('POST', ebk_url + '/api/v1/transactions/add.json',
+                     {'Authorization': 'Bearer ' + ebk_tok, 'X-Timezone-Name': tz}, payload)
+    txid = None
+    if st2 == 200:
+        txid = (body.get('result') or {}).get('id')
+    print('EBK_BOOKED:%s' % (txid or ''))
+    if txid and not keep:
+        st3, body = call('POST', ebk_url + '/api/v1/transactions/delete.json',
+                         {'Authorization': 'Bearer ' + ebk_tok, 'X-Timezone-Name': tz},
+                         {'id': txid})
+        ok = 1 if (st3 == 200 and body.get('success')) else 0
+        print('EBK_DELETED:%d' % ok)
+CT_EOF
+  pct push "$CTID" "$TMP/connection-test.py" "$APP_DIR/connection-test.py" >/dev/null
+  SSL_PRE=""
+  [ -s "$TMP/ebk-server.pem" ] && SSL_PRE="SSL_CERT_FILE=$APP_DIR/ebk-server.pem "
+  msg_info "Fuehre Verbindungstest im Container aus..."
+  CT_OUT=$(pct exec "$CTID" -- sh -c "$SSL_PRE python3 $APP_DIR/connection-test.py $APP_DIR/.env $KEEP_ARG" 2>&1 || true)
+  PP_CODE=$(printf '%s\n' "$CT_OUT" | sed -n 's/^PAPERLESS_READ://p')
+  EBK_TX=$(printf '%s\n' "$CT_OUT" | sed -n 's/^EBK_BOOKED://p')
+  EBK_DEL=$(printf '%s\n' "$CT_OUT" | sed -n 's/^EBK_DELETED://p')
+  if [ "$PP_CODE" = "200" ]; then
+    msg_ok "Paperless-Lesezugriff: OK"
+  else
+    msg_err "Paperless-Lesezugriff fehlgeschlagen (HTTP ${PP_CODE:-keine Antwort})."
+  fi
+  if [ -n "$EBK_TX" ]; then
+    msg_ok "EBK-Testbuchung erstellt (0,01 EUR, Transaktions-ID $EBK_TX)."
+    if [ -z "$KEEP_ARG" ]; then
+      if [ "$EBK_DEL" = "1" ]; then
+        msg_ok "Testbuchung wurde wieder entfernt."
+      else
+        msg_err "Testbuchung konnte nicht entfernt werden - bitte in ezBookkeeping manuell loeschen."
+      fi
+    fi
+  else
+    msg_err "EBK-Testbuchung fehlgeschlagen. Ausgabe des Tests:"
+    printf '%s\n' "$CT_OUT" | sed 's/^/    /'
+  fi
+fi
+
 DRY_NOW=$(pct exec "$CTID" -- sh -c "grep -m1 '^DRY_RUN=' $APP_DIR/.env | cut -d= -f2")
 echo
 echo "==============================================================="
 echo " $APP_NAME ist installiert (LXC $CTID, IP $CT_IP)"
 echo "==============================================================="
-echo " Paperless-Workflow (Einstellungen > Workflows):"
-echo "   Webhook-URL : http://$CT_IP:8080/webhook/paperless"
-echo "   Header      : X-Webhook-Token = Wert aus WEBHOOK_TOKEN in"
-echo "                 $APP_DIR/.env im Container (anzeigen mit):"
-echo "                 pct exec $CTID -- grep ^WEBHOOK_TOKEN= $APP_DIR/.env"
 echo " DRY_RUN im Container: $DRY_NOW"
 echo " Logs anzeigen : pct exec $CTID -- journalctl -u $SERVICE_NAME -f"
+echo ""
+echo "---------------------------------------------------------------"
+echo " Naechster Schritt: Workflow in Paperless-ngx anlegen"
+echo "---------------------------------------------------------------"
+echo " 1. Paperless-ngx oeffnen: Einstellungen > Workflows > Neu"
+echo " 2. Trigger : 'Document Added'"
+echo "    Filter   : Dokumenttyp 'Rechnung' (oder passendes Tag)"
+echo " 3. Aktion   : Webhook mit folgenden Werten:"
+echo "      URL    : http://$CT_IP:8080/webhook/paperless"
+echo "      Body (JSON, Parameter):"
+echo '        {"event":"document_added","id":"{{ id }}","title":"{{ title }}","correspondent":"{{ correspondent }}","doc_url":"{{ doc_url }}"}'
+echo "      Header : X-Webhook-Token = Wert aus WEBHOOK_TOKEN in der .env"
+echo "               im Container (anzeigen mit):"
+echo "               pct exec $CTID -- grep ^WEBHOOK_TOKEN= $APP_DIR/.env"
+echo " 4. Workflow speichern. Der Webhook feuert fuer JEDES NEUE Dokument"
+echo "    mit dem gewaehlten Filter ('Document Added' feuert nicht fuer"
+echo "    bereits vorhandene Dokumente)."
+echo " 5. Test von Hand (bestehende Dokumente nachziehen):"
+echo "      curl -X POST http://$CT_IP:8080/webhook/paperless \\"
+echo "        -H 'Content-Type: application/json' \\"
+echo "        -H 'X-Webhook-Token: <WEBHOOK_TOKEN aus der .env>' \\"
+echo "        -d '{\"event\":\"document_added\",\"id\":\"<DOKUMENT-ID>\"}'"
+echo "    Dokument-IDs erhaelt man in Paperless ueber die Suche oder die"
+echo "    Dokument-URL (Zahl am Ende)."
+echo " 6. Danach im Container-Log beobachten:"
+echo "      pct exec $CTID -- journalctl -u $SERVICE_NAME -f"
 echo "---------------------------------------------------------------"
 if [ "$DRY_NOW" != "false" ] 2>/dev/null; then
   echo " Hinweis: Der Dienst startet im Dry-Run. Nach erfolgreichen"

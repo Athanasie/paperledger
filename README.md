@@ -127,6 +127,9 @@ Dienst vollständig automatisch:
 - optionaler Netzwerk-Scan nach Paperless-ngx und ezBookkeeping im lokalen /24
 - Konto-Auswahl (EBK_ACCOUNT_ID) direkt per ezBookkeeping-API
 - Token-Validierung gegen beide APIs schon während der Installation
+- automatischer Verbindungstest nach der Installation: Paperless-Lesezugriff
+  und Testbuchung von 0,01 EUR auf das Buchungskonto (optional wird die
+  Testbuchung sofort wieder entfernt)
 - holt das TLS-Zertifikat der ezBookkeeping-Instanz, prüft den Hostnamen
   gegen das SAN und richtet bei Abweichung automatisch einen
   `/etc/hosts`-Eintrag im Container ein (keine Code-Änderung am Dienst nötig)
