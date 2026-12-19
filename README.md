@@ -219,9 +219,13 @@ small unprivileged Debian 12 LXC and installs everything:
 - headless alternative: `--env-file .env` deploys an existing .env and
   offers a terminal connection test
 
-Download directly from GitHub and run it (only if you download from your own
-**private** copy of this repository: a fine-grained PAT with "Contents:
-Read-only" as the `Authorization` header):
+One-liner on the Proxmox host:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/Athanasie/paperledger/main/paperledger-installer.sh)
+```
+
+Or download and run it step by step:
 
 ```bash
 curl -fsSL -o paperledger-installer.sh https://raw.githubusercontent.com/Athanasie/paperledger/main/paperledger-installer.sh
@@ -229,10 +233,14 @@ bash -n paperledger-installer.sh   # optional: syntax check first
 bash paperledger-installer.sh
 ```
 
-Note: `bash -c "$(curl ...)"` does **not** work — Linux limits a single
-argument to 128 KB and the installer is larger (everything is in one
-file). Use the download above or process substitution:
-`bash <(curl -fsSL <url>)`.
+Note: the well-known `bash -c "$(curl ...)"` form does **not** work here —
+Linux limits a single argument to 128 KB and the installer is larger
+(everything is in one file). Process substitution as above avoids the
+limit.
+
+Only if you download from your own **private** copy of this repository:
+add a fine-grained PAT with "Contents: Read-only" as the `Authorization`
+header to the curl calls above.
 
 ```bash
 bash paperledger-installer.sh                       # web-based setup

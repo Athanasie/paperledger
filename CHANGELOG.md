@@ -10,6 +10,11 @@ and this project adheres to
 
 ### Changed
 
+- README (EN/DE): the installation section now leads with a ready-to-copy
+  one-line install command using process substitution (`bash <(curl ...)`,
+  with the concrete URL). The classic `bash -c "$(curl ...)"` form is
+  explained as non-working for this installer (128 KB single-argument
+  limit); the private-copy PAT note moved to a separate paragraph.
 - Attribution sharpened in README (EN/DE), NOTICE and the GitHub release:
   the entire code and documentation were written by Mistral Vibe (an AI
   coding agent by Mistral AI); the repository owner contributed the ideas,

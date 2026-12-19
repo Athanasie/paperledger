@@ -221,9 +221,13 @@ alles vollständig automatisch:
 - Alternative ohne Oberfläche: `--env-file .env` spielt eine bestehende
   `.env` ein und bietet einen Verbindungstest im Terminal
 
-Direkt von GitHub laden und ausführen (nur wenn Sie von Ihrer eigenen
-**privaten** Kopie dieses Repositories laden: Fine-grained PAT mit
-„Contents: Read-only" als `Authorization`-Header):
+Einzeiler auf dem Proxmox-Host:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/Athanasie/paperledger/main/paperledger-installer.sh)
+```
+
+Oder Schritt für Schritt herunterladen und ausführen:
 
 ```bash
 curl -fsSL -o paperledger-installer.sh https://raw.githubusercontent.com/Athanasie/paperledger/main/paperledger-installer.sh
@@ -231,10 +235,14 @@ bash -n paperledger-installer.sh   # optional: vorher Syntax pruefen
 bash paperledger-installer.sh
 ```
 
-Hinweis: `bash -c "$(curl ...)"` funktioniert **nicht** — Linux begrenzt ein
-einzelnes Argument auf 128 KB, und der Installer ist größer (alles steckt in
-einer Datei). Stattdessen Download wie oben oder Prozess-Substitution:
-`bash <(curl -fsSL <url>)`.
+Hinweis: Die bekannte Form `bash -c "$(curl ...)"` funktioniert hier
+**nicht** — Linux begrenzt ein einzelnes Argument auf 128 KB, und der
+Installer ist größer (alles steckt in einer Datei). Die
+Prozess-Substitution wie oben umgeht das Limit.
+
+Nur wenn Sie von Ihrer eigenen **privaten** Kopie dieses Repositories
+laden: Fine-grained PAT mit „Contents: Read-only" als
+`Authorization`-Header an die obigen curl-Aufrufe anhängen.
 
 ```bash
 bash paperledger-installer.sh                       # Einrichtung per Weboberfläche
