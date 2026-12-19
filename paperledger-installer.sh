@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + ALPHA notice - this project is in early testing
 # ---------------------------------------------------------------------------
-VERSION="0.0.3"
+VERSION="0.0.4"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -560,12 +560,12 @@ advanced_wizard(){
       fi
       ;;
     2)
-      if wiz_password "ROOT PASSWORD" "Set a root password for the container\n(leave blank for automatic login without password)"; then
+      if wiz_password "ROOT PASSWORD" "Set Root Password (needed for console login)\n\nLeave blank for automatic login (no password)"; then
         PW="$WIZ_VALUE"
         if [ -n "$PW" ]; then
           case "$PW" in *" "*) wiz_msg "Password cannot contain spaces."; continue ;; esac
           if [ "${#PW}" -lt 5 ]; then wiz_msg "Password must be at least 5 characters."; continue; fi
-          if ! wiz_password "VERIFY PASSWORD" "Repeat the root password"; then continue; fi
+          if ! wiz_password "VERIFY PASSWORD" "Verify Root Password"; then continue; fi
           if [ "$PW" != "$WIZ_VALUE" ]; then wiz_msg "Passwords do not match."; continue; fi
         fi
         GO=$((GO+1))
@@ -775,7 +775,7 @@ advanced_wizard(){
       local ipv6_desc="auto"
       [ "$IPV6_MODE" = "static" ] && ipv6_desc="$IPV6_ADDR"
       [ "$IPV6_MODE" = "none" ] && ipv6_desc="disabled"
-      local pw_desc="(none - automatic login)"
+      local pw_desc="(none - console autologin as root)"
       [ -n "$PW" ] && pw_desc="(set)"
       local tls_desc="self-signed certificate"
       [ "$TLS_CHOICE" = "2" ] && tls_desc="Proxmox host certificate"
@@ -936,6 +936,51 @@ for i in $(seq 1 60); do
 done
 [ -n "$CT_IP" ] || die "Container did not get an IP address."
 msg_ok "Container IP: $CT_IP"
+
+if [ -z "$PW" ]; then
+  # pct create leaves root locked when no --password is given; enable the
+  # promised console login (username 'root', no password).
+  for i in $(seq 1 5); do
+    if pct exec "$CTID" -- passwd -d root >/dev/null 2>&1; then
+      msg_ok "Root password removed (console: automatic login as root)."
+      break
+    fi
+    sleep 2
+  done
+  # Getty-Autologin: die Konsole zeigt direkt eine Root-Shell, ganz ohne
+  # Nutzer- oder Passworteingabe. Deckt alle Gettys ab, die eine LXC-Konsole
+  # bedienen koennen (getty@tty1, console-getty, serial-getty@*).
+  for svc in getty@tty1.service console-getty.service serial-getty@.service; do
+    name=$(echo "$svc" | tr '@' '_')
+    if [ "$svc" = "getty@tty1.service" ]; then
+      exec_line='ExecStart=-/sbin/agetty --autologin root --noclear %I $TERM'
+    elif [ "$svc" = "console-getty.service" ]; then
+      exec_line='ExecStart=-/sbin/agetty --autologin root --noclear --keep-baud console 115200,38400,9600 $TERM'
+    else
+      exec_line='ExecStart=-/sbin/agetty --autologin root --keep-baud %I 115200,38400,9600 $TERM'
+    fi
+    pct exec "$CTID" -- mkdir -p "/etc/systemd/system/${svc}.d" || true
+    cat > "$TMP/stage/autologin-$name.conf" <<AUTOLOGINEOF
+# PaperLedger: automatic root login on the container console
+[Service]
+ExecStart=
+$exec_line
+Type=idle
+AUTOLOGINEOF
+    pct push "$CTID" "$TMP/stage/autologin-$name.conf" "/etc/systemd/system/${svc}.d/autologin.conf" >/dev/null || die "Upload of the autologin override ($svc) failed."
+  done
+  pct exec "$CTID" -- sh -c 'systemctl daemon-reload && { systemctl try-restart getty@tty1 console-getty 2>/dev/null || true; }' || true
+  msg_ok "Console autologin installed (the console opens a root shell directly)."
+fi
+
+# Login-Verzoegerung: pam_systemd wartet in (unprivilegierten) LXCs beim
+# Login ~25s auf eine systemd-logind-Session. Der Container braucht keine
+# systemd-Sessions - pam_systemd deaktivieren (Zeile wird auskommentiert,
+# bewusst ohne Backslash-Escapes, damit das Muster robust bleibt).
+if pct exec "$CTID" -- grep -Eq '^session[[:space:]][^#]*pam_systemd' /etc/pam.d/common-session 2>/dev/null; then
+  pct exec "$CTID" -- sed -i '/pam_systemd/ s/^session/#session/' /etc/pam.d/common-session
+  msg_ok "Console login delay fixed (pam_systemd disabled, see /etc/pam.d/common-session)."
+fi
 
 msg_info "Installing python3 in the container (waiting for network)..."
 APT_OK=""
@@ -1704,6 +1749,7 @@ Endpoints (JSON, session cookie unless noted):
   POST /api/test           connection test incl. 0.01 EUR test booking
   POST /api/reveal         returns the WEBHOOK_TOKEN from the .env
   POST /api/log            bookings created by paperledger (via EBK tag)
+  POST /api/channel        set the update channel (main|nightly)
   POST /api/finish         completes the setup; the server keeps running
 """
 
@@ -1975,15 +2021,24 @@ def append_to_bundle(pem):
 
 
 def add_hosts_entry(ip, name):
+    """
+    Make 'name' resolve to 'ip' via /etc/hosts.
+    Returns "ok" (already mapped to ip or entry added), "other:<ip>" (the
+    name is already mapped to a DIFFERENT address - nothing changed) or
+    "error" (hosts file not writable).
+    """
     try:
         with open("/etc/hosts", "r", encoding="utf-8") as fh:
-            hosts = fh.read()
-        if name not in hosts:
-            with open("/etc/hosts", "a", encoding="utf-8") as fh:
-                fh.write("%s %s\n" % (ip, name))
-        return True
+            lines = fh.read().splitlines()
+        for line in lines:
+            parts = line.split()
+            if len(parts) >= 2 and name in parts[1:]:
+                return "ok" if parts[0] == ip else "other:%s" % parts[0]
+        with open("/etc/hosts", "a", encoding="utf-8") as fh:
+            fh.write("%s %s\n" % (ip, name))
+        return "ok"
     except OSError:
-        return False
+        return "error"
 
 
 def resolve_tls(url):
@@ -2024,12 +2079,29 @@ def resolve_tls(url):
                 # connect address: resolve host (or use it directly if it is an IP)
                 addr = host if re.match(r"^\d+\.\d+\.\d+\.\d+$", host) else \
                     socket.gethostbyname(host)
-                if add_hosts_entry(addr, chosen):
+                status = add_hosts_entry(addr, chosen)
+                if status == "ok":
                     new_netloc = chosen if p.port is None else "%s:%d" % (chosen, p.port)
                     url = urllib.parse.urlunparse((p.scheme, new_netloc, p.path,
                                                    p.params, p.query, p.fragment))
                     append_to_bundle(pem)
-                    notes.append("URL rewritten to https://%s (hosts entry added)." % chosen)
+                    notes.append(
+                        "Note: you entered an address whose certificate is only "
+                        "valid for '%s'. The URL was therefore rewritten to "
+                        "https://%s; inside this container that name resolves "
+                        "to %s, so the connection still reaches the instance "
+                        "you entered. If you run several instances with the "
+                        "same certificate, use distinct hostnames instead."
+                        % (chosen, chosen, addr))
+                elif status.startswith("other:"):
+                    other = status.split(":", 1)[1]
+                    notes.append(
+                        "Certificate is for '%s', but that name already resolves "
+                        "to %s inside this container (probably another "
+                        "instance). The URL was NOT rewritten; the address is "
+                        "used exactly as entered. Fix: use a dedicated "
+                        "hostname/DNS entry per instance or remove the old "
+                        "entry from /etc/hosts." % (chosen, other))
                 else:
                     notes.append("Could not add the /etc/hosts entry for %s." % chosen)
             else:
@@ -2049,6 +2121,43 @@ def env_read(key):
     except OSError:
         pass
     return ""
+
+
+def env_update(key, value):
+    """Setzt einen einzelnen Schluessel in der .env (anhaengen oder ersetzen)."""
+    try:
+        lines = []
+        if os.path.exists(ENV_PATH):
+            with open(ENV_PATH, "r", encoding="utf-8") as fh:
+                lines = fh.read().splitlines()
+        out, found = [], False
+        for line in lines:
+            if line.startswith(key + "="):
+                out.append("%s=%s" % (key, value))
+                found = True
+            else:
+                out.append(line)
+        if not found:
+            out.append("%s=%s" % (key, value))
+        with open(ENV_PATH, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(out) + "\n")
+        return True
+    except OSError:
+        return False
+
+
+def app_version():
+    """Version from the VERSION file next to this script (written by the
+    installer and refreshed by the update command); '0.0.0' if missing."""
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "VERSION"), "r", encoding="utf-8") as fh:
+            v = fh.read().strip()
+        if re.match(r"^\d+\.\d+\.\d+$", v):
+            return v
+    except OSError:
+        pass
+    return "0.0.0"
 
 
 def env_write(cfg):
@@ -2079,6 +2188,9 @@ def env_write(cfg):
         "# --- behaviour ---",
         "DRY_RUN=%s" % ("true" if cfg["dry_run"] else "false"),
         "AMOUNT_STRICT=%s" % ("true" if cfg["amount_strict"] else "false"),
+        "",
+        "# --- updates ---",
+        "UPDATE_CHANNEL=%s" % (cfg.get("update_channel") or "main"),
     ]
     with open(ENV_PATH, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
@@ -2233,6 +2345,12 @@ def do_check_paperless(url, token):
 
 
 def do_check_ebk(url, token):
+    # Leere URL/Token (Seiten-Reload): gespeicherte Werte aus der .env
+    # verwenden, damit die Dropdowns ohne erneute Eingabe gefuellt werden.
+    if not url:
+        url = env_read("EBK_URL")
+    if not token:
+        token = env_read("EBK_TOKEN")
     if not url:
         return {"ok": False, "error": "URL is required"}
     if not url.startswith("http"):
@@ -2256,13 +2374,19 @@ def do_check_ebk(url, token):
                     "error": "Unreachable: %s" % body.get("error", "")}
         return {"ok": False, "url": url, "notes": notes, "error": "Unexpected HTTP %d" % st}
     accounts = []
+    default_account_id = ""
+    prof = body.get("result") or {}
+    if isinstance(prof, dict) and prof.get("defaultAccountId"):
+        default_account_id = str(prof.get("defaultAccountId"))
     st2, body = call_api("GET", url + "/api/v1/accounts/list.json", auth)
     if st2 == 200:
         for a in body.get("result") or []:
             accounts.append({"id": str(a.get("id")), "name": a.get("name")})
     # categories come grouped by transaction type (1 = income, 2 = expense,
     # 3 = transfer). ezBookkeeping only accepts SUB-categories for bookings,
-    # so only offer those, with their full path to keep duplicates apart.
+    # so only offer those. 'name' is the full path (to keep duplicates apart
+    # in the dropdown), 'bare' is the plain category name - the form the
+    # bridge matches against and that must end up in the .env.
     categories = []
     st3, body = call_api("GET", url + "/api/v1/transaction/categories/list.json", auth)
     if st3 == 200:
@@ -2271,18 +2395,30 @@ def do_check_ebk(url, token):
             def walk(items, prefix):
                 for it in items or []:
                     if isinstance(it, dict):
-                        full = prefix + str(it.get("name", ""))
+                        bare = str(it.get("name", "")).strip()
+                        full = prefix + bare
                         subs = it.get("subCategories") or []
                         if subs:
                             walk(subs, full + " > ")
                         else:
-                            categories.append({"id": str(it.get("id")), "name": full})
+                            categories.append({"id": str(it.get("id")), "name": full,
+                                               "bare": bare})
             walk(res.get("2") or [], "")
     return {"ok": True, "url": url, "notes": notes,
-            "accounts": accounts, "categories": categories}
+            "accounts": accounts, "categories": categories,
+            "default_account_id": default_account_id}
 
 
 def do_save(cfg):
+    # Leere Token-Felder: gespeicherte Werte aus der .env uebernehmen
+    # (Seiten-Reload - Geheimnisse kommen nie zurueck ins Formular).
+    if os.path.exists(ENV_PATH):
+        for key, envkey in (("paperless_token", "PAPERLESS_TOKEN"),
+                            ("ebk_token", "EBK_TOKEN"),
+                            ("webhook_token", "WEBHOOK_TOKEN"),
+                            ("account_id", "EBK_ACCOUNT_ID")):
+            if not cfg.get(key):
+                cfg[key] = env_read(envkey) or ""
     required = ["paperless_url", "paperless_token", "ebk_url", "ebk_token",
                "account_id", "webhook_token"]
     for key in required:
@@ -2298,6 +2434,19 @@ def do_save(cfg):
         cfg["ebk_url"] = "https://" + cfg["ebk_url"]
     cfg["paperless_url"] = cfg["paperless_url"].rstrip("/")
     cfg["ebk_url"] = cfg["ebk_url"].rstrip("/")
+    # TLS wie beim Verbindungstest: Adressen, die das Zertifikat nicht
+    # abdeckt (z.B. IP statt Hostname), auf den Zertifikatsnamen umschreiben
+    # (inkl. /etc/hosts-Eintrag und CA-Bundle), damit der Dienst nie eine
+    # URL bekommt, deren TLS-Pruefung fehlschlaegt.
+    notes = []
+    fixed_url, more = resolve_tls(cfg["paperless_url"])
+    if more:
+        notes.extend(more)
+    cfg["paperless_url"] = fixed_url
+    fixed_url, more = resolve_tls(cfg["ebk_url"])
+    if more:
+        notes.extend(more)
+    cfg["ebk_url"] = fixed_url
     cfg.setdefault("tag_name", "Paperless")
     cfg.setdefault("default_category", "")
     cfg.setdefault("category_map", "[]")
@@ -2306,6 +2455,7 @@ def do_save(cfg):
     cfg.setdefault("ebk_token_expiry", "")
     cfg.setdefault("dry_run", True)
     cfg.setdefault("amount_strict", True)
+    cfg.setdefault("update_channel", "main")
     env_write(cfg)
     if os.path.exists(BUNDLE_PATH):
         override_dir = "/etc/systemd/system/%s.service.d" % BRIDGE_SERVICE
@@ -2327,7 +2477,8 @@ def do_save(cfg):
             time.sleep(1)
     return {"ok": True, "service_started": started, "healthz": healthz,
             "webhook_url": "http://%s:%d/webhook/paperless" % (container_ip(), BRIDGE_PORT),
-            "dry_run": cfg["dry_run"]}
+            "dry_run": cfg["dry_run"], "notes": notes,
+            "paperless_url": cfg["paperless_url"], "ebk_url": cfg["ebk_url"]}
 
 
 def do_test(keep):
@@ -2545,6 +2696,11 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     <div><label id="lblWarn"></label>
       <input type="text" id="warnDays" style="max-width:110px"></div>
   </div>
+  <div class="row">
+    <div><label id="lblChan"></label>
+      <select id="selChan"><option value="main"></option><option value="nightly"></option></select></div>
+  </div>
+  <div class="hint" id="chanHint"></div>
 </div>
 <div id="app"></div>
 </div>
@@ -2555,7 +2711,7 @@ let data = {accounts: [], categories: [], pp: {}, ebk: {}, state: {}, logged: fa
 
 const I18N = {
 de: {
-  alpha: "ALPHA-SOFTWARE (v0.0.1) - NOCH NICHT FERTIG.",
+  alpha: "ALPHA-SOFTWARE (v__PL_VERSION__) - NOCH NICHT FERTIG.",
   alpha_text: "Dieses Projekt befindet sich in der fr\u00fchen Testphase. Die Br\u00fccke kann falsche, fehlende oder doppelte Buchungen erzeugen. Nicht mit echten Buchhaltungsdaten verwenden.",
   subtitle: "Einrichtung (Paperless-ngx &#8594; ezBookkeeping)",
   settings: "Einstellungen",
@@ -2563,6 +2719,10 @@ de: {
   appearance: "Darstellung",
   th_system: "System", th_light: "Hell", th_dark: "Dunkel",
   warn_days: "Token-Ablauf-Warnung ab (Tage)",
+  update_channel: "Update-Kanal",
+  chan_main: "Main (stabile Versionen)",
+  chan_nightly: "Nightly (Test-Versionen)",
+  chan_hint: "Bestimmt, aus welchem Branch der Befehl 'update' im Container die neue Version l\u00e4dt.",
   login_title: "Anmelden",
   email: "E-Mail-Adresse",
   password: "Passwort",
@@ -2592,6 +2752,7 @@ de: {
   tok_none: "Noch kein Ablaufdatum hinterlegt. Tage-Zahl aus EBK eingeben - das Datum wird beim Speichern berechnet.",
   tok_in: "Gespeichertes Token l\u00e4uft ab am {d} (in {n} Tagen).",
   tok_preview: "Wird beim Speichern \u00fcbernommen: l\u00e4uft ab am {d} (in {n} Tagen).",
+  tok_kept: "gespeichert - leer lassen zum Beibehalten",
   tok_expired: "Token ist am {d} abgelaufen - in ezBookkeeping neu generieren und hier neu speichern!",
   ebk_ok: "OK - Token funktioniert, {a} Konten, {c} Kategorien geladen.",
   cat_hint: "ezBookkeeping akzeptiert f\u00fcr Buchungen nur <b>Unterkategorien</b> - die Liste zeigt deshalb nur Ausgabe-Unterkategorien mit vollem Pfad.",
@@ -2600,7 +2761,7 @@ de: {
   acc_lbl: "Konto f\u00fcr Ausgaben (EBK_ACCOUNT_ID)",
   defcat_lbl: "Standardkategorie f\u00fcr nicht zugeordnete Absender",
   catmap_lbl: "CATEGORY_MAP (JSON, Schl\u00fcsselw\u00f6rter &#8594; Kategorie)",
-  catmap_hint: "Schl\u00fcsselw\u00f6rter werden gegen Absender und Titel gepr\u00fcft (Gro\u00df-/Kleinschreibung egal). Kategorienamen m\u00fcssen Unterkategorien in ezBookkeeping sein.",
+  catmap_hint: "Schl\u00fcsselw\u00f6rter werden gegen Absender und Titel gepr\u00fcft (Gro\u00df-/Kleinschreibung egal). Kategorienamen m\u00fcssen Unterkategorien in ezBookkeeping sein - nur der reine Name (z. B. <code>Abonnements</code>), nicht der volle Pfad.",
   tag_lbl: "Tag f\u00fcr automatische Buchungen",
   reqtype_lbl: "Erforderlicher Dokumenttyp (optional)",
   tz_lbl: "Zeitzone",
@@ -2646,7 +2807,7 @@ de: {
   log_test: "Test"
 },
 en: {
-  alpha: "ALPHA SOFTWARE (v0.0.1) - NOT READY FOR USE.",
+  alpha: "ALPHA SOFTWARE (v__PL_VERSION__) - NOT READY FOR USE.",
   alpha_text: "This project is in early testing. The bridge may create wrong, missing or duplicate bookings. Do not use it with real bookkeeping data.",
   subtitle: "setup (Paperless-ngx &#8594; ezBookkeeping)",
   settings: "Settings",
@@ -2654,6 +2815,10 @@ en: {
   appearance: "Appearance",
   th_system: "System", th_light: "Light", th_dark: "Dark",
   warn_days: "Token expiry warning from (days)",
+  update_channel: "Update channel",
+  chan_main: "Main (stable releases)",
+  chan_nightly: "Nightly (test builds)",
+  chan_hint: "Chooses the branch the in-container 'update' command pulls new versions from.",
   login_title: "Log in",
   email: "E-mail address",
   password: "Password",
@@ -2683,6 +2848,7 @@ en: {
   tok_none: "No expiry date stored yet. Enter the number of days from EBK - the date is calculated on save.",
   tok_in: "Stored token expires on {d} (in {n} days).",
   tok_preview: "Will be applied on save: expires on {d} (in {n} days).",
+  tok_kept: "stored - leave empty to keep",
   tok_expired: "Token expired on {d} - regenerate it in ezBookkeeping and save it here again!",
   ebk_ok: "OK - token works, {a} accounts, {c} categories loaded.",
   cat_hint: "ezBookkeeping only accepts <b>sub-categories</b> for bookings - the list therefore only shows expense sub-categories with their full path.",
@@ -2691,7 +2857,7 @@ en: {
   acc_lbl: "Account for expenses (EBK_ACCOUNT_ID)",
   defcat_lbl: "Default category for unmatched senders",
   catmap_lbl: "CATEGORY_MAP (JSON, keywords &#8594; category)",
-  catmap_hint: "Keywords are matched against correspondent and title (case-insensitive). Category names must be sub-categories in ezBookkeeping.",
+  catmap_hint: "Keywords are matched against correspondent and title (case-insensitive). Category names must be sub-categories in ezBookkeeping - the plain name only (e.g. <code>Subscriptions</code>), not the full path.",
   tag_lbl: "Tag for automatic bookings",
   reqtype_lbl: "Required document type (optional)",
   tz_lbl: "Timezone",
@@ -2774,6 +2940,11 @@ function applyI18n(){
   th.options[1].textContent = t("th_light");
   th.options[2].textContent = t("th_dark");
   document.getElementById("lblWarn").textContent = t("warn_days");
+  document.getElementById("lblChan").textContent = t("update_channel");
+  const ch = document.getElementById("selChan");
+  ch.options[0].textContent = t("chan_main");
+  ch.options[1].textContent = t("chan_nightly");
+  document.getElementById("chanHint").textContent = t("chan_hint");
 }
 
 document.getElementById("settingsBtn").onclick = () => {
@@ -2791,6 +2962,13 @@ document.getElementById("warnDays").onchange = function(){
   const v = parseInt(this.value, 10);
   if (!isNaN(v)) localStorage.setItem("pl_warn_days", String(v));
   renderExpiry();
+};
+document.getElementById("selChan").onchange = async function(){
+  // Kanal sofort im Container speichern (nur wenn schon konfiguriert,
+  // sonst uebernimmt ihn die normale Speicherung mit der Konfiguration)
+  if ((data.state || {}).configured){
+    try { await api("/api/channel", {channel: this.value}); } catch (e) { /* Login-Fehler zeigt init() */ }
+  }
 };
 
 function showLogin(errMsg){
@@ -3019,7 +3197,8 @@ async function testPp(){
       (r.notes && r.notes.length ? " " + r.notes.join(" ") : "");
   } else {
     st.className = "status err";
-    st.textContent = r.error || "failed";
+    st.textContent = (r.error || "failed") +
+      (r.notes && r.notes.length ? " " + r.notes.join(" ") : "");
   }
   updateSummary();
 }
@@ -3037,12 +3216,25 @@ async function testEbk(){
     data.categories = r.categories || [];
     fillSelect("acc", data.accounts, t("choose_acc"));
     fillSelect("defcat", data.categories, t("no_cat"));
+    // Vorauswahl: in EBK eingestelltes Standard-Konto, sofern vorhanden
+    if (r.default_account_id){
+      const acc = document.getElementById("acc");
+      if ([...acc.options].some(o => o.value === r.default_account_id))
+        acc.value = r.default_account_id;
+    }
+    // Vorauswahl: 'Verschiedenes > Andere Ausgaben' (EBK-Standard fuer
+    // sonst nicht zugeordnete Ausgaben), sofern vorhanden
+    const defcat = document.getElementById("defcat");
+    const misc = data.categories.find(c =>
+      (c.name || "").trim().toLowerCase() === "verschiedenes > andere ausgaben");
+    if (misc) defcat.value = misc.id;
     st.className = "status ok";
     st.textContent = tf("ebk_ok", {a: data.accounts.length, c: data.categories.length}) +
       (r.notes && r.notes.length ? " " + r.notes.join(" ") : "");
   } else {
     st.className = "status err";
-    st.textContent = r.error || "failed";
+    st.textContent = (r.error || "failed") +
+      (r.notes && r.notes.length ? " " + r.notes.join(" ") : "");
   }
   updateSummary();
 }
@@ -3063,14 +3255,18 @@ function cfg(){
     ebk_token: document.getElementById("ebkTok").value.trim(),
     ebk_token_expiry: expiryDateFromDays(parseInt(document.getElementById("tokExp").value, 10)),
     account_id: document.getElementById("acc").value,
-    default_category: (document.getElementById("defcat").selectedOptions[0] || {}).text || "",
+    // Achtung: die Bridge matcht nackte Unterkategorie-Namen ('bare'),
+    // nicht den vollen Pfad aus der Anzeige
+    default_category: ((data.categories || []).find(c =>
+      String(c.id) === String(document.getElementById("defcat").value)) || {}).bare || "",
     category_map: document.getElementById("catmap").value.trim() || "[]",
     tag_name: document.getElementById("tag").value.trim() || "Paperless",
     required_document_type: document.getElementById("reqtype").value.trim(),
     timezone: document.getElementById("tz").value.trim() || "Europe/Berlin",
     webhook_token: document.getElementById("wtok").value.trim(),
     dry_run: document.getElementById("dry").checked,
-    amount_strict: document.getElementById("strict").checked
+    amount_strict: document.getElementById("strict").checked,
+    update_channel: document.getElementById("selChan").value
   };
 }
 
@@ -3082,7 +3278,8 @@ function updateSummary(){
     "Account ID:    " + c.account_id + "\n" +
     "Dry-Run:       " + (c.dry_run ? "yes" : "no") + "\n" +
     "Token bis:     " + (c.ebk_token_expiry ? c.ebk_token_expiry + " (" + (document.getElementById("tokExp").value || "?") + "d)" : "-") + "\n" +
-    "Webhook token: " + (c.webhook_token ? "(set)" : "(missing)");
+    "Webhook token: " + (c.webhook_token ? "(set)" :
+      ((data.state || {}).configured ? "(kept)" : "(missing)"));
 }
 
 function setWfUrl(u){
@@ -3103,16 +3300,21 @@ async function refreshState(){
 async function save(){
   const st = document.getElementById("saveStatus");
   const c = cfg();
-  if (!c.webhook_token){ st.className = "status err"; st.textContent = t("wtok_missing"); return; }
+  if (!c.webhook_token && !(data.state || {}).configured){
+    st.className = "status err"; st.textContent = t("wtok_missing"); return;
+  }
   st.textContent = t("saving");
   const r = await api("/api/save", c);
   if (r.ok){
     st.className = "status " + (r.healthz ? "ok" : "err");
     st.textContent = (r.service_started ? t("saved_ok") : tf("saved_start_fail", {s: r.service_started})) +
-      (r.healthz ? "" : t("saved_health_fail"));
+      (r.healthz ? "" : t("saved_health_fail")) +
+      (r.notes && r.notes.length ? "\n" + r.notes.join("\n") : "");
     const wf = document.getElementById("wf");
     wf.classList.remove("hidden");
     setWfUrl(r.webhook_url);
+    if (r.ebk_url) document.getElementById("ebkUrl").value = r.ebk_url;
+    if (r.paperless_url) document.getElementById("ppUrl").value = r.paperless_url;
     wf.scrollIntoView({behavior: "smooth"});
     await refreshState();
     renderExpiry();
@@ -3187,7 +3389,64 @@ async function init(){
     data.state = await api("/api/state");
     data.logged = true;
     render();
+    prefillForm();
   } catch (e) { showLogin(""); }
+}
+
+function prefillForm(){
+  // Nach einem Seiten-Reload das Formular aus der gespeicherten
+  // Konfiguration fuellen. Geheimnisse (Tokens) kommen nie zurueck -
+  // ihre Felder zeigen einen Hinweis und leer = gespeicherten Wert behalten.
+  const c = (data.state || {}).config;
+  if (!c) return;
+  if (c.paperless_url) document.getElementById("ppUrl").value = c.paperless_url;
+  if (c.ebk_url) document.getElementById("ebkUrl").value = c.ebk_url;
+  document.getElementById("tag").value = c.tag_name || "Paperless";
+  document.getElementById("reqtype").value = c.required_document_type || "";
+  document.getElementById("tz").value = c.timezone || "Europe/Berlin";
+  document.getElementById("catmap").value = c.category_map || "[]";
+  if (data.state.dry_run !== null && data.state.dry_run !== undefined)
+    document.getElementById("dry").checked = !!data.state.dry_run;
+  if (c.amount_strict !== undefined) document.getElementById("strict").checked = !!c.amount_strict;
+  if (c.update_channel) document.getElementById("selChan").value = c.update_channel;
+  ["ppTok", "ebkTok", "wtok"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.placeholder = t("tok_kept");
+  });
+  loadEbkLists(c);
+}
+
+async function loadEbkLists(c){
+  // Konten/Kategorien still vom Server laden lassen (der nutzt bei leeren
+  // Feldern die gespeicherten Werte aus der .env) und die gespeicherte
+  // Auswahl wiederherstellen. Keine Statusmeldungen - der manuelle
+  // Verbindungstest zeigt Fehler im Detail.
+  try {
+    const r = await api("/api/check/ebk", {url: "", token: ""});
+    if (!r.ok) return;
+    data.accounts = r.accounts || [];
+    data.categories = r.categories || [];
+    fillSelect("acc", data.accounts, t("choose_acc"));
+    fillSelect("defcat", data.categories, t("no_cat"));
+    const acc = document.getElementById("acc");
+    if (c.account_id && [...acc.options].some(o => o.value === c.account_id)) {
+      acc.value = c.account_id;
+    } else if (r.default_account_id && [...acc.options].some(o => o.value === r.default_account_id)) {
+      acc.value = r.default_account_id;
+    }
+    const defcat = document.getElementById("defcat");
+    if (c.default_category) {
+      const cat = data.categories.find(x =>
+        (x.bare || "").toLowerCase() === String(c.default_category).toLowerCase());
+      if (cat) defcat.value = cat.id;
+    } else {
+      const misc = data.categories.find(x =>
+        (x.name || "").trim().toLowerCase() === "verschiedenes > andere ausgaben");
+      if (misc) defcat.value = misc.id;
+    }
+    if (r.url) document.getElementById("ebkUrl").value = r.url;
+    updateSummary();
+  } catch (e) { /* still leer - Verbindungstest zeigt Details */ }
 }
 init();
 </script>
@@ -3234,7 +3493,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/" or self.path.startswith("/index"):
-            body = PAGE.encode("utf-8")
+            body = PAGE.replace("__PL_VERSION__", app_version()).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -3248,11 +3507,29 @@ class Handler(BaseHTTPRequestHandler):
             if not self._authed():
                 self._json(401, {"error": "not logged in"})
                 return
-            self._json(200, {"configured": os.path.exists(ENV_PATH),
+            configured = os.path.exists(ENV_PATH)
+            config = None
+            if configured:
+                # Non-secret values for re-filling the form after a page
+                # reload. Tokens deliberately NOT included.
+                config = {
+                    "paperless_url": env_read("PAPERLESS_URL"),
+                    "ebk_url": env_read("EBK_URL"),
+                    "account_id": env_read("EBK_ACCOUNT_ID"),
+                    "default_category": env_read("EBK_DEFAULT_CATEGORY"),
+                    "category_map": env_read("CATEGORY_MAP") or "[]",
+                    "tag_name": env_read("EBK_TAG_NAME") or "Paperless",
+                    "required_document_type": env_read("REQUIRED_DOCUMENT_TYPE") or "",
+                    "timezone": env_read("EBK_TIMEZONE") or "Europe/Berlin",
+                    "amount_strict": (env_read("AMOUNT_STRICT") or "true").lower() != "false",
+                    "update_channel": env_read("UPDATE_CHANNEL") or "main",
+                }
+            self._json(200, {"configured": configured,
                              "bridge_running": service_active(BRIDGE_SERVICE),
                              "dry_run": (env_read("DRY_RUN") or "true").lower() != "false"
-                                        if os.path.exists(ENV_PATH) else None,
+                                        if configured else None,
                              "token_expiry": token_expiry_info(),
+                             "config": config,
                              "webhook_url": "http://%s:%d/webhook/paperless"
                                             % (container_ip(), BRIDGE_PORT)})
         else:
@@ -3349,6 +3626,18 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, do_test(bool(payload.get("keep"))))
         elif self.path == "/api/reveal":
             self._json(200, {"token": env_read("WEBHOOK_TOKEN")})
+        elif self.path == "/api/channel":
+            # Update-Kanal (main/nightly) ohne komplettes Speichern aendern
+            ch = payload.get("channel", "")
+            if ch not in ("main", "nightly"):
+                self._json(400, {"error": "channel must be 'main' or 'nightly'"})
+            elif not os.path.exists(ENV_PATH):
+                self._json(409, {"error": "not configured yet - saved with the main configuration"})
+            elif env_update("UPDATE_CHANNEL", ch):
+                LOG("Update channel set to '%s'" % ch)
+                self._json(200, {"ok": True, "channel": ch})
+            else:
+                self._json(500, {"error": "could not write the .env"})
         elif self.path == "/api/finish":
             self._json(200, do_finish())
         elif self.path == "/api/log":
@@ -3391,40 +3680,57 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.3' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.4' > "$TMP/stage/VERSION"
 
 
 cat > "$TMP/stage/update" <<'UPDATE_EOF'
 #!/bin/bash
 # paperledger update - run in the container console (or: pct exec <ID> -- update)
-# Downloads the latest paperledger.py, setup_server.py and VERSION from
-# GitHub, backs up the current files, restarts the services and rolls
-# back automatically if anything fails.
+# Pulls from the channel configured on the setup page (UPDATE_CHANNEL in
+# the .env: 'main' or 'nightly'), downloads paperledger.py, setup_server.py,
+# VERSION and the update command itself, verifies their syntax, backs up the
+# previous version, restarts the services and rolls back on failure.
 set -u
 APP_DIR="/opt/paperledger"
-BASE_URL="https://raw.githubusercontent.com/Athanasie/paperledger/main"
+ENV_FILE="$APP_DIR/.env"
 TOKEN_FILE="/root/.paperledger_github_token"
+CHANNEL="$(grep '^UPDATE_CHANNEL=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+case "$CHANNEL" in
+  nightly) ;;
+  *) CHANNEL="main" ;;
+esac
+BASE_URL="https://raw.githubusercontent.com/Athanasie/paperledger/$CHANNEL"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 [ -d "$APP_DIR" ] || { echo "ERROR: $APP_DIR not found - is this the paperledger container?"; exit 1; }
 
-LOCAL_VER="$(cat "$APP_DIR/VERSION" 2>/dev/null || echo unknown)"
-echo "paperledger update - installed version: $LOCAL_VER"
+LOCAL_VER="$(tr -d '\r' < "$APP_DIR/VERSION" 2>/dev/null || echo unknown)"
+echo "paperledger update - channel: $CHANNEL - installed version: $LOCAL_VER"
 PL_GH_TOKEN=""
 [ -f "$TOKEN_FILE" ] && PL_GH_TOKEN="$(cat "$TOKEN_FILE")"
 
 dl() { # $1 = file name in the repository -> $TMP/$1
+  echo "  downloading $1 ..."
   BASE_URL="$BASE_URL" PL_GH_TOKEN="$PL_GH_TOKEN" DEST="$TMP/$1" FILE="$1" \
   python3 - <<'DLPYEOF' || return 1
-import os, sys, urllib.request, urllib.error
+import os, socket, sys, urllib.request, urllib.error
+# IPv4 bevorzugen: ein kaputtes IPv6-Routing laesst urllib auf jeder
+# AAAA-Adresse erst den vollen Timeout verstreichen, bevor IPv4 versucht
+# wird - das war die Ursache fuer minutenlange scheinbare Haenger.
+_orig_getaddrinfo = socket.getaddrinfo
+def _ipv4_first(*a, **k):
+    res = _orig_getaddrinfo(*a, **k)
+    res.sort(key=lambda x: 0 if x[0] == socket.AF_INET else 1)
+    return res
+socket.getaddrinfo = _ipv4_first
 url = os.environ["BASE_URL"] + "/" + os.environ["FILE"]
 req = urllib.request.Request(url)
 tok = os.environ.get("PL_GH_TOKEN", "").strip()
 if tok:
     req.add_header("Authorization", "Bearer " + tok)
 try:
-    with urllib.request.urlopen(req, timeout=30) as r:
+    with urllib.request.urlopen(req, timeout=15) as r:
         open(os.environ["DEST"], "wb").write(r.read())
 except urllib.error.HTTPError as e:
     print("Download of %s failed (HTTP %s)." % (os.environ["FILE"], e.code))
@@ -3446,12 +3752,28 @@ rollback() {
 }
 
 dl VERSION || exit 1
-REMOTE_VER="$(cat "$TMP/VERSION")"
+REMOTE_VER="$(tr -d '\r' < "$TMP/VERSION")"
 if [ "$REMOTE_VER" = "$LOCAL_VER" ]; then
-  echo "Already up to date ($LOCAL_VER)."
+  echo "Already up to date ($LOCAL_VER, channel $CHANNEL)."
   exit 0
 fi
-echo "New version available: $LOCAL_VER -> $REMOTE_VER"
+echo "New version available: $LOCAL_VER -> $REMOTE_VER (channel $CHANNEL)"
+
+# Downgrade-Schutz: 0.0.4a (nightly) sortiert bei GNU sort -V korrekt nach
+# 0.0.4 und vor 0.0.4b; ein Wechsel auf main kann trotzdem gewollt sein und
+# wird deshalb nur nach Rueckfrage ausgefuehrt.
+if [ "$LOCAL_VER" != "unknown" ] && \
+   [ "$REMOTE_VER" != "$(printf '%s\n%s\n' "$LOCAL_VER" "$REMOTE_VER" | sort -V | tail -1)" ]; then
+  echo "WARNING: $REMOTE_VER (channel $CHANNEL) is OLDER than the installed $LOCAL_VER."
+  if [ -t 0 ]; then
+    read -r -p "Downgrade anyway? [y/N] " ANS
+    case "$ANS" in y|Y|yes|YES) ;; *) echo "Aborted - nothing was changed."; exit 0;; esac
+  else
+    echo "Refusing to downgrade without confirmation (run 'update' in the"
+    echo "container console, or switch the update channel on the setup page)."
+    exit 1
+  fi
+fi
 
 for f in paperledger.py setup_server.py; do
   dl "$f" || exit 1
@@ -3461,19 +3783,30 @@ for f in paperledger.py setup_server.py; do
   fi
 done
 
+# update command selbst aktualisieren (falls im Kanal vorhanden); wird erst
+# am Ende - nach erfolgreichem Health-Check - eingebaut, niemals waehrend
+# der eigene Ablauf noch aus der Datei liest.
+NEW_UPDATE=""
+if dl update && bash -n "$TMP/update" 2>/dev/null; then
+  NEW_UPDATE="$TMP/update"
+fi
+
 BAK="$APP_DIR/backup/$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$BAK"
 cp -a "$APP_DIR/paperledger.py" "$APP_DIR/setup_server.py" "$APP_DIR/VERSION" "$BAK/"
 
+echo "  installing ..."
 install -m 0644 "$TMP/paperledger.py" "$APP_DIR/paperledger.py"
 install -m 0644 "$TMP/setup_server.py" "$APP_DIR/setup_server.py"
 install -m 0644 "$TMP/VERSION" "$APP_DIR/VERSION"
 
+echo "  restarting services ..."
 systemctl daemon-reload 2>/dev/null || true
 systemctl restart paperledger || { rollback; echo "ERROR: service restart failed - rolled back to $LOCAL_VER."; exit 1; }
 systemctl restart paperledger-setup 2>/dev/null || true
 
 sleep 2
+echo "  health check ..."
 if python3 - <<'HCPYEOF'
 import sys, urllib.request
 try:
@@ -3484,7 +3817,11 @@ except Exception:
     sys.exit(1)
 HCPYEOF
 then
-  echo "Update complete: $LOCAL_VER -> $REMOTE_VER (bridge health check passed)."
+  if [ -n "$NEW_UPDATE" ]; then
+    install -m 0755 "$NEW_UPDATE" /usr/local/bin/update 2>/dev/null \
+      && echo "  update command refreshed."
+  fi
+  echo "Update complete: $LOCAL_VER -> $REMOTE_VER (channel $CHANNEL, health check passed)."
   echo "Backup of the previous version: $BAK"
 else
   rollback

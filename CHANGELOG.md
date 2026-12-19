@@ -6,7 +6,102 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.0.4] - 2026-12-19
+
+### Added
+
+- Update channel setting on the setup page (Options card): Main
+  (stable releases) or Nightly (test builds). Stored as
+  `UPDATE_CHANNEL` in the .env, written together with the main
+  configuration and also changeable at any time via the dropdown.
+  It selects the branch the in-container `update` command downloads
+  from, so a nightly container stays on nightly.
+- Nightly versioning: nightly builds carry a letter suffix
+  (0.0.4a, 0.0.4b, ...), one letter per push to nightly. A release
+  drops the letter (0.0.4). The version banner, the setup page and
+  the `update` version check understand both formats.
+- `update` now updates itself: it downloads the current `update`
+  script from the repository first, syntax-checks it and installs it
+  only after the update itself ran successfully (including the
+  health check). Previously a refreshed `update` script reached the
+  container only through a full reinstall.
+
+### Fixed
+
+- The `update` command could stall for well over a minute without any
+  output: GitHub was resolved and contacted over IPv6 first, which
+  silently black-holes in some LXC networks. Downloads now prefer
+  IPv4 addresses and use 15-second timeouts; each download prints a
+  progress line instead of a silent pause.
+- Running `update` on a nightly container offered the old main
+  release as an "upgrade" (0.0.4 -> 0.0.3) because the version check
+  always compared against the main branch. The check now reads the
+  configured update channel, and a version older than the installed
+  one is only installed after explicit confirmation in the container
+  console (or refused when not interactive).
+- The `VERSION` file staged into the container contained a literal
+  `\n` (the staging printf escaped the newline twice). The extra
+  backslash was invisible in the console but broke every version
+  comparison, so `update` never recognized the installed version as
+  up to date. The file now contains the plain version and a real
+  newline.
+
+### Fixed
+
+- Bookings without a CATEGORY_MAP match failed with 422: the setup page
+  saved the category's full path ("Verschiedenes > Andere Ausgaben") as
+  the default category, but the bridge matches plain sub-category names
+  ("Andere Ausgaben"). The page now saves the plain name (the dropdown
+  still shows the full path to keep duplicates apart).
+- Console logins in the LXC took ~20-25 seconds before the shell became
+  usable: pam_systemd waits for a systemd-logind session, which fails in
+  unprivileged containers. The installer now disables pam_systemd in
+  /etc/pam.d/common-session (with an explanatory comment) - the bridge
+  container does not use systemd sessions.
+- Installer: leaving the root password blank locked the root account
+  (pct create without --password keeps the template's locked account), so
+  the promised console login did not work at all. Without a password the
+  console now opens a root shell directly - no username, no password.
+  (systemd getty autologin for getty@tty1, console-getty and
+  serial-getty@; a root password set during the wizard still asks for
+  login on the console as usual.)
+- Setup page / saving: the certificate/URL normalization now also runs
+  when saving, not only during the connection test. A saved address that
+  the certificate does not cover (e.g. an IP with a hostname certificate)
+  is rewritten to the certificate's name before the .env is written, so
+  the bridge can no longer end up with a URL whose TLS verification
+  fails. The saved (possibly rewritten) URLs are shown in the form after
+  saving.
+- Setup page / connection test: when the entered address (e.g. an IP) is
+  not covered by the server certificate, the URL was silently rewritten to
+  the certificate's DNS name. If that name already resolved to a
+  different address inside the container (several instances sharing one
+  certificate), the setup could silently talk to the wrong instance.
+  The rewrite now only happens if the name actually resolves back to the
+  entered address; otherwise the address is used exactly as entered and
+  an explicit warning with the remedy is shown.
+
+### Changed
+
+- Setup page: a page reload no longer clears the form. The stored
+  configuration (URLs, account, default category, category map, tag,
+  document type, timezone, dry-run, amount strict) is read back and the
+  form is pre-filled; account and category dropdowns are re-populated
+  silently from ezBookkeeping. Token fields deliberately stay empty -
+  their placeholder notes that leaving them empty keeps the stored value.
+- Setup page: the account dropdown now preselects the default account set
+  in the ezBookkeeping user profile, and the default category preselects
+  "Verschiedenes > Andere Ausgaben" when it exists in the category tree.
+- Installer wizard: the root password dialog follows the community-script
+  wording ("Set Root Password (needed for console login) / Leave blank
+  for automatic login (no password)").
+- The certificate/URL rewrite is now explained in detail in the result
+  of the connection test, and test notes are also shown when the test
+  fails (they were previously only visible on success).
+- The setup page no longer shows a hardcoded version: it is read from
+  the `VERSION` file at request time and injected into the page, so it
+  always matches the installed version (the `update` command refreshes
+  both together).
 
 ## [0.0.3] - 2026-12-19
 
@@ -83,7 +178,7 @@ and this project adheres to
   light/dark/system theme.
 - README (EN/DE), `env.example`, LICENSE, NOTICE, alpha disclaimer.
 
-[Unreleased]: https://github.com/Athanasie/paperledger/compare/v0.0.3...HEAD
+[0.0.4]: https://github.com/Athanasie/paperledger/compare/v0.0.3...v0.0.4
 [0.0.3]: https://github.com/Athanasie/paperledger/compare/v0.0.2...v0.0.3
 [0.0.2]: https://github.com/Athanasie/paperledger/compare/v0.0.1...v0.0.2
 [0.0.1]: https://github.com/Athanasie/paperledger/releases/tag/v0.0.1

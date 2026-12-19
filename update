@@ -1,0 +1,144 @@
+#!/bin/bash
+# paperledger update - run in the container console (or: pct exec <ID> -- update)
+# Pulls from the channel configured on the setup page (UPDATE_CHANNEL in
+# the .env: 'main' or 'nightly'), downloads paperledger.py, setup_server.py,
+# VERSION and the update command itself, verifies their syntax, backs up the
+# previous version, restarts the services and rolls back on failure.
+set -u
+APP_DIR="/opt/paperledger"
+ENV_FILE="$APP_DIR/.env"
+TOKEN_FILE="/root/.paperledger_github_token"
+CHANNEL="$(grep '^UPDATE_CHANNEL=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+case "$CHANNEL" in
+  nightly) ;;
+  *) CHANNEL="main" ;;
+esac
+BASE_URL="https://raw.githubusercontent.com/Athanasie/paperledger/$CHANNEL"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+[ -d "$APP_DIR" ] || { echo "ERROR: $APP_DIR not found - is this the paperledger container?"; exit 1; }
+
+LOCAL_VER="$(tr -d '\r' < "$APP_DIR/VERSION" 2>/dev/null || echo unknown)"
+echo "paperledger update - channel: $CHANNEL - installed version: $LOCAL_VER"
+PL_GH_TOKEN=""
+[ -f "$TOKEN_FILE" ] && PL_GH_TOKEN="$(cat "$TOKEN_FILE")"
+
+dl() { # $1 = file name in the repository -> $TMP/$1
+  echo "  downloading $1 ..."
+  BASE_URL="$BASE_URL" PL_GH_TOKEN="$PL_GH_TOKEN" DEST="$TMP/$1" FILE="$1" \
+  python3 - <<'DLPYEOF' || return 1
+import os, socket, sys, urllib.request, urllib.error
+# IPv4 bevorzugen: ein kaputtes IPv6-Routing laesst urllib auf jeder
+# AAAA-Adresse erst den vollen Timeout verstreichen, bevor IPv4 versucht
+# wird - das war die Ursache fuer minutenlange scheinbare Haenger.
+_orig_getaddrinfo = socket.getaddrinfo
+def _ipv4_first(*a, **k):
+    res = _orig_getaddrinfo(*a, **k)
+    res.sort(key=lambda x: 0 if x[0] == socket.AF_INET else 1)
+    return res
+socket.getaddrinfo = _ipv4_first
+url = os.environ["BASE_URL"] + "/" + os.environ["FILE"]
+req = urllib.request.Request(url)
+tok = os.environ.get("PL_GH_TOKEN", "").strip()
+if tok:
+    req.add_header("Authorization", "Bearer " + tok)
+try:
+    with urllib.request.urlopen(req, timeout=15) as r:
+        open(os.environ["DEST"], "wb").write(r.read())
+except urllib.error.HTTPError as e:
+    print("Download of %s failed (HTTP %s)." % (os.environ["FILE"], e.code))
+    if e.code in (403, 404):
+        print("If the repository is private, store a read-only GitHub token")
+        print("(fine-grained, 'Contents: Read') in /root/.paperledger_github_token")
+    sys.exit(1)
+except Exception as e:
+    print("Download of %s failed: %s" % (os.environ["FILE"], e))
+    sys.exit(1)
+DLPYEOF
+}
+
+rollback() {
+  echo "Rolling back to version $LOCAL_VER ..."
+  cp -a "$BAK/paperledger.py" "$BAK/setup_server.py" "$BAK/VERSION" "$APP_DIR/" 2>/dev/null
+  systemctl restart paperledger 2>/dev/null || true
+  systemctl restart paperledger-setup 2>/dev/null || true
+}
+
+dl VERSION || exit 1
+REMOTE_VER="$(tr -d '\r' < "$TMP/VERSION")"
+if [ "$REMOTE_VER" = "$LOCAL_VER" ]; then
+  echo "Already up to date ($LOCAL_VER, channel $CHANNEL)."
+  exit 0
+fi
+echo "New version available: $LOCAL_VER -> $REMOTE_VER (channel $CHANNEL)"
+
+# Downgrade-Schutz: 0.0.4a (nightly) sortiert bei GNU sort -V korrekt nach
+# 0.0.4 und vor 0.0.4b; ein Wechsel auf main kann trotzdem gewollt sein und
+# wird deshalb nur nach Rueckfrage ausgefuehrt.
+if [ "$LOCAL_VER" != "unknown" ] && \
+   [ "$REMOTE_VER" != "$(printf '%s\n%s\n' "$LOCAL_VER" "$REMOTE_VER" | sort -V | tail -1)" ]; then
+  echo "WARNING: $REMOTE_VER (channel $CHANNEL) is OLDER than the installed $LOCAL_VER."
+  if [ -t 0 ]; then
+    read -r -p "Downgrade anyway? [y/N] " ANS
+    case "$ANS" in y|Y|yes|YES) ;; *) echo "Aborted - nothing was changed."; exit 0;; esac
+  else
+    echo "Refusing to downgrade without confirmation (run 'update' in the"
+    echo "container console, or switch the update channel on the setup page)."
+    exit 1
+  fi
+fi
+
+for f in paperledger.py setup_server.py; do
+  dl "$f" || exit 1
+  if ! python3 -m py_compile "$TMP/$f" 2>/dev/null; then
+    echo "ERROR: downloaded $f failed the syntax check - aborting (nothing was changed)."
+    exit 1
+  fi
+done
+
+# update command selbst aktualisieren (falls im Kanal vorhanden); wird erst
+# am Ende - nach erfolgreichem Health-Check - eingebaut, niemals waehrend
+# der eigene Ablauf noch aus der Datei liest.
+NEW_UPDATE=""
+if dl update && bash -n "$TMP/update" 2>/dev/null; then
+  NEW_UPDATE="$TMP/update"
+fi
+
+BAK="$APP_DIR/backup/$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$BAK"
+cp -a "$APP_DIR/paperledger.py" "$APP_DIR/setup_server.py" "$APP_DIR/VERSION" "$BAK/"
+
+echo "  installing ..."
+install -m 0644 "$TMP/paperledger.py" "$APP_DIR/paperledger.py"
+install -m 0644 "$TMP/setup_server.py" "$APP_DIR/setup_server.py"
+install -m 0644 "$TMP/VERSION" "$APP_DIR/VERSION"
+
+echo "  restarting services ..."
+systemctl daemon-reload 2>/dev/null || true
+systemctl restart paperledger || { rollback; echo "ERROR: service restart failed - rolled back to $LOCAL_VER."; exit 1; }
+systemctl restart paperledger-setup 2>/dev/null || true
+
+sleep 2
+echo "  health check ..."
+if python3 - <<'HCPYEOF'
+import sys, urllib.request
+try:
+    with urllib.request.urlopen("http://127.0.0.1:8080/healthz", timeout=10) as r:
+        r.read()
+    sys.exit(0)
+except Exception:
+    sys.exit(1)
+HCPYEOF
+then
+  if [ -n "$NEW_UPDATE" ]; then
+    install -m 0755 "$NEW_UPDATE" /usr/local/bin/update 2>/dev/null \
+      && echo "  update command refreshed."
+  fi
+  echo "Update complete: $LOCAL_VER -> $REMOTE_VER (channel $CHANNEL, health check passed)."
+  echo "Backup of the previous version: $BAK"
+else
+  rollback
+  echo "ERROR: health check failed after the update - rolled back to $LOCAL_VER."
+  exit 1
+fi
