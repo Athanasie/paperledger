@@ -619,13 +619,19 @@ def do_check_ebk(url, token):
                     "error": "Unreachable: %s" % body.get("error", "")}
         return {"ok": False, "url": url, "notes": notes, "error": "Unexpected HTTP %d" % st}
     accounts = []
+    default_account_id = ""
+    prof = body.get("result") or {}
+    if isinstance(prof, dict) and prof.get("defaultAccountId"):
+        default_account_id = str(prof.get("defaultAccountId"))
     st2, body = call_api("GET", url + "/api/v1/accounts/list.json", auth)
     if st2 == 200:
         for a in body.get("result") or []:
             accounts.append({"id": str(a.get("id")), "name": a.get("name")})
     # categories come grouped by transaction type (1 = income, 2 = expense,
     # 3 = transfer). ezBookkeeping only accepts SUB-categories for bookings,
-    # so only offer those, with their full path to keep duplicates apart.
+    # so only offer those. 'name' is the full path (to keep duplicates apart
+    # in the dropdown), 'bare' is the plain category name - the form the
+    # bridge matches against and that must end up in the .env.
     categories = []
     st3, body = call_api("GET", url + "/api/v1/transaction/categories/list.json", auth)
     if st3 == 200:
@@ -634,15 +640,18 @@ def do_check_ebk(url, token):
             def walk(items, prefix):
                 for it in items or []:
                     if isinstance(it, dict):
-                        full = prefix + str(it.get("name", ""))
+                        bare = str(it.get("name", "")).strip()
+                        full = prefix + bare
                         subs = it.get("subCategories") or []
                         if subs:
                             walk(subs, full + " > ")
                         else:
-                            categories.append({"id": str(it.get("id")), "name": full})
+                            categories.append({"id": str(it.get("id")), "name": full,
+                                               "bare": bare})
             walk(res.get("2") or [], "")
     return {"ok": True, "url": url, "notes": notes,
-            "accounts": accounts, "categories": categories}
+            "accounts": accounts, "categories": categories,
+            "default_account_id": default_account_id}
 
 
 def do_save(cfg):
@@ -977,7 +986,7 @@ de: {
   acc_lbl: "Konto f\u00fcr Ausgaben (EBK_ACCOUNT_ID)",
   defcat_lbl: "Standardkategorie f\u00fcr nicht zugeordnete Absender",
   catmap_lbl: "CATEGORY_MAP (JSON, Schl\u00fcsselw\u00f6rter &#8594; Kategorie)",
-  catmap_hint: "Schl\u00fcsselw\u00f6rter werden gegen Absender und Titel gepr\u00fcft (Gro\u00df-/Kleinschreibung egal). Kategorienamen m\u00fcssen Unterkategorien in ezBookkeeping sein.",
+  catmap_hint: "Schl\u00fcsselw\u00f6rter werden gegen Absender und Titel gepr\u00fcft (Gro\u00df-/Kleinschreibung egal). Kategorienamen m\u00fcssen Unterkategorien in ezBookkeeping sein - nur der reine Name (z. B. <code>Abonnements</code>), nicht der volle Pfad.",
   tag_lbl: "Tag f\u00fcr automatische Buchungen",
   reqtype_lbl: "Erforderlicher Dokumenttyp (optional)",
   tz_lbl: "Zeitzone",
@@ -1068,7 +1077,7 @@ en: {
   acc_lbl: "Account for expenses (EBK_ACCOUNT_ID)",
   defcat_lbl: "Default category for unmatched senders",
   catmap_lbl: "CATEGORY_MAP (JSON, keywords &#8594; category)",
-  catmap_hint: "Keywords are matched against correspondent and title (case-insensitive). Category names must be sub-categories in ezBookkeeping.",
+  catmap_hint: "Keywords are matched against correspondent and title (case-insensitive). Category names must be sub-categories in ezBookkeeping - the plain name only (e.g. <code>Subscriptions</code>), not the full path.",
   tag_lbl: "Tag for automatic bookings",
   reqtype_lbl: "Required document type (optional)",
   tz_lbl: "Timezone",
@@ -1415,6 +1424,18 @@ async function testEbk(){
     data.categories = r.categories || [];
     fillSelect("acc", data.accounts, t("choose_acc"));
     fillSelect("defcat", data.categories, t("no_cat"));
+    // Vorauswahl: in EBK eingestelltes Standard-Konto, sofern vorhanden
+    if (r.default_account_id){
+      const acc = document.getElementById("acc");
+      if ([...acc.options].some(o => o.value === r.default_account_id))
+        acc.value = r.default_account_id;
+    }
+    // Vorauswahl: 'Verschiedenes > Andere Ausgaben' (EBK-Standard fuer
+    // sonst nicht zugeordnete Ausgaben), sofern vorhanden
+    const defcat = document.getElementById("defcat");
+    const misc = data.categories.find(c =>
+      (c.name || "").trim().toLowerCase() === "verschiedenes > andere ausgaben");
+    if (misc) defcat.value = misc.id;
     st.className = "status ok";
     st.textContent = tf("ebk_ok", {a: data.accounts.length, c: data.categories.length}) +
       (r.notes && r.notes.length ? " " + r.notes.join(" ") : "");
@@ -1442,7 +1463,10 @@ function cfg(){
     ebk_token: document.getElementById("ebkTok").value.trim(),
     ebk_token_expiry: expiryDateFromDays(parseInt(document.getElementById("tokExp").value, 10)),
     account_id: document.getElementById("acc").value,
-    default_category: (document.getElementById("defcat").selectedOptions[0] || {}).text || "",
+    // Achtung: die Bridge matcht nackte Unterkategorie-Namen ('bare'),
+    // nicht den vollen Pfad aus der Anzeige
+    default_category: ((data.categories || []).find(c =>
+      String(c.id) === String(document.getElementById("defcat").value)) || {}).bare || "",
     category_map: document.getElementById("catmap").value.trim() || "[]",
     tag_name: document.getElementById("tag").value.trim() || "Paperless",
     required_document_type: document.getElementById("reqtype").value.trim(),

@@ -10,6 +10,11 @@ and this project adheres to
 
 ### Fixed
 
+- Bookings without a CATEGORY_MAP match failed with 422: the setup page
+  saved the category's full path ("Verschiedenes > Andere Ausgaben") as
+  the default category, but the bridge matches plain sub-category names
+  ("Andere Ausgaben"). The page now saves the plain name (the dropdown
+  still shows the full path to keep duplicates apart).
 - Installer: leaving the root password blank locked the root account
   (pct create without --password keeps the template's locked account), so
   the promised console login did not work at all. Without a password the
@@ -35,6 +40,12 @@ and this project adheres to
 
 ### Changed
 
+- Setup page: the account dropdown now preselects the default account set
+  in the ezBookkeeping user profile, and the default category preselects
+  "Verschiedenes > Andere Ausgaben" when it exists in the category tree.
+- Installer wizard: the root password dialog follows the community-script
+  wording ("Set Root Password (needed for console login) / Leave blank
+  for automatic login (no password)").
 - The certificate/URL rewrite is now explained in detail in the result
   of the connection test, and test notes are also shown when the test
   fails (they were previously only visible on success).
