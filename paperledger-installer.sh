@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + ALPHA notice - this project is in early testing
 # ---------------------------------------------------------------------------
-VERSION="0.0.4"
+VERSION="0.0.5"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -3680,7 +3680,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.4' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.5' > "$TMP/stage/VERSION"
 
 
 cat > "$TMP/stage/update" <<'UPDATE_EOF'
@@ -3759,8 +3759,8 @@ if [ "$REMOTE_VER" = "$LOCAL_VER" ]; then
 fi
 echo "New version available: $LOCAL_VER -> $REMOTE_VER (channel $CHANNEL)"
 
-# Downgrade-Schutz: 0.0.4a (nightly) sortiert bei GNU sort -V korrekt nach
-# 0.0.4 und vor 0.0.4b; ein Wechsel auf main kann trotzdem gewollt sein und
+# Downgrade-Schutz: 0.0.5a (nightly) sortiert bei GNU sort -V korrekt nach
+# 0.0.5 und vor 0.0.5b; ein Wechsel auf main kann trotzdem gewollt sein und
 # wird deshalb nur nach Rueckfrage ausgefuehrt.
 if [ "$LOCAL_VER" != "unknown" ] && \
    [ "$REMOTE_VER" != "$(printf '%s\n%s\n' "$LOCAL_VER" "$REMOTE_VER" | sort -V | tail -1)" ]; then

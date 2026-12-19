@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.5] - 2026-12-19
+
+### Changed
+
+- Versionsanpassung / version scheme: nightly builds now count from the
+  current main release - main ships 0.0.5 first, the following nightly
+  builds are 0.0.5a, 0.0.5b, ... The letter suffix always shows that a
+  container runs a nightly build. No functional changes in this release.
+
 ## [0.0.4] - 2026-12-19
 
 ### Added
@@ -178,6 +187,7 @@ and this project adheres to
   light/dark/system theme.
 - README (EN/DE), `env.example`, LICENSE, NOTICE, alpha disclaimer.
 
+[0.0.5]: https://github.com/Athanasie/paperledger/compare/v0.0.4...v0.0.5
 [0.0.4]: https://github.com/Athanasie/paperledger/compare/v0.0.3...v0.0.4
 [0.0.3]: https://github.com/Athanasie/paperledger/compare/v0.0.2...v0.0.3
 [0.0.2]: https://github.com/Athanasie/paperledger/compare/v0.0.1...v0.0.2
