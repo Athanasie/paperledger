@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + ALPHA notice - this project is in early testing
 # ---------------------------------------------------------------------------
-VERSION="0.0.5e"
+VERSION="0.0.5f"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -3938,7 +3938,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.5e' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.5f' > "$TMP/stage/VERSION"
 
 
 cat > "$TMP/stage/update" <<'UPDATE_EOF'
@@ -3970,9 +3970,10 @@ PL_GH_TOKEN=""
 
 dl() { # $1 = file name; $2 = optional base URL; $3 = optional destination
   local base="${2:-$BASE_URL}" dest="${3:-$TMP/$1}"
+  local t0="$(date +%s%N)"
   echo "  downloading $1 ..."
-  BASE_URL="$base" PL_GH_TOKEN="$PL_GH_TOKEN" DEST="$dest" FILE="$1" PL_NOCACHE="$(date +%s%N)" \
-  python3 - <<'DLPYEOF' || return 1
+  if BASE_URL="$base" PL_GH_TOKEN="$PL_GH_TOKEN" DEST="$dest" FILE="$1" PL_NOCACHE="$t0" \
+     python3 - <<'DLPYEOF'
 import os, socket, sys, urllib.request, urllib.error
 # IPv4 bevorzugen: ein kaputtes IPv6-Routing laesst urllib auf jeder
 # AAAA-Adresse erst den vollen Timeout verstreichen, bevor IPv4 versucht
@@ -4006,6 +4007,11 @@ except Exception as e:
     print("Download of %s failed: %s" % (os.environ["FILE"], e))
     sys.exit(1)
 DLPYEOF
+  then
+    awk -v a="$t0" -v b="$(date +%s%N)" -v f="$1" 'BEGIN{printf "  %s ok (%.1fs)\n", f, (b-a)/1000000000}'
+    return 0
+  fi
+  return 1
 }
 
 rollback() {

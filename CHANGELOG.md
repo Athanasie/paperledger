@@ -19,6 +19,10 @@ and this project adheres to
 
 ### Changed
 
+- Update command: each download now prints its duration ("VERSION ok
+  (3.2s)"). Slow DNS resolution, filtered proxies or unreachable IPv6
+  routes become visible in the output instead of showing up as silent
+  pauses - the first step towards diagnosing them.
 - Setup page: the CATEGORY_MAP JSON textarea is gone. Instead the page
   loads all correspondents from Paperless-ngx (new endpoint
   /api/correspondents), lists them in a table and offers a category
