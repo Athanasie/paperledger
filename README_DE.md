@@ -9,8 +9,8 @@
 # Paperledger
 
 Ein kleiner, selbst gehosteter Dienst, der Rechnungen und Belege aus der
-Dokumentenverwaltung automatisch in die Buchhaltung verbucht — aktuell aus Paperless-ngx
-automatisch in ezBookkeeping verbucht. Er läuft vollständig lokal im eigenen
+Dokumentenverwaltung automatisch in die Buchhaltung verbucht — aktuell von
+Paperless-ngx nach ezBookkeeping. Er läuft vollständig lokal im eigenen
 Netzwerk und benötigt weder Cloud-Dienste noch KI-Modelle.
 
 ```
@@ -38,12 +38,20 @@ ezBookkeeping (Ausgangsbuchung mit Tag "Paperless")
 - Alle automatisch erzeugten Buchungen erhalten ein Tag (Standard: "Paperless")
   und einen Kommentar mit Referenz auf das Paperless-Dokument
 
-## Vorbereitung
+## Referenz für die Einrichtung
+
+**Vor der Installation muss nichts vorbereitet werden.** Der LXC-Installer
+fragt nur die Proxmox-Daten ab (CT-ID, Storage, Netzwerk). Alle URLs,
+API-Tokens und Buchungsoptionen werden danach auf der Einrichtungsseite
+(`http://<LXC-IP>:8081`) eingetragen — jeder Wert wird dort live gegen Ihre
+Dienste geprüft, und Hinweise zeigen, wo er zu finden ist. Die drei
+Abschnitte unten sind die Referenz für diese Phase — die Schritte sind erst
+nötig, wenn die Einrichtungsseite die Werte abfragt.
 
 ### 1. ezBookkeeping: API-Token aktivieren und erzeugen
 
-Der API-Token muss manuell erzeugt werden, bevor die Brücke (oder der
-LXC-Installer) konfiguriert wird:
+Der API-Token wird manuell erzeugt; die Einrichtungsseite fragt ihn später
+als `EBK_TOKEN` ab:
 
 1. API-Token-Funktion in der Serverkonfiguration aktivieren und
    ezBookkeeping neu starten – ohne diesen Schritt fehlt die Funktion in
@@ -66,6 +74,10 @@ LXC-Installer) konfiguriert wird:
    Das Token wird später als `PAPERLESS_TOKEN` gesetzt.
 
 ### 3. Workflow in Paperless-ngx anlegen
+
+Dieser Schritt erfolgt nach der Einrichtungsseite: Sie zeigt diese
+Anleitung am Ende noch einmal an — mit der echten Webhook-URL und dem
+tatsächlichen Token Ihrer Installation.
 
 Einstellungen → Workflows → Neuer Workflow:
 
@@ -127,34 +139,41 @@ existieren (Unterkategorien werden einbezogen).
 
 ### Proxmox-LXC (Installer-Skript)
 
-`paperledger-installer.sh` wird auf dem Proxmox-VE-Host als root ausgeführt,
-legt einen kleinen unprivilegierten Debian-12-LXC an und installiert den
-Dienst vollständig automatisch:
+`paperledger-installer.sh` wird auf dem Proxmox-VE-Host als root ausgeführt.
+Es legt einen kleinen unprivilegierten Debian-12-LXC an und installiert
+alles vollständig automatisch:
 
-- alle Werte werden interaktiv abgefragt (URLs, API-Tokens, Konto,
-  Kategorien) oder aus einer fertigen `.env` per `--env-file` übernommen
-- optionaler Netzwerk-Scan nach Paperless-ngx und ezBookkeeping im lokalen /24
-- Konto-Auswahl (EBK_ACCOUNT_ID) direkt per ezBookkeeping-API
-- Token-Validierung gegen beide APIs schon während der Installation
-- automatischer Verbindungstest nach der Installation: Paperless-Lesezugriff
-  und Testbuchung von 0,01 EUR auf das Buchungskonto (optional wird die
-  Testbuchung sofort wieder entfernt)
-- holt das TLS-Zertifikat der ezBookkeeping-Instanz, prüft den Hostnamen
-  gegen das SAN und richtet bei Abweichung automatisch einen
-  `/etc/hosts`-Eintrag im Container ein (keine Code-Änderung am Dienst nötig)
-- installiert den Dienst als systemd-Unit (`paperledger`) und
-  prüft am Ende `/healthz`
+- der Installer fragt nur die LXC-Details ab (ID, Storage, Netzwerk); die
+  gesamte Dienstkonfiguration erfolgt danach auf einer kleinen,
+  token-geschützten Einrichtungsseite unter `http://<LXC-IP>:8081`
+- die Einrichtungsseite (`setup_server.py`, nur Python-Standardbibliothek)
+  führt durch die komplette Konfiguration und zeigt an jedem Feld, wo der
+  Wert zu finden ist:
+  - optionaler /24-Netzwerkscan nach Paperless-ngx und ezBookkeeping
+  - Live-Validierung beider Dienste mit konkreten Fehlermeldungen (falscher
+    Token, serverseitig deaktivierte API-Tokens, falsche URL)
+  - Konto- und Kategorie-Auswahl direkt aus der ezBookkeeping-API
+  - TLS-Behandlung für selbstsignierte Zertifikate (Zertifikatsbundle plus
+    automatischer `/etc/hosts`-Eintrag — keine Code-Änderung am Dienst)
+  - schreibt die .env, startet den Dienst und prüft `/healthz`
+  - Verbindungstest mit einer 0,01-EUR-Testbuchung (automatisch entfernbar)
+  - Schritt-für-Schritt-Anleitung für den Paperless-ngx-Workflow
+- Alternative ohne Oberfläche: `--env-file .env` spielt eine bestehende
+  `.env` ein und bietet einen Verbindungstest im Terminal
 
 ```bash
-bash paperledger-installer.sh                       # interaktiv
-bash paperledger-installer.sh --env-file .env      # fertige .env verwenden
+bash paperledger-installer.sh                       # Einrichtung per Weboberfläche
+bash paperledger-installer.sh --env-file .env      # bestehende .env verwenden
 bash paperledger-installer.sh --env-file .env --state-db state.db
 ```
 
 Geheimnisse landen ausschließlich in `/opt/paperledger/.env` im
-Container (chmod 600); der Installer gibt sie nie aus. Mit `--state-db`
-eine bestehende Idempotenz-Datenbank übernehmen, damit bereits gebuchte
-Dokumente nicht ein zweites Mal gebucht werden.
+Container (chmod 600); weder der Installer noch die Einrichtungsseite geben
+sie in Protokolle aus. Mit `--state-db` eine bestehende
+Idempotenz-Datenbank übernehmen, damit bereits gebuchte Dokumente nicht ein
+zweites Mal gebucht werden. Der Einrichtungsserver lässt sich direkt über
+die Einrichtungsseite deaktivieren und später im Container mit
+`systemctl start paperledger-setup` wieder aktivieren.
 
 ### Direkt
 

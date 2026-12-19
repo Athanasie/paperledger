@@ -37,12 +37,18 @@ ezBookkeeping (expense with tag "Paperless")
 - All automatically created bookings carry a tag (default: "Paperless")
   and a comment referencing the Paperless document
 
-## Preparation
+## Setup reference
+
+**Nothing has to be prepared before the installation.** The LXC installer
+asks only for Proxmox details (CT ID, storage, network). All URLs, API tokens
+and booking options are entered afterwards on the setup web page
+(`http://<LXC-IP>:8081`), which validates each value live against your
+services and shows where to find it. The three steps below are the reference
+for that phase — do them when the setup page asks for the values.
 
 ### 1. ezBookkeeping: activate and create the API token
 
-The API token must be created manually before configuring the bridge (or
-the LXC installer):
+The API token is created manually; the setup page asks for it as `EBK_TOKEN`:
 
 1. Activate the API token function in the server configuration and
    restart ezBookkeeping – without this step the function is missing in
@@ -64,6 +70,9 @@ the LXC installer):
    The token is later used as `PAPERLESS_TOKEN`.
 
 ### 3. Create the workflow in Paperless-ngx
+
+This step comes after the setup page: at the end it shows these instructions
+again, with the actual webhook URL and token of your installation.
 
 Settings → Workflows → New:
 
