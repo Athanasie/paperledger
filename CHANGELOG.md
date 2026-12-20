@@ -64,6 +64,18 @@ and this project adheres to
   channel or when disabled. Updates run with backup and rollback like
   a manual update. The timer ships with fresh installs and installs
   itself on existing containers with the next update run.
+- Mail import, reworked rules: the sender filter is now a blacklist
+  (empty = all senders allowed; addresses or domains) - with many
+  potential invoice senders a whitelist was too much effort. Subject
+  keywords now ALWAYS apply, with sensible default terms preselected
+  (invoice, Rechnung, payment, order, ...). The mode dropdown now has
+  three short options - Auto / mail text only / PDF attachments only -
+  with the details as tooltips, and Auto/PDF show a warning about
+  possible duplicate bookings when Paperless-ngx is configured
+  (same invoice via document AND mailbox).
+- Fixed a crash in the mail import loop ("type object
+  'datetime.time' has no attribute 'sleep'") - the datetime import
+  shadowed the time module.
 
 ### Fixed
 

@@ -70,6 +70,19 @@ und dieses Projekt folgt
   laufen mit Backup und Rollback wie ein manuelles Update. Der Timer
   wird bei Neuinstallationen mitgeliefert und installiert sich auf
   bestehenden Containern beim nächsten Update-Lauf selbst.
+- Mail-Import, Regeln umgebaut: Der Absender-Filter ist jetzt eine
+  Blacklist (leer = alle Absender erlaubt; Adressen oder Domains) -
+  bei vielen potenziellen Rechnungsabsendern wäre eine Whitelist zu
+  aufwendig. Betreff-Keywords werden jetzt IMMER angewendet, mit
+  sinnvollen Standard-Begriffen vorausgewählt (Rechnung, Invoice,
+  Zahlung, Bestellung, ...). Das Modus-Dropdown hat jetzt drei kurze
+  Optionen - Auto / Nur Mailtext / Nur PDF-Anhang - mit den Details
+  als Tooltip, und bei Auto/PDF erscheint bei konfiguriertem
+  Paperless-ngx eine Warnung vor möglichen Doppelbuchungen (dieselbe
+  Rechnung als Dokument UND aus dem Postfach).
+- Absturz in der Mail-Import-Schleife behoben („type object
+  'datetime.time' has no attribute 'sleep'") - der datetime-Import
+  überschattete das time-Modul.
 
 ### Behoben
 

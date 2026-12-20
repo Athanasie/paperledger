@@ -35,7 +35,8 @@ import sqlite3
 import sys
 import threading
 import time
-from datetime import datetime, date, time, timedelta
+from datetime import datetime, date, timedelta
+from datetime import time as dtime
 from email import message_from_bytes
 from email import utils as email_utils
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -450,7 +451,7 @@ def _first_time_in_text(text: str):
     hour, minute = int(match.group(1)), int(match.group(2))
     second = int(match.group(3) or 0)
     try:
-        return time(hour, minute, second)
+        return dtime(hour, minute, second)
     except ValueError:
         return None
 
@@ -860,6 +861,10 @@ def _ini_mail_section() -> dict:
     return {k: v for k, v in cp.items("mail")}
 
 
+DEFAULT_SUBJECTS = ("rechnung", "invoice", "zahlung", "bestellung",
+                    "auftrag", "beleg", "abrechnung", "statement")
+
+
 class MailImportConfig:
     """Regeln und Zugangsdaten des Mail-Imports. Regeln stehen in der
     .env (MAILIMPORT_*), Zugangsdaten in der setup.ini ([mail])."""
@@ -871,13 +876,22 @@ class MailImportConfig:
             self.interval = max(60, int(env("MAILIMPORT_INTERVAL", "300")))
         except ValueError:
             self.interval = 300
-        self.senders = [s.strip().lower() for s in env("MAILIMPORT_SENDERS", "").split(",") if s.strip()]
-        self.subjects = [s.strip().lower() for s in env("MAILIMPORT_SUBJECTS", "").split(",") if s.strip()]
+        # Blacklist statt Whitelist: viele Absender koennen Rechnungen
+        # senden - ignoriert werden nur explizit genannte (Adresse oder
+        # Domain). Leere Blacklist = alle Absender sind erlaubt.
+        self.blocked = [s.strip().lower() for s in env("MAILIMPORT_BLOCKED", "").split(",") if s.strip()]
+        # Betreff-Keywords werden IMMER angewendet; ohne eigene Eintraege
+        # greifen die Standard-Begriffe rund um Rechnungen.
+        subjects_raw = env("MAILIMPORT_SUBJECTS", "").strip()
+        self.subjects = [k.strip().lower() for k in subjects_raw.split(",") if k.strip()]
+        if not self.subjects:
+            self.subjects = list(DEFAULT_SUBJECTS)
         self.unseen_only = env("MAILIMPORT_UNSEEN_ONLY", "true").strip().lower() not in ("0", "false", "no", "off")
-        # Modus: auto = PDF-Anhang -> Paperless-Upload (OCR/Workflow bucht),
-        #        sonst Mailtext-Direktbuchung; text = nur Mailtext buchen.
+        # Modus: auto = PDF-Anhang -> Paperless-Upload (OCR/Workflow
+        #        buchtet), sonst Mailtext; text = nur Mailtext;
+        #        pdf = nur PDF-Anhaenge (Mails ohne PDF werden ignoriert).
         self.mode = (env("MAILIMPORT_MODE", "auto").strip().lower() or "auto")
-        if self.mode not in ("auto", "text"):
+        if self.mode not in ("auto", "text", "pdf"):
             self.mode = "auto"
         try:
             self.since_days = max(1, int(env("MAILIMPORT_SINCE_DAYS", "7")))
@@ -896,28 +910,19 @@ class MailImportConfig:
         self.ready = bool(self.imap_host and self.imap_user and self.imap_pass)
 
     def matches(self, from_addr: str, subject: str) -> bool:
-        """Absender-Whitelist (Adressen ODER Domains) UND Betreff-Keywords.
-        Ohne Absender-Whitelist wird NICHT gebucht (Sicherheitsregel)."""
+        """Blacklist (Adressen oder Domains; leer = alle erlaubt) UND
+        Betreff-Keywords (immer angewendet, Standard-Begriffe als
+        Voreinstellung)."""
         addr = (from_addr or "").strip().lower()
         domain = addr.rsplit("@", 1)[-1] if "@" in addr else ""
-        if not self.senders:
-            return False
-        ok = False
-        for s in self.senders:
-            if "@" in s:
-                if s == addr:
-                    ok = True
-                    break
-            elif s == domain:
-                ok = True
-                break
-        if not ok:
-            return False
-        if self.subjects:
-            subj = (subject or "").lower()
-            if not any(s in subj for s in self.subjects):
+        for b in self.blocked:
+            if "@" in b:
+                if b == addr:
+                    return False
+            elif b == domain:
                 return False
-        return True
+        subj = (subject or "").lower()
+        return any(k in subj for k in self.subjects)
 
 
 def mail_body_text(msg) -> str:
@@ -1054,8 +1059,9 @@ def process_mail(cfg: Config, state: State, ebk, msg, dry=None, mode="auto") -> 
     if not dry and state.mail_already_booked(message_id):
         return {"status": "duplicate", "subject": subject, "from": from_addr}
     # Phase 2: PDF-Anhang -> Paperless (OCR + Workflow uebernehmen die
-    # Buchung). Pro Message-ID genau EIN Weg.
-    if mode == "auto":
+    # Buchung). Pro Message-ID genau EIN Weg; Modus 'pdf' verlangt
+    # einen Anhang und ueberspringt Mails ohne PDF.
+    if mode in ("auto", "pdf"):
         pdf = mail_pdf_attachment(msg)
         if pdf:
             filename, pdf_bytes = pdf
@@ -1073,6 +1079,9 @@ def process_mail(cfg: Config, state: State, ebk, msg, dry=None, mode="auto") -> 
                      subject, from_addr, filename)
             return {"status": "uploaded", "subject": subject,
                     "from": from_addr, "filename": filename}
+        if mode == "pdf":
+            return {"status": "skipped", "subject": subject,
+                    "from": from_addr, "reason": "no_pdf"}
     text = mail_body_text(msg)
     amount_cents = extract_amount_cents(text, strict=cfg.strict_amount)
     invoice_date, invoice_time = extract_invoice_datetime(text)
@@ -1350,25 +1359,34 @@ def selftest() -> int:
     check("Konto Fallback (unbekannt -> Standardkonto)",
           cfg.match_account_id("Unbekannt X"), "")
 
-    # Mail-Import: Regeln, Textkoerper, Dedup
-    os.environ["MAILIMPORT_SENDERS"] = "stadtwerke-musterstadt.de, shop@example.com"
-    os.environ["MAILIMPORT_SUBJECTS"] = "rechnung, invoice"
+    # Mail-Import: Blacklist-Regeln, Textkoerper, Dedup
+    os.environ["MAILIMPORT_BLOCKED"] = "newsletter.de, spam@example.com"
+    os.environ["MAILIMPORT_SUBJECTS"] = "rechnung, bestellung"
     mc = MailImportConfig()
-    check("Mail-Regel: Domain passt",
-          mc.matches("kunde@stadtwerke-musterstadt.de", "Ihre Rechnung"), True)
-    check("Mail-Regel: Absender nicht in Whitelist",
-          mc.matches("x@fremd.de", "Ihre Rechnung"), False)
+    check("Mail-Regel: Absender erlaubt + Keyword",
+          mc.matches("kunde@stadtwerke.de", "Ihre Rechnung"), True)
+    check("Mail-Regel: Domain auf der Blacklist",
+          mc.matches("x@newsletter.de", "Ihre Rechnung"), False)
+    check("Mail-Regel: volle Adresse auf der Blacklist",
+          mc.matches("spam@example.com", "Ihre Rechnung"), False)
     check("Mail-Regel: Betreff ohne Keyword",
-          mc.matches("shop@example.com", "Newsletter"), False)
-    check("Mail-Regel: Volle Adresse + Keyword",
-          mc.matches("shop@example.com", "Invoice #42"), True)
+          mc.matches("kunde@stadtwerke.de", "Newsletter"), False)
+    check("Mail-Regel: eigenes Keyword (Bestellung)",
+          mc.matches("shop@example.com", "Ihre Bestellung #42"), True)
     os.environ["MAILIMPORT_SUBJECTS"] = ""
-    check("Mail-Regel: leere Betreff-Filter = alle",
-          MailImportConfig().matches("shop@example.com", "Newsletter"), True)
-    os.environ.pop("MAILIMPORT_SENDERS", None)
+    mc2 = MailImportConfig()
+    check("Mail-Regel: Standard-Keywords greifen (leere Liste)",
+          mc2.matches("shop@example.com", "Rechnung"), True)
+    check("Mail-Regel: Standard-Keywords greifen nicht (Newsletter)",
+          mc2.matches("shop@example.com", "Newsletter"), False)
+    os.environ.pop("MAILIMPORT_BLOCKED", None)
     os.environ.pop("MAILIMPORT_SUBJECTS", None)
-    check("Mail-Regel: ohne Whitelist wird NICHT gebucht (Sicherheit)",
-          MailImportConfig().matches("shop@example.com", "Rechnung"), False)
+    check("Mail-Modus: Standard auto", MailImportConfig().mode, "auto")
+    os.environ["MAILIMPORT_MODE"] = "pdf"
+    check("Mail-Modus: pdf", MailImportConfig().mode, "pdf")
+    os.environ["MAILIMPORT_MODE"] = "unsinn"
+    check("Mail-Modus: ungueltig -> auto", MailImportConfig().mode, "auto")
+    os.environ.pop("MAILIMPORT_MODE", None)
 
     sample_mail = (b"From: Rechnung <rechnung@stadtwerke-musterstadt.de>\r\n"
                    b"To: ich@example.com\r\n"
@@ -1405,12 +1423,12 @@ def selftest() -> int:
     check("Mail: PDF-Anhang erkannt",
           bool(att) and att[0] == "rg.pdf" and att[1].startswith(b"%PDF"), True)
     check("Mail: kein PDF-Anhang -> None", mail_pdf_attachment(msg) is None, True)
-    check("Mail-Modus: Standard auto", MailImportConfig().mode, "auto")
-    os.environ["MAILIMPORT_MODE"] = "text"
-    check("Mail-Modus: text", MailImportConfig().mode, "text")
-    os.environ["MAILIMPORT_MODE"] = "unsinn"
-    check("Mail-Modus: ungueltig -> auto", MailImportConfig().mode, "auto")
-    os.environ.pop("MAILIMPORT_MODE", None)
+    check("Mail: PDF-Modus ohne Anhang -> skipped",
+          process_mail(cfg, None, None, msg, dry=True,
+                       mode="pdf").get("reason"), "no_pdf")
+    check("Mail: PDF-Modus mit Anhang -> Upload-Ankuendigung",
+          process_mail(cfg, None, None, pmsg, dry=True,
+                       mode="pdf").get("status"), "would_upload")
 
     # Rechnungsnummer + Betragsschranke + Doppelungs-/Statistik-Abfragen
     check("Rechnungsnummer (deutsch)",

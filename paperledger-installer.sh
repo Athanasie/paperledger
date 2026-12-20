@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.9f"
+VERSION="0.0.9g"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -1038,7 +1038,8 @@ import sqlite3
 import sys
 import threading
 import time
-from datetime import datetime, date, time, timedelta
+from datetime import datetime, date, timedelta
+from datetime import time as dtime
 from email import message_from_bytes
 from email import utils as email_utils
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1453,7 +1454,7 @@ def _first_time_in_text(text: str):
     hour, minute = int(match.group(1)), int(match.group(2))
     second = int(match.group(3) or 0)
     try:
-        return time(hour, minute, second)
+        return dtime(hour, minute, second)
     except ValueError:
         return None
 
@@ -1863,6 +1864,10 @@ def _ini_mail_section() -> dict:
     return {k: v for k, v in cp.items("mail")}
 
 
+DEFAULT_SUBJECTS = ("rechnung", "invoice", "zahlung", "bestellung",
+                    "auftrag", "beleg", "abrechnung", "statement")
+
+
 class MailImportConfig:
     """Regeln und Zugangsdaten des Mail-Imports. Regeln stehen in der
     .env (MAILIMPORT_*), Zugangsdaten in der setup.ini ([mail])."""
@@ -1874,13 +1879,22 @@ class MailImportConfig:
             self.interval = max(60, int(env("MAILIMPORT_INTERVAL", "300")))
         except ValueError:
             self.interval = 300
-        self.senders = [s.strip().lower() for s in env("MAILIMPORT_SENDERS", "").split(",") if s.strip()]
-        self.subjects = [s.strip().lower() for s in env("MAILIMPORT_SUBJECTS", "").split(",") if s.strip()]
+        # Blacklist statt Whitelist: viele Absender koennen Rechnungen
+        # senden - ignoriert werden nur explizit genannte (Adresse oder
+        # Domain). Leere Blacklist = alle Absender sind erlaubt.
+        self.blocked = [s.strip().lower() for s in env("MAILIMPORT_BLOCKED", "").split(",") if s.strip()]
+        # Betreff-Keywords werden IMMER angewendet; ohne eigene Eintraege
+        # greifen die Standard-Begriffe rund um Rechnungen.
+        subjects_raw = env("MAILIMPORT_SUBJECTS", "").strip()
+        self.subjects = [k.strip().lower() for k in subjects_raw.split(",") if k.strip()]
+        if not self.subjects:
+            self.subjects = list(DEFAULT_SUBJECTS)
         self.unseen_only = env("MAILIMPORT_UNSEEN_ONLY", "true").strip().lower() not in ("0", "false", "no", "off")
-        # Modus: auto = PDF-Anhang -> Paperless-Upload (OCR/Workflow bucht),
-        #        sonst Mailtext-Direktbuchung; text = nur Mailtext buchen.
+        # Modus: auto = PDF-Anhang -> Paperless-Upload (OCR/Workflow
+        #        buchtet), sonst Mailtext; text = nur Mailtext;
+        #        pdf = nur PDF-Anhaenge (Mails ohne PDF werden ignoriert).
         self.mode = (env("MAILIMPORT_MODE", "auto").strip().lower() or "auto")
-        if self.mode not in ("auto", "text"):
+        if self.mode not in ("auto", "text", "pdf"):
             self.mode = "auto"
         try:
             self.since_days = max(1, int(env("MAILIMPORT_SINCE_DAYS", "7")))
@@ -1899,28 +1913,19 @@ class MailImportConfig:
         self.ready = bool(self.imap_host and self.imap_user and self.imap_pass)
 
     def matches(self, from_addr: str, subject: str) -> bool:
-        """Absender-Whitelist (Adressen ODER Domains) UND Betreff-Keywords.
-        Ohne Absender-Whitelist wird NICHT gebucht (Sicherheitsregel)."""
+        """Blacklist (Adressen oder Domains; leer = alle erlaubt) UND
+        Betreff-Keywords (immer angewendet, Standard-Begriffe als
+        Voreinstellung)."""
         addr = (from_addr or "").strip().lower()
         domain = addr.rsplit("@", 1)[-1] if "@" in addr else ""
-        if not self.senders:
-            return False
-        ok = False
-        for s in self.senders:
-            if "@" in s:
-                if s == addr:
-                    ok = True
-                    break
-            elif s == domain:
-                ok = True
-                break
-        if not ok:
-            return False
-        if self.subjects:
-            subj = (subject or "").lower()
-            if not any(s in subj for s in self.subjects):
+        for b in self.blocked:
+            if "@" in b:
+                if b == addr:
+                    return False
+            elif b == domain:
                 return False
-        return True
+        subj = (subject or "").lower()
+        return any(k in subj for k in self.subjects)
 
 
 def mail_body_text(msg) -> str:
@@ -2057,8 +2062,9 @@ def process_mail(cfg: Config, state: State, ebk, msg, dry=None, mode="auto") -> 
     if not dry and state.mail_already_booked(message_id):
         return {"status": "duplicate", "subject": subject, "from": from_addr}
     # Phase 2: PDF-Anhang -> Paperless (OCR + Workflow uebernehmen die
-    # Buchung). Pro Message-ID genau EIN Weg.
-    if mode == "auto":
+    # Buchung). Pro Message-ID genau EIN Weg; Modus 'pdf' verlangt
+    # einen Anhang und ueberspringt Mails ohne PDF.
+    if mode in ("auto", "pdf"):
         pdf = mail_pdf_attachment(msg)
         if pdf:
             filename, pdf_bytes = pdf
@@ -2076,6 +2082,9 @@ def process_mail(cfg: Config, state: State, ebk, msg, dry=None, mode="auto") -> 
                      subject, from_addr, filename)
             return {"status": "uploaded", "subject": subject,
                     "from": from_addr, "filename": filename}
+        if mode == "pdf":
+            return {"status": "skipped", "subject": subject,
+                    "from": from_addr, "reason": "no_pdf"}
     text = mail_body_text(msg)
     amount_cents = extract_amount_cents(text, strict=cfg.strict_amount)
     invoice_date, invoice_time = extract_invoice_datetime(text)
@@ -2353,25 +2362,34 @@ def selftest() -> int:
     check("Konto Fallback (unbekannt -> Standardkonto)",
           cfg.match_account_id("Unbekannt X"), "")
 
-    # Mail-Import: Regeln, Textkoerper, Dedup
-    os.environ["MAILIMPORT_SENDERS"] = "stadtwerke-musterstadt.de, shop@example.com"
-    os.environ["MAILIMPORT_SUBJECTS"] = "rechnung, invoice"
+    # Mail-Import: Blacklist-Regeln, Textkoerper, Dedup
+    os.environ["MAILIMPORT_BLOCKED"] = "newsletter.de, spam@example.com"
+    os.environ["MAILIMPORT_SUBJECTS"] = "rechnung, bestellung"
     mc = MailImportConfig()
-    check("Mail-Regel: Domain passt",
-          mc.matches("kunde@stadtwerke-musterstadt.de", "Ihre Rechnung"), True)
-    check("Mail-Regel: Absender nicht in Whitelist",
-          mc.matches("x@fremd.de", "Ihre Rechnung"), False)
+    check("Mail-Regel: Absender erlaubt + Keyword",
+          mc.matches("kunde@stadtwerke.de", "Ihre Rechnung"), True)
+    check("Mail-Regel: Domain auf der Blacklist",
+          mc.matches("x@newsletter.de", "Ihre Rechnung"), False)
+    check("Mail-Regel: volle Adresse auf der Blacklist",
+          mc.matches("spam@example.com", "Ihre Rechnung"), False)
     check("Mail-Regel: Betreff ohne Keyword",
-          mc.matches("shop@example.com", "Newsletter"), False)
-    check("Mail-Regel: Volle Adresse + Keyword",
-          mc.matches("shop@example.com", "Invoice #42"), True)
+          mc.matches("kunde@stadtwerke.de", "Newsletter"), False)
+    check("Mail-Regel: eigenes Keyword (Bestellung)",
+          mc.matches("shop@example.com", "Ihre Bestellung #42"), True)
     os.environ["MAILIMPORT_SUBJECTS"] = ""
-    check("Mail-Regel: leere Betreff-Filter = alle",
-          MailImportConfig().matches("shop@example.com", "Newsletter"), True)
-    os.environ.pop("MAILIMPORT_SENDERS", None)
+    mc2 = MailImportConfig()
+    check("Mail-Regel: Standard-Keywords greifen (leere Liste)",
+          mc2.matches("shop@example.com", "Rechnung"), True)
+    check("Mail-Regel: Standard-Keywords greifen nicht (Newsletter)",
+          mc2.matches("shop@example.com", "Newsletter"), False)
+    os.environ.pop("MAILIMPORT_BLOCKED", None)
     os.environ.pop("MAILIMPORT_SUBJECTS", None)
-    check("Mail-Regel: ohne Whitelist wird NICHT gebucht (Sicherheit)",
-          MailImportConfig().matches("shop@example.com", "Rechnung"), False)
+    check("Mail-Modus: Standard auto", MailImportConfig().mode, "auto")
+    os.environ["MAILIMPORT_MODE"] = "pdf"
+    check("Mail-Modus: pdf", MailImportConfig().mode, "pdf")
+    os.environ["MAILIMPORT_MODE"] = "unsinn"
+    check("Mail-Modus: ungueltig -> auto", MailImportConfig().mode, "auto")
+    os.environ.pop("MAILIMPORT_MODE", None)
 
     sample_mail = (b"From: Rechnung <rechnung@stadtwerke-musterstadt.de>\r\n"
                    b"To: ich@example.com\r\n"
@@ -2408,12 +2426,12 @@ def selftest() -> int:
     check("Mail: PDF-Anhang erkannt",
           bool(att) and att[0] == "rg.pdf" and att[1].startswith(b"%PDF"), True)
     check("Mail: kein PDF-Anhang -> None", mail_pdf_attachment(msg) is None, True)
-    check("Mail-Modus: Standard auto", MailImportConfig().mode, "auto")
-    os.environ["MAILIMPORT_MODE"] = "text"
-    check("Mail-Modus: text", MailImportConfig().mode, "text")
-    os.environ["MAILIMPORT_MODE"] = "unsinn"
-    check("Mail-Modus: ungueltig -> auto", MailImportConfig().mode, "auto")
-    os.environ.pop("MAILIMPORT_MODE", None)
+    check("Mail: PDF-Modus ohne Anhang -> skipped",
+          process_mail(cfg, None, None, msg, dry=True,
+                       mode="pdf").get("reason"), "no_pdf")
+    check("Mail: PDF-Modus mit Anhang -> Upload-Ankuendigung",
+          process_mail(cfg, None, None, pmsg, dry=True,
+                       mode="pdf").get("status"), "would_upload")
 
     # Rechnungsnummer + Betragsschranke + Doppelungs-/Statistik-Abfragen
     check("Rechnungsnummer (deutsch)",
@@ -3883,6 +3901,17 @@ def do_mailtest(recipient):
 
 # ---- Mail-Import (Phase 1: Mailtext-Direktbuchung) ----
 
+def paperledger_defaults():
+    """Standard-Betreff-Keywords des Mail-Imports (aus paperledger.py,
+    damit beide Dateien dieselbe Liste nutzen)."""
+    try:
+        import paperledger as pl
+        return pl.DEFAULT_SUBJECTS
+    except ImportError:
+        return ("rechnung", "invoice", "zahlung", "bestellung",
+                "auftrag", "beleg", "abrechnung", "statement")
+
+
 def mailimport_rules():
     """Aktuelle Mail-Import-Regeln aus der .env + Postfach-Status."""
     mc = mail_config()
@@ -3894,15 +3923,19 @@ def mailimport_rules():
         since_days = int(env_read("MAILIMPORT_SINCE_DAYS") or 7)
     except ValueError:
         since_days = 7
+    subjects = [k.strip().lower() for k in (env_read("MAILIMPORT_SUBJECTS") or "").split(",")
+                if k.strip()]
+    if not subjects:
+        subjects = list(paperledger_defaults())
     return {
         "enabled": (env_read("MAILIMPORT_ENABLED") or "").lower() in ("1", "true", "yes", "on"),
         "interval": interval,
-        "senders": env_read("MAILIMPORT_SENDERS") or "",
-        "subjects": env_read("MAILIMPORT_SUBJECTS") or "",
+        "blocked": env_read("MAILIMPORT_BLOCKED") or "",
+        "subjects": ", ".join(subjects),
         "unseen_only": (env_read("MAILIMPORT_UNSEEN_ONLY") or "true").lower()
                        not in ("0", "false", "no", "off"),
         "mode": (env_read("MAILIMPORT_MODE") or "auto").strip().lower()
-                if (env_read("MAILIMPORT_MODE") or "auto").strip().lower() in ("auto", "text")
+                if (env_read("MAILIMPORT_MODE") or "auto").strip().lower() in ("auto", "text", "pdf")
                 else "auto",
         "since_days": since_days,
         "imap_ready": bool(mc.get("imap_host") and
@@ -3923,17 +3956,17 @@ def do_mailimport_save(cfg):
         since_days = max(1, int(cfg.get("since_days") or 7))
     except (TypeError, ValueError):
         return {"ok": False, "error": "since_days must be a number (min 1)"}
-    senders = ", ".join(s.strip() for s in str(cfg.get("senders") or "").split(",")
+    blocked = ", ".join(s.strip() for s in str(cfg.get("blocked") or "").split(",")
                         if s.strip())
-    subjects = ", ".join(s.strip() for s in str(cfg.get("subjects") or "").split(",")
-                        if s.strip())
+    subjects = ", ".join(k.strip() for k in str(cfg.get("subjects") or "").split(",")
+                        if k.strip())
     mode = str(cfg.get("mode") or "auto").strip().lower()
-    if mode not in ("auto", "text"):
-        return {"ok": False, "error": "mode must be 'auto' or 'text'"}
+    if mode not in ("auto", "text", "pdf"):
+        return {"ok": False, "error": "mode must be 'auto', 'text' or 'pdf'"}
     updates = (
         ("MAILIMPORT_ENABLED", "true" if cfg.get("enabled") else "false"),
         ("MAILIMPORT_INTERVAL", str(interval)),
-        ("MAILIMPORT_SENDERS", senders),
+        ("MAILIMPORT_BLOCKED", blocked),
         ("MAILIMPORT_SUBJECTS", subjects),
         ("MAILIMPORT_UNSEEN_ONLY",
          "true" if cfg.get("unseen_only", True) else "false"),
@@ -4905,7 +4938,8 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <div><label id="miSinceLbl"></label><input type="text" id="miSince" style="max-width:110px"></div>
     </div>
     <label id="miModeLbl"></label>
-    <select id="miMode"><option value="auto" id="miModeAuto"></option><option value="text" id="miModeText"></option></select>
+    <select id="miMode"><option value="auto" id="miModeAuto" title=""></option><option value="text" id="miModeText" title=""></option><option value="pdf" id="miModePdf" title=""></option></select>
+    <div class="hint hidden" id="miDblWarn"></div>
     <label id="miSendersLbl"></label>
     <textarea id="miSenders" rows="2"></textarea>
     <label id="miSubjectsLbl"></label>
@@ -5214,17 +5248,22 @@ de: {
   perm_log: "Protokoll",
   perm_mailimport: "Mail-Import",
   mi_nav: "Mail-Import",
-  mi_hint: "Der Brückendienst prüft das Postfach im Intervall auf neue Mails von freigegebenen Absendern und bucht Betrag und Datum aus dem <b>Mailtext</b> direkt in ezBookkeeping (Kategorie und Konto je Absender wie üblich, Dry-Run gilt auch hier). PDF-Anhänge werden aktuell noch nicht ausgewertet - das folgt in Phase 2 über Paperless-ngx. Sicherheitsregel: Ohne Absender-Whitelist wird nichts gebucht.",
+  mi_hint: "Der Brückendienst prüft das Postfach im Intervall auf neue Rechnungsmails und bucht Betrag und Datum aus dem <b>Mailtext</b> direkt in ezBookkeeping (Kategorie und Konto je Absender, Dry-Run gilt auch hier). PDF-Anhänge werden je nach Modus nach Paperless-ngx hochgeladen. <b>Blacklist</b> und <b>Betreff-Keywords</b> schraenken ein, was verarbeitet wird - Keywords greifen immer, mit Standard-Begriffen als Voreinstellung.",
   mi_enabled: "Mail-Import aktivieren",
   mi_interval: "Prüf-Intervall in Sekunden (min. 60)",
   mi_mode: "Verarbeitung von PDF-Anhängen",
-  mi_mode_auto: "Auto: PDF-Anhang wird nach Paperless-ngx hochgeladen (OCR + Workflow buechten); Mails ohne PDF werden aus dem Mailtext gebucht",
-  mi_mode_text: "Nur Mailtext buchen - PDF-Anhänge ignorieren",
+  mi_mode_auto: "Auto",
+  mi_mode_auto_tip: "PDF-Anhang wird nach Paperless-ngx hochgeladen (OCR + Workflow buchen); Mails ohne PDF werden aus dem Mailtext gebucht",
+  mi_mode_text: "Nur Mailtext",
+  mi_mode_text_tip: "Immer aus dem Mailtext buchen - PDF-Anhänge werden ignoriert",
+  mi_mode_pdf: "Nur PDF-Anhang",
+  mi_mode_pdf_tip: "Nur Mails mit PDF-Anhang werden nach Paperless-ngx hochgeladen; Mails ohne Anhang werden übersprungen",
+  mi_dbl_warn: "Achtung, mögliche Doppelbuchungen: Läuft Paperless-ngx parallel, kann dieselbe Rechnung als Dokument UND aus dem Postfach verarbeitet werden. Der Doppelungs-Hinweis (identischer Betrag innerhalb von 3 Tagen) erscheint dann in Protokoll und Buchungskommentar.",
   mi_r_uploaded: "PDF '{f}' nach Paperless-ngx hochgeladen - der Workflow übernimmt die Buchung",
   mi_r_wouldupload: "würde PDF '{f}' nach Paperless-ngx hochladen",
   mi_since: "Abruf: Mails der letzten X Tage",
-  mi_senders: "Absender-Whitelist (Komma-getrennt: ganze Adressen oder Domains, z. B. stadtwerke.de, shop@example.com)",
-  mi_subjects: "Betreff-Keywords (optional, Komma-getrennt; leer = alle Mails der Whitelist)",
+  mi_senders: "Blacklist - ignorierte Absender (Komma-getrennt: ganze Adressen oder Domains, z. B. newsletter.de, no-reply@shop.de; leer = alle Absender erlaubt)",
+  mi_subjects: "Betreff-Keywords (werden IMMER angewendet; Komma-getrennt, leer = Standard-Begriffe: Rechnung, Invoice, Zahlung, Bestellung ...)",
   mi_unseen: "Nur ungelesene Mails berücksichtigen",
   mi_save: "Speichern",
   mi_saved: "Gespeichert - der Brückendienst wurde neu gestartet.",
@@ -5466,8 +5505,13 @@ en: {
   mi_enabled: "Enable the mail import",
   mi_interval: "Check interval in seconds (min. 60)",
   mi_mode: "How to handle PDF attachments",
-  mi_mode_auto: "Auto: PDF attachment is uploaded to Paperless-ngx (OCR + workflow do the booking); mails without PDF are booked from the mail text",
-  mi_mode_text: "Book the mail text only - ignore PDF attachments",
+  mi_mode_auto: "Auto",
+  mi_mode_auto_tip: "PDF attachments are uploaded to Paperless-ngx (OCR + workflow do the booking); mails without PDF are booked from the mail text",
+  mi_mode_text: "Mail text only",
+  mi_mode_text_tip: "Always book from the mail text - PDF attachments are ignored",
+  mi_mode_pdf: "PDF attachments only",
+  mi_mode_pdf_tip: "Only mails with a PDF attachment are uploaded to Paperless-ngx; mails without an attachment are skipped",
+  mi_dbl_warn: "Watch out for possible duplicate bookings: with Paperless-ngx running in parallel, the same invoice can be processed as a document AND from the mailbox. The duplicate hint (identical amount within 3 days) then appears in the log and the booking comment.",
   mi_r_uploaded: "PDF '{f}' uploaded to Paperless-ngx - the workflow takes over the booking",
   mi_r_wouldupload: "would upload PDF '{f}' to Paperless-ngx",
   mi_since: "Fetch: mails of the last X days",
@@ -5603,7 +5647,12 @@ function applyI18n(){
   document.getElementById("miSinceLbl").textContent = t("mi_since");
   document.getElementById("miModeLbl").textContent = t("mi_mode");
   document.getElementById("miModeAuto").textContent = t("mi_mode_auto");
+  document.getElementById("miModeAuto").title = t("mi_mode_auto_tip");
   document.getElementById("miModeText").textContent = t("mi_mode_text");
+  document.getElementById("miModeText").title = t("mi_mode_text_tip");
+  document.getElementById("miModePdf").textContent = t("mi_mode_pdf");
+  document.getElementById("miModePdf").title = t("mi_mode_pdf_tip");
+  document.getElementById("miDblWarn").textContent = t("mi_dbl_warn");
   document.getElementById("miSendersLbl").textContent = t("mi_senders");
   document.getElementById("miSubjectsLbl").textContent = t("mi_subjects");
   document.getElementById("miUnseenLbl").textContent = t("mi_unseen");
@@ -5681,6 +5730,15 @@ async function testMail(){
   } finally { b.disabled = false; }
 }
 
+function updDblWarn(mode){
+  // Warnung zu moeglichen Doppelbuchungen: nur bei Auto/PDF UND
+  // konfiguriertem Paperless-ngx anzeigen
+  const w = document.getElementById("miDblWarn");
+  if (!w) return;
+  const pp = ((data.state || {}).config || {}).paperless_url;
+  const show = (mode === "auto" || mode === "pdf") && !!pp;
+  w.classList.toggle("hidden", !show);
+}
 async function loadMailImport(){
   const st = document.getElementById("miStatus");
   st.className = "status"; st.textContent = "";
@@ -5690,10 +5748,13 @@ async function loadMailImport(){
   document.getElementById("miEnabled").checked = !!r.enabled;
   document.getElementById("miInterval").value = r.interval || 300;
   document.getElementById("miSince").value = r.since_days || 7;
-  document.getElementById("miSenders").value = r.senders || "";
+  document.getElementById("miSenders").value = r.blocked || "";
+  updDblWarn(r.mode);
   document.getElementById("miSubjects").value = r.subjects || "";
   document.getElementById("miUnseen").checked = r.unseen_only !== false;
-  document.getElementById("miMode").value = (r.mode === "text") ? "text" : "auto";
+  const miSel = document.getElementById("miMode");
+  miSel.value = ["auto", "text", "pdf"].indexOf(r.mode) >= 0 ? r.mode : "auto";
+  miSel.onchange = function(){ updDblWarn(this.value); };
   if (!r.imap_ready){
     st.className = "status warn";
     st.textContent = t("mi_notready");
@@ -5712,7 +5773,7 @@ async function saveMailImport(){
       enabled: document.getElementById("miEnabled").checked,
       interval: parseInt(document.getElementById("miInterval").value, 10) || 300,
       since_days: parseInt(document.getElementById("miSince").value, 10) || 7,
-      senders: document.getElementById("miSenders").value.trim(),
+      blocked: document.getElementById("miSenders").value.trim(),
       subjects: document.getElementById("miSubjects").value.trim(),
       unseen_only: document.getElementById("miUnseen").checked,
       mode: document.getElementById("miMode").value});
@@ -7629,7 +7690,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.9f' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.9g' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

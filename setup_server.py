@@ -1383,6 +1383,17 @@ def do_mailtest(recipient):
 
 # ---- Mail-Import (Phase 1: Mailtext-Direktbuchung) ----
 
+def paperledger_defaults():
+    """Standard-Betreff-Keywords des Mail-Imports (aus paperledger.py,
+    damit beide Dateien dieselbe Liste nutzen)."""
+    try:
+        import paperledger as pl
+        return pl.DEFAULT_SUBJECTS
+    except ImportError:
+        return ("rechnung", "invoice", "zahlung", "bestellung",
+                "auftrag", "beleg", "abrechnung", "statement")
+
+
 def mailimport_rules():
     """Aktuelle Mail-Import-Regeln aus der .env + Postfach-Status."""
     mc = mail_config()
@@ -1394,15 +1405,19 @@ def mailimport_rules():
         since_days = int(env_read("MAILIMPORT_SINCE_DAYS") or 7)
     except ValueError:
         since_days = 7
+    subjects = [k.strip().lower() for k in (env_read("MAILIMPORT_SUBJECTS") or "").split(",")
+                if k.strip()]
+    if not subjects:
+        subjects = list(paperledger_defaults())
     return {
         "enabled": (env_read("MAILIMPORT_ENABLED") or "").lower() in ("1", "true", "yes", "on"),
         "interval": interval,
-        "senders": env_read("MAILIMPORT_SENDERS") or "",
-        "subjects": env_read("MAILIMPORT_SUBJECTS") or "",
+        "blocked": env_read("MAILIMPORT_BLOCKED") or "",
+        "subjects": ", ".join(subjects),
         "unseen_only": (env_read("MAILIMPORT_UNSEEN_ONLY") or "true").lower()
                        not in ("0", "false", "no", "off"),
         "mode": (env_read("MAILIMPORT_MODE") or "auto").strip().lower()
-                if (env_read("MAILIMPORT_MODE") or "auto").strip().lower() in ("auto", "text")
+                if (env_read("MAILIMPORT_MODE") or "auto").strip().lower() in ("auto", "text", "pdf")
                 else "auto",
         "since_days": since_days,
         "imap_ready": bool(mc.get("imap_host") and
@@ -1423,17 +1438,17 @@ def do_mailimport_save(cfg):
         since_days = max(1, int(cfg.get("since_days") or 7))
     except (TypeError, ValueError):
         return {"ok": False, "error": "since_days must be a number (min 1)"}
-    senders = ", ".join(s.strip() for s in str(cfg.get("senders") or "").split(",")
+    blocked = ", ".join(s.strip() for s in str(cfg.get("blocked") or "").split(",")
                         if s.strip())
-    subjects = ", ".join(s.strip() for s in str(cfg.get("subjects") or "").split(",")
-                        if s.strip())
+    subjects = ", ".join(k.strip() for k in str(cfg.get("subjects") or "").split(",")
+                        if k.strip())
     mode = str(cfg.get("mode") or "auto").strip().lower()
-    if mode not in ("auto", "text"):
-        return {"ok": False, "error": "mode must be 'auto' or 'text'"}
+    if mode not in ("auto", "text", "pdf"):
+        return {"ok": False, "error": "mode must be 'auto', 'text' or 'pdf'"}
     updates = (
         ("MAILIMPORT_ENABLED", "true" if cfg.get("enabled") else "false"),
         ("MAILIMPORT_INTERVAL", str(interval)),
-        ("MAILIMPORT_SENDERS", senders),
+        ("MAILIMPORT_BLOCKED", blocked),
         ("MAILIMPORT_SUBJECTS", subjects),
         ("MAILIMPORT_UNSEEN_ONLY",
          "true" if cfg.get("unseen_only", True) else "false"),
@@ -2405,7 +2420,8 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <div><label id="miSinceLbl"></label><input type="text" id="miSince" style="max-width:110px"></div>
     </div>
     <label id="miModeLbl"></label>
-    <select id="miMode"><option value="auto" id="miModeAuto"></option><option value="text" id="miModeText"></option></select>
+    <select id="miMode"><option value="auto" id="miModeAuto" title=""></option><option value="text" id="miModeText" title=""></option><option value="pdf" id="miModePdf" title=""></option></select>
+    <div class="hint hidden" id="miDblWarn"></div>
     <label id="miSendersLbl"></label>
     <textarea id="miSenders" rows="2"></textarea>
     <label id="miSubjectsLbl"></label>
@@ -2714,17 +2730,22 @@ de: {
   perm_log: "Protokoll",
   perm_mailimport: "Mail-Import",
   mi_nav: "Mail-Import",
-  mi_hint: "Der Brückendienst prüft das Postfach im Intervall auf neue Mails von freigegebenen Absendern und bucht Betrag und Datum aus dem <b>Mailtext</b> direkt in ezBookkeeping (Kategorie und Konto je Absender wie üblich, Dry-Run gilt auch hier). PDF-Anhänge werden aktuell noch nicht ausgewertet - das folgt in Phase 2 über Paperless-ngx. Sicherheitsregel: Ohne Absender-Whitelist wird nichts gebucht.",
+  mi_hint: "Der Brückendienst prüft das Postfach im Intervall auf neue Rechnungsmails und bucht Betrag und Datum aus dem <b>Mailtext</b> direkt in ezBookkeeping (Kategorie und Konto je Absender, Dry-Run gilt auch hier). PDF-Anhänge werden je nach Modus nach Paperless-ngx hochgeladen. <b>Blacklist</b> und <b>Betreff-Keywords</b> schraenken ein, was verarbeitet wird - Keywords greifen immer, mit Standard-Begriffen als Voreinstellung.",
   mi_enabled: "Mail-Import aktivieren",
   mi_interval: "Prüf-Intervall in Sekunden (min. 60)",
   mi_mode: "Verarbeitung von PDF-Anhängen",
-  mi_mode_auto: "Auto: PDF-Anhang wird nach Paperless-ngx hochgeladen (OCR + Workflow buechten); Mails ohne PDF werden aus dem Mailtext gebucht",
-  mi_mode_text: "Nur Mailtext buchen - PDF-Anhänge ignorieren",
+  mi_mode_auto: "Auto",
+  mi_mode_auto_tip: "PDF-Anhang wird nach Paperless-ngx hochgeladen (OCR + Workflow buchen); Mails ohne PDF werden aus dem Mailtext gebucht",
+  mi_mode_text: "Nur Mailtext",
+  mi_mode_text_tip: "Immer aus dem Mailtext buchen - PDF-Anhänge werden ignoriert",
+  mi_mode_pdf: "Nur PDF-Anhang",
+  mi_mode_pdf_tip: "Nur Mails mit PDF-Anhang werden nach Paperless-ngx hochgeladen; Mails ohne Anhang werden übersprungen",
+  mi_dbl_warn: "Achtung, mögliche Doppelbuchungen: Läuft Paperless-ngx parallel, kann dieselbe Rechnung als Dokument UND aus dem Postfach verarbeitet werden. Der Doppelungs-Hinweis (identischer Betrag innerhalb von 3 Tagen) erscheint dann in Protokoll und Buchungskommentar.",
   mi_r_uploaded: "PDF '{f}' nach Paperless-ngx hochgeladen - der Workflow übernimmt die Buchung",
   mi_r_wouldupload: "würde PDF '{f}' nach Paperless-ngx hochladen",
   mi_since: "Abruf: Mails der letzten X Tage",
-  mi_senders: "Absender-Whitelist (Komma-getrennt: ganze Adressen oder Domains, z. B. stadtwerke.de, shop@example.com)",
-  mi_subjects: "Betreff-Keywords (optional, Komma-getrennt; leer = alle Mails der Whitelist)",
+  mi_senders: "Blacklist - ignorierte Absender (Komma-getrennt: ganze Adressen oder Domains, z. B. newsletter.de, no-reply@shop.de; leer = alle Absender erlaubt)",
+  mi_subjects: "Betreff-Keywords (werden IMMER angewendet; Komma-getrennt, leer = Standard-Begriffe: Rechnung, Invoice, Zahlung, Bestellung ...)",
   mi_unseen: "Nur ungelesene Mails berücksichtigen",
   mi_save: "Speichern",
   mi_saved: "Gespeichert - der Brückendienst wurde neu gestartet.",
@@ -2966,8 +2987,13 @@ en: {
   mi_enabled: "Enable the mail import",
   mi_interval: "Check interval in seconds (min. 60)",
   mi_mode: "How to handle PDF attachments",
-  mi_mode_auto: "Auto: PDF attachment is uploaded to Paperless-ngx (OCR + workflow do the booking); mails without PDF are booked from the mail text",
-  mi_mode_text: "Book the mail text only - ignore PDF attachments",
+  mi_mode_auto: "Auto",
+  mi_mode_auto_tip: "PDF attachments are uploaded to Paperless-ngx (OCR + workflow do the booking); mails without PDF are booked from the mail text",
+  mi_mode_text: "Mail text only",
+  mi_mode_text_tip: "Always book from the mail text - PDF attachments are ignored",
+  mi_mode_pdf: "PDF attachments only",
+  mi_mode_pdf_tip: "Only mails with a PDF attachment are uploaded to Paperless-ngx; mails without an attachment are skipped",
+  mi_dbl_warn: "Watch out for possible duplicate bookings: with Paperless-ngx running in parallel, the same invoice can be processed as a document AND from the mailbox. The duplicate hint (identical amount within 3 days) then appears in the log and the booking comment.",
   mi_r_uploaded: "PDF '{f}' uploaded to Paperless-ngx - the workflow takes over the booking",
   mi_r_wouldupload: "would upload PDF '{f}' to Paperless-ngx",
   mi_since: "Fetch: mails of the last X days",
@@ -3103,7 +3129,12 @@ function applyI18n(){
   document.getElementById("miSinceLbl").textContent = t("mi_since");
   document.getElementById("miModeLbl").textContent = t("mi_mode");
   document.getElementById("miModeAuto").textContent = t("mi_mode_auto");
+  document.getElementById("miModeAuto").title = t("mi_mode_auto_tip");
   document.getElementById("miModeText").textContent = t("mi_mode_text");
+  document.getElementById("miModeText").title = t("mi_mode_text_tip");
+  document.getElementById("miModePdf").textContent = t("mi_mode_pdf");
+  document.getElementById("miModePdf").title = t("mi_mode_pdf_tip");
+  document.getElementById("miDblWarn").textContent = t("mi_dbl_warn");
   document.getElementById("miSendersLbl").textContent = t("mi_senders");
   document.getElementById("miSubjectsLbl").textContent = t("mi_subjects");
   document.getElementById("miUnseenLbl").textContent = t("mi_unseen");
@@ -3181,6 +3212,15 @@ async function testMail(){
   } finally { b.disabled = false; }
 }
 
+function updDblWarn(mode){
+  // Warnung zu moeglichen Doppelbuchungen: nur bei Auto/PDF UND
+  // konfiguriertem Paperless-ngx anzeigen
+  const w = document.getElementById("miDblWarn");
+  if (!w) return;
+  const pp = ((data.state || {}).config || {}).paperless_url;
+  const show = (mode === "auto" || mode === "pdf") && !!pp;
+  w.classList.toggle("hidden", !show);
+}
 async function loadMailImport(){
   const st = document.getElementById("miStatus");
   st.className = "status"; st.textContent = "";
@@ -3190,10 +3230,13 @@ async function loadMailImport(){
   document.getElementById("miEnabled").checked = !!r.enabled;
   document.getElementById("miInterval").value = r.interval || 300;
   document.getElementById("miSince").value = r.since_days || 7;
-  document.getElementById("miSenders").value = r.senders || "";
+  document.getElementById("miSenders").value = r.blocked || "";
+  updDblWarn(r.mode);
   document.getElementById("miSubjects").value = r.subjects || "";
   document.getElementById("miUnseen").checked = r.unseen_only !== false;
-  document.getElementById("miMode").value = (r.mode === "text") ? "text" : "auto";
+  const miSel = document.getElementById("miMode");
+  miSel.value = ["auto", "text", "pdf"].indexOf(r.mode) >= 0 ? r.mode : "auto";
+  miSel.onchange = function(){ updDblWarn(this.value); };
   if (!r.imap_ready){
     st.className = "status warn";
     st.textContent = t("mi_notready");
@@ -3212,7 +3255,7 @@ async function saveMailImport(){
       enabled: document.getElementById("miEnabled").checked,
       interval: parseInt(document.getElementById("miInterval").value, 10) || 300,
       since_days: parseInt(document.getElementById("miSince").value, 10) || 7,
-      senders: document.getElementById("miSenders").value.trim(),
+      blocked: document.getElementById("miSenders").value.trim(),
       subjects: document.getElementById("miSubjects").value.trim(),
       unseen_only: document.getElementById("miUnseen").checked,
       mode: document.getElementById("miMode").value});
