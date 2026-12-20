@@ -10,6 +10,13 @@ and this project adheres to
 
 ### Added
 
+- Automatic page reload after backup restore and updates: a restore
+  replaces .env, accounts and history, so the page reloads itself
+  afterwards (all forms show the restored state instead of stale
+  values). Page-driven updates already reloaded on completion; an
+  open tab now also notices automatic updates - a slow background
+  check (every 60 s) shows the update popup and reloads the page when
+  the installed version changes.
 - Time input without fiddling: the auto-update time accepts 1500,
   15.00 and 9,30 as well and normalizes them to HH:MM itself -
   invalid values (24:00 and the like) are still rejected.

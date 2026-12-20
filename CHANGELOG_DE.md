@@ -12,6 +12,14 @@ und dieses Projekt folgt
 
 ### Hinzugefügt
 
+- Automatisches Neuladen der Seite nach Backup-Wiederherstellung und
+  Updates: Ein Restore ersetzt .env, Accounts und Verlauf - die Seite
+  lädt sich danach selbst neu (alle Formulare zeigen den
+  wiederhergestellten Stand statt veralteter Werte). Die aus der Seite
+  angestoßenen Updates luden schon bei Abschluss neu; nun bemerkt auch
+  ein offen stehender Tab automatische Updates - eine langsame
+  Hintergrund-Prüfung (alle 60 s) blendet das Update-PopUp ein und
+  lädt die Seite neu, sobald sich die installierte Version ändert.
 - Uhrzeit-Eingabe ohne Fummeln: Die Auto-Update-Zeit akzeptiert auch
   1500, 15.00 und 9,30 und normalisiert selbst auf HH:MM - ungültige
   Werte (24:00 und ähnliches) werden weiterhin abgewiesen.

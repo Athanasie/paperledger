@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.9q"
+VERSION="0.0.9r"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -7918,6 +7918,9 @@ window.buRestore = async (name) => {
     st.className = "status ok";
     st.textContent = tf("bu_restored", {n: r.restored});
     await refreshState();
+    // Das Wiederherstellen ersetzt .env/Accounts/Verlauf - die Seite
+    // laedt sich neu, damit alle Formulare den Stand zeigen
+    setTimeout(() => { location.reload(); }, 1500);
   }
 };
 
@@ -7940,6 +7943,9 @@ async function buRestoreLast(){
     st.className = "status ok";
     st.textContent = tf("bu_restored", {n: r.restored});
     await refreshState();
+    // Das Wiederherstellen ersetzt .env/Accounts/Verlauf - die Seite
+    // laedt sich neu, damit alle Formulare den Stand zeigen
+    setTimeout(() => { location.reload(); }, 1500);
   }
 }
 
@@ -8116,6 +8122,29 @@ async function loadEbkLists(c){
     updateSummary();
   } catch (e) { /* still leer - Verbindungstest zeigt Details */ }
 }
+// Langsame Hintergrund-Uhr (60 s): Ein offen stehender Tab bemerkt so
+// automatische Updates - das Update-PopUpp blendet sich ein, und bei
+// neuer Version laedt die Seite sich neu. Bewusst ohne api()-Helfer:
+// bei abgelaufener Session soll der Poll nicht ins Login springen und
+// laufende Eingaben zerstoeren.
+setInterval(async () => {
+  if (!data.logged) return;
+  try {
+    const res = await fetch("/api/state");
+    if (res.status !== 200) return;
+    const st = await res.json();
+    const un = st.update_notice;
+    if (un && un.to &&
+        document.getElementById("noteModal").classList.contains("hidden")){
+      showUpdateNotice(un);
+    }
+    if (st.version && PAGE_VERSION !== st.version &&
+        !sessionStorage.getItem("pl_reloaded_for_version")){
+      sessionStorage.setItem("pl_reloaded_for_version", "1");
+      location.reload();
+    }
+  } catch (e) { /* naechstes Intervall versucht es erneut */ }
+}, 60000);
 init();
 </script>
 </body>
@@ -8956,7 +8985,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.9q' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.9r' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by
