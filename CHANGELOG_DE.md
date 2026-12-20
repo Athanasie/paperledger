@@ -10,6 +10,29 @@ und dieses Projekt folgt
 
 ## [Unreleased]
 
+### Hinzugefügt
+
+- Mail-Import, Phase 1 (Mailtext): Der Brückendienst kann das
+  Postfach (IMAP aus der setup.ini) in einem einstellbaren Intervall
+  beobachten und Betrag und Datum aus dem Mailtext direkt in
+  ezBookkeeping buchen - mit der gewohnten Kategorie und dem Konto je
+  Absender, der Buchungszeit aus der Mail, dem Paperless-Tag und
+  Dry-Run-Unterstützung. Sicherheitsregeln: Ohne Absender-Whitelist
+  wird nichts gebucht, Mails werden nie gelöscht, sondern nur als
+  gelesen markiert, jede Mail wird über ihre Message-ID dedupliziert
+  (state.db), übersprungene Mails werden protokolliert. PDF-Anhänge
+  sind noch nicht Bestandteil (Phase 2: Upload nach Paperless-ngx).
+- Neue Unterseite „Mail-Import" in den Einstellungen: Aktivierung,
+  Intervall, Absender-Whitelist, Betreff-Keywords, nur-ungelesen,
+  Erst-Abruf-Zeitraum - plus Analyse-Button, der die letzten ~10
+  Mails untersucht, ohne etwas zu buchen oder Flags zu setzen
+  (readonly, Trockenlauf, funktioniert ohne ezBookkeeping-
+  Verbindung). Das Speichern startet die Brücke neu.
+- Neues granulares Recht „Mail-Import"; Bestandsaccounts erhalten es
+  zusammen mit dem Mail-Recht (wer das Postfach verwalten darf, darf
+  den Mail-Import einrichten), explizite Zuweisungen bleiben
+  unberührt.
+
 ### Behoben
 
 - Update-Seite: „Letzte Änderungen" war nach einem Release leer - die

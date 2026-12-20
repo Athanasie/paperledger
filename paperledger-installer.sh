@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.9a"
+VERSION="0.0.9b"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -1026,7 +1026,10 @@ Start:        python3 paperledger.py
 """
 
 import argparse
+import configparser
+import hashlib
 import hmac
+import imaplib
 import json
 import logging
 import os
@@ -1034,7 +1037,10 @@ import re
 import sqlite3
 import sys
 import threading
-from datetime import datetime, date, time
+import time
+from datetime import datetime, date, time, timedelta
+from email import message_from_bytes
+from email import utils as email_utils
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib import request as urlreq
 from urllib.error import HTTPError, URLError
@@ -1460,6 +1466,16 @@ class State:
                 " category TEXT,"
                 " booked_at TEXT)"
             )
+            self.conn.execute(
+                "CREATE TABLE IF NOT EXISTS mail_bookings ("
+                " message_id TEXT PRIMARY KEY,"
+                " ebk_transaction_id TEXT,"
+                " subject TEXT,"
+                " from_addr TEXT,"
+                " amount_cents INTEGER,"
+                " category TEXT,"
+                " booked_at TEXT)"
+            )
             self.conn.commit()
 
     def already_booked(self, paperless_id: int) -> bool:
@@ -1475,6 +1491,24 @@ class State:
             self.conn.execute(
                 "INSERT OR REPLACE INTO bookings VALUES (?, ?, ?, ?, ?, ?)",
                 (paperless_id, ebk_id, title, amount_cents, category,
+                 datetime.now().isoformat(timespec="seconds")),
+            )
+            self.conn.commit()
+
+    def mail_already_booked(self, message_id: str) -> bool:
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT 1 FROM mail_bookings WHERE message_id = ?",
+                (message_id,)
+            ).fetchone()
+        return row is not None
+
+    def mail_record(self, message_id: str, ebk_id: str, subject: str,
+                    from_addr: str, amount_cents: int, category: str) -> None:
+        with self.lock:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO mail_bookings VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (message_id, ebk_id, subject, from_addr, amount_cents, category,
                  datetime.now().isoformat(timespec="seconds")),
             )
             self.conn.commit()
@@ -1661,6 +1695,266 @@ def handle_webhook(cfg: Config, state: State, ebk: EzBookkeeping,
                             doc_url=str(payload.get("doc_url") or ""))
 
 
+# ---------------------------------------------------------------------------
+# Mail-Import (Phase 1: Mailtext-Direktbuchung)
+# ---------------------------------------------------------------------------
+
+DEFAULT_INI_FILE = "setup.ini"
+
+
+def _ini_mail_section() -> dict:
+    """[mail]-Abschnitt der setup.ini (Zugangsdaten des Postfachs;
+    die Einrichtungsseite verwaltet sie dort, die Bruecke liest nur)."""
+    cp = configparser.ConfigParser()
+    path = os.environ.get("SETUP_INI", DEFAULT_INI_FILE)
+    if os.path.exists(path):
+        try:
+            cp.read(path, encoding="utf-8")
+        except configparser.Error:
+            pass
+    if not cp.has_section("mail"):
+        return {}
+    return {k: v for k, v in cp.items("mail")}
+
+
+class MailImportConfig:
+    """Regeln und Zugangsdaten des Mail-Imports. Regeln stehen in der
+    .env (MAILIMPORT_*), Zugangsdaten in der setup.ini ([mail])."""
+
+    def __init__(self) -> None:
+        env = os.environ.get
+        self.enabled = env("MAILIMPORT_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
+        try:
+            self.interval = max(60, int(env("MAILIMPORT_INTERVAL", "300")))
+        except ValueError:
+            self.interval = 300
+        self.senders = [s.strip().lower() for s in env("MAILIMPORT_SENDERS", "").split(",") if s.strip()]
+        self.subjects = [s.strip().lower() for s in env("MAILIMPORT_SUBJECTS", "").split(",") if s.strip()]
+        self.unseen_only = env("MAILIMPORT_UNSEEN_ONLY", "true").strip().lower() not in ("0", "false", "no", "off")
+        try:
+            self.since_days = max(1, int(env("MAILIMPORT_SINCE_DAYS", "7")))
+        except ValueError:
+            self.since_days = 7
+        ini = _ini_mail_section()
+        self.imap_host = (ini.get("imap_host") or "").strip()
+        try:
+            self.imap_port = int(ini.get("imap_port") or 993)
+        except ValueError:
+            self.imap_port = 993
+        self.imap_tls = (ini.get("imap_tls") or "ssl").strip() or "ssl"
+        self.imap_user = (ini.get("imap_user") or ini.get("mail_user") or "").strip()
+        self.imap_pass = (ini.get("imap_pass") or ini.get("mail_pass") or "").strip()
+        self.folder = (ini.get("imap_folder") or "").strip() or "INBOX"
+        self.ready = bool(self.imap_host and self.imap_user and self.imap_pass)
+
+    def matches(self, from_addr: str, subject: str) -> bool:
+        """Absender-Whitelist (Adressen ODER Domains) UND Betreff-Keywords.
+        Ohne Absender-Whitelist wird NICHT gebucht (Sicherheitsregel)."""
+        addr = (from_addr or "").strip().lower()
+        domain = addr.rsplit("@", 1)[-1] if "@" in addr else ""
+        if not self.senders:
+            return False
+        ok = False
+        for s in self.senders:
+            if "@" in s:
+                if s == addr:
+                    ok = True
+                    break
+            elif s == domain:
+                ok = True
+                break
+        if not ok:
+            return False
+        if self.subjects:
+            subj = (subject or "").lower()
+            if not any(s in subj for s in self.subjects):
+                return False
+        return True
+
+
+def mail_body_text(msg) -> str:
+    """Textkoerper einer Mail: text/plain-Teile; wenn es die nicht
+    gibt, HTML-Teile grob enttagt (Layout-Infos gehen verloren,
+    aber Betrag/Datum-Zeilen ueberleben das meist)."""
+    plain, html = [], []
+    for part in msg.walk() if msg.is_multipart() else (msg,):
+        ctype = part.get_content_type()
+        if ctype not in ("text/plain", "text/html") or part.get_filename():
+            continue
+        payload = part.get_payload(decode=True)
+        if not payload:
+            continue
+        text_part = payload.decode(part.get_content_charset() or "utf-8", "replace")
+        (plain if ctype == "text/plain" else html).append(text_part)
+    if plain:
+        return "\n".join(plain)
+    if html:
+        return "\n".join(re.sub(r"<[^>]+>", " ", h) for h in html)
+    return ""
+
+
+def mail_message_id(msg) -> str:
+    """Message-ID der Mail oder ein stabiler Ersatz aus den Kopfzeilen
+    (fuer Mails ohne Message-ID)."""
+    mid = (msg.get("Message-ID") or "").strip()
+    if mid:
+        return mid
+    h = hashlib.sha1()
+    for key in ("From", "Subject", "Date"):
+        h.update(str(msg.get(key) or "").encode("utf-8", "replace"))
+    return "<paperledger-%s>" % h.hexdigest()[:32]
+
+
+def process_mail(cfg: Config, state: State, ebk, msg, dry=None) -> dict:
+    """Analysiert EINE Mail und bucht sie gemaess den Regeln. `dry`
+    erzwingt den Probelauf unabhaengig von DRY_RUN."""
+    if dry is None:
+        dry = cfg.dry_run
+    from_addr = email_utils.parseaddr(str(msg.get("From") or ""))[1]
+    subject = re.sub(r"[\r\n]+", " ", str(msg.get("Subject") or "")).strip()
+    message_id = mail_message_id(msg)
+    if not dry and state.mail_already_booked(message_id):
+        return {"status": "duplicate", "subject": subject, "from": from_addr}
+    text = mail_body_text(msg)
+    amount_cents = extract_amount_cents(text, strict=cfg.strict_amount)
+    invoice_date, invoice_time = extract_invoice_datetime(text)
+    fallback_date = None
+    try:
+        dt = email_utils.parsedate_to_datetime(msg.get("Date"))
+        if dt is not None:
+            fallback_date = dt.astimezone(ZoneInfo(cfg.ebk_timezone)).date()
+    except (TypeError, ValueError):
+        fallback_date = None
+    use_date = invoice_date or fallback_date
+    use_time = invoice_time
+    if amount_cents is None or use_date is None:
+        return {"status": "skipped", "subject": subject, "from": from_addr,
+                "reason": "no_amount" if amount_cents is None else "no_date"}
+    haystack = "%s %s" % (from_addr, subject)
+    category_name = cfg.match_category(haystack) or cfg.default_category
+    account_id = cfg.match_account_id(haystack) or cfg.ebk_account_id
+    when = datetime(use_date.year, use_date.month, use_date.day,
+                    use_time.hour if use_time else 0,
+                    use_time.minute if use_time else 0,
+                    use_time.second if use_time else 0,
+                    tzinfo=ZoneInfo(cfg.ebk_timezone))
+    comment = "Mail: %s | %s" % (subject or "(ohne Betreff)", from_addr)
+    if dry:
+        # Trockenlauf/Analyse: absichtlich OHNE ezBookkeeping-Zugriff -
+        # die Analyse-Ansicht der Einrichtungsseite funktioniert auch
+        # ohne laufende EBK-Verbindung.
+        LOG.info("[DRY-RUN] Wuerde Mail buchen: %.2f am %s, Kategorie '%s', "
+                 "Konto '%s', '%s'", amount_cents / 100.0,
+                 when.strftime("%Y-%m-%d %H:%M"), category_name, account_id,
+                 comment)
+        return {"status": "dry_run", "subject": subject, "from": from_addr,
+                "amount_cents": amount_cents, "date": when.date().isoformat(),
+                "time": when.strftime("%H:%M:%S"), "category": category_name,
+                "account_id": account_id}
+    category_id = ebk.categories().get(category_name.lower())
+    if not category_id:
+        raise ProcessingError(
+            "Kategorie '%s' existiert nicht in ezBookkeeping." % category_name,
+            http_status=500)
+    tag_id = ebk.ensure_tag(cfg.tag_name)
+    ebk_id = ebk.add_expense(amount_cents=amount_cents, when=when,
+                             category_id=category_id, account_id=account_id,
+                             tag_ids=[tag_id], comment=comment)
+    state.mail_record(message_id, ebk_id, subject, from_addr, amount_cents,
+                      category_name)
+    LOG.info("Mail gebucht: %.2f '%s' von %s (ezBookkeeping-ID %s).",
+             amount_cents / 100.0, subject, from_addr, ebk_id or "?")
+    return {"status": "booked", "subject": subject, "from": from_addr,
+            "amount_cents": amount_cents, "date": when.date().isoformat(),
+            "time": when.strftime("%H:%M:%S"), "category": category_name,
+            "account_id": account_id, "transaction_id": ebk_id}
+
+
+def mail_connect(mc: MailImportConfig):
+    if mc.imap_tls == "ssl":
+        return imaplib.IMAP4_SSL(mc.imap_host, mc.imap_port, timeout=20)
+    im = imaplib.IMAP4(mc.imap_host, mc.imap_port, timeout=20)
+    if mc.imap_tls == "starttls":
+        im.starttls()
+    return im
+
+
+def mail_run_once(cfg: Config, state: State, ebk, mark_seen: bool = True,
+                  dry: bool = False, readonly: bool = False, limit: int = 0) -> dict:
+    """Ein Abruf: Mails im Postfach pruefen, passende buchen.
+    Test-Modus: readonly, nichts buchen (dry), nichts markieren."""
+    mc = MailImportConfig()
+    if not mc.ready:
+        return {"error": "mail account not configured (IMAP host/user/password)"}
+    im = mail_connect(mc)
+    results = []
+    try:
+        im.login(mc.imap_user, mc.imap_pass)
+        typ, _ = im.select(mc.folder, readonly=readonly)
+        if typ != "OK":
+            return {"error": "folder '%s' not selectable" % mc.folder}
+        criteria = []
+        if mc.unseen_only and not readonly:
+            criteria.append("(UNSEEN)")
+        since = date.today() - timedelta(days=mc.since_days)
+        criteria.append('(SINCE "%s")' % since.strftime("%d-%b-%Y"))
+        typ, data = im.search(None, *criteria)
+        if typ != "OK":
+            return {"error": "IMAP search failed"}
+        nums = (data[0] or b"").split()
+        if limit and len(nums) > limit:
+            nums = nums[-limit:]
+        for num in nums:
+            typ, msg_data = im.fetch(num, "(RFC822)")
+            if typ != "OK" or not msg_data or not msg_data[0]:
+                continue
+            msg = message_from_bytes(msg_data[0][1])
+            from_addr = email_utils.parseaddr(str(msg.get("From") or ""))[1]
+            subject = re.sub(r"[\r\n]+", " ", str(msg.get("Subject") or "")).strip()
+            if not mc.matches(from_addr, subject):
+                results.append({"status": "ignored", "subject": subject,
+                                "from": from_addr})
+                continue
+            try:
+                r = process_mail(cfg, state, ebk, msg, dry=dry)
+            except Exception as exc:
+                LOG.exception("Mail-Import: Fehler bei '%s': %s", subject, exc)
+                r = {"status": "error", "subject": subject, "error": str(exc)}
+            results.append(r)
+            if mark_seen and r.get("status") == "booked":
+                try:
+                    im.store(num, "+FLAGS", "(\\Seen)")
+                except Exception:
+                    pass
+        booked = sum(1 for r in results if r.get("status") == "booked")
+        return {"ok": True, "checked": len(nums), "booked": booked,
+                "results": results}
+    finally:
+        try:
+            im.logout()
+        except Exception:
+            pass
+
+
+def mail_loop(cfg: Config, state: State, ebk) -> None:
+    """Endlosschleife des Mail-Imports; Konfiguration wird je Runde
+    neu gelesen (.env/setup.ini), der Dienst startet einmalig sofort."""
+    time.sleep(10)
+    while True:
+        mc = MailImportConfig()
+        if mc.enabled and mc.ready:
+            try:
+                r = mail_run_once(cfg, state, ebk, mark_seen=True)
+                if r.get("error"):
+                    LOG.warning("Mail-Import fehlgeschlagen: %s", r["error"])
+                else:
+                    LOG.info("Mail-Import: %d Mail(s) geprueft, %d gebucht.",
+                             r.get("checked", 0), r.get("booked", 0))
+            except Exception as exc:
+                LOG.warning("Mail-Import fehlgeschlagen: %s", exc)
+        time.sleep(mc.interval if mc.ready else 300)
+
+
 def serve(cfg: Config) -> None:
     state = State(cfg.state_db)
     ebk = EzBookkeeping(cfg)
@@ -1674,6 +1968,17 @@ def serve(cfg: Config) -> None:
              cfg.host, cfg.port, cfg.dry_run)
     LOG.info("Paperless: %s | ezBookkeeping: %s | Zeitzone: %s",
              cfg.paperless_url, cfg.ebk_url, cfg.ebk_timezone)
+    mc = MailImportConfig()
+    if mc.enabled:
+        if mc.ready:
+            threading.Thread(target=mail_loop, args=(cfg, state, ebk),
+                             daemon=True).start()
+            LOG.info("Mail-Import aktiv: alle %d s, Ordner '%s', Absender: %s.",
+                     mc.interval, mc.folder,
+                     ", ".join(mc.senders) or "(leer - nichts wird gebucht)")
+        else:
+            LOG.warning("Mail-Import aktiviert, aber das Postfach ist nicht "
+                        "konfiguriert (setup.ini, Abschnitt [mail]).")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -1768,6 +2073,57 @@ def selftest() -> int:
     check("Konto Fallback (unbekannt -> Standardkonto)",
           cfg.match_account_id("Unbekannt X"), "")
 
+    # Mail-Import: Regeln, Textkoerper, Dedup
+    os.environ["MAILIMPORT_SENDERS"] = "stadtwerke-musterstadt.de, shop@example.com"
+    os.environ["MAILIMPORT_SUBJECTS"] = "rechnung, invoice"
+    mc = MailImportConfig()
+    check("Mail-Regel: Domain passt",
+          mc.matches("kunde@stadtwerke-musterstadt.de", "Ihre Rechnung"), True)
+    check("Mail-Regel: Absender nicht in Whitelist",
+          mc.matches("x@fremd.de", "Ihre Rechnung"), False)
+    check("Mail-Regel: Betreff ohne Keyword",
+          mc.matches("shop@example.com", "Newsletter"), False)
+    check("Mail-Regel: Volle Adresse + Keyword",
+          mc.matches("shop@example.com", "Invoice #42"), True)
+    os.environ["MAILIMPORT_SUBJECTS"] = ""
+    check("Mail-Regel: leere Betreff-Filter = alle",
+          MailImportConfig().matches("shop@example.com", "Newsletter"), True)
+    os.environ.pop("MAILIMPORT_SENDERS", None)
+    os.environ.pop("MAILIMPORT_SUBJECTS", None)
+    check("Mail-Regel: ohne Whitelist wird NICHT gebucht (Sicherheit)",
+          MailImportConfig().matches("shop@example.com", "Rechnung"), False)
+
+    sample_mail = (b"From: Rechnung <rechnung@stadtwerke-musterstadt.de>\r\n"
+                   b"To: ich@example.com\r\n"
+                   b"Subject: Ihre Rechnung 03/2026\r\n"
+                   b"Message-ID: <test-1@mail.example>\r\n"
+                   b"Date: Sat, 20 Dec 2026 10:00:00 +0100\r\n"
+                   b"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+                   b"Rechnungsdatum: 15.03.2026\r\n"
+                   b"Rechnungsbetrag: 143,87 EUR\r\n")
+    msg = message_from_bytes(sample_mail)
+    check("Mail: Message-ID", mail_message_id(msg), "<test-1@mail.example>")
+    check("Mail: Absender geparst",
+          email_utils.parseaddr(str(msg.get("From") or ""))[1],
+          "rechnung@stadtwerke-musterstadt.de")
+    check("Mail: Textkoerper enthaelt Betrag",
+          "143,87" in mail_body_text(msg), True)
+    check("Mail: Betrag aus dem Mailtext",
+          extract_amount_cents(mail_body_text(msg), strict=True), 14387)
+    check("Mail: Datum aus dem Mailtext",
+          str(extract_invoice_datetime(mail_body_text(msg))[0]), "2026-03-15")
+
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        st = State(os.path.join(td, "state.db"))
+        check("Mail-Dedup: neu ist nicht gebucht",
+              st.mail_already_booked("<test-1@mail.example>"), False)
+        st.mail_record("<test-1@mail.example>", "99", "Ihre Rechnung",
+                       "rechnung@stadtwerke-musterstadt.de", 14387, "Strom")
+        check("Mail-Dedup: verarbeitet ist gebucht",
+              st.mail_already_booked("<test-1@mail.example>"), True)
+        st.conn.close()
+
     if failures:
         print("\n%d Test(s) fehlgeschlagen." % len(failures))
         return 1
@@ -1856,6 +2212,12 @@ Endpoints (JSON, session cookie unless noted):
                            keep the stored passwords)
   POST /api/mailtest       send a test mail to the login address and,
                            if configured, check the IMAP login/folder
+  GET  /api/mailimport     mail import rules (needs the 'mailimport'
+                           right) + mailbox readiness
+  POST /api/mailimport     save the mail import rules (.env,
+                           MAILIMPORT_*; restarts the bridge service)
+  POST /api/mailimporttest analyse the last ~10 mails WITHOUT booking
+                           (readonly, dry-run - no bookings, no flags)
   GET  /reset              public: password reset page (token via query)
   POST /api/pwreset-request  public: request a reset link by mail
                            (always answers ok - no account enumeration)
@@ -1963,11 +2325,12 @@ def hash_password(password, salt_hex, iterations=PBKDF2_ITERATIONS):
 # ---- Accounts (multi-user, fine-grained permissions) ----
 # setup.auth: {"accounts": [{email, salt, hash, iterations, totp_secret?,
 #                            backup_codes? (SHA-256-Hashes der Einmal-Codes),
-#                            perms: {services, mail, updates, accounts, log}}]}
+#                            perms: {services, mail, mailimport, updates,
+#                                    accounts, log}}]}
 # The legacy single-account format ({"email": ...}) is migrated on load
 # with ALL permissions granted.
 
-PERM_AREAS = ("services", "mail", "updates", "accounts", "log")
+PERM_AREAS = ("services", "mail", "mailimport", "updates", "accounts", "log")
 
 
 def all_perms():
@@ -1981,9 +2344,18 @@ def load_accounts():
     except (OSError, ValueError):
         return []
     if isinstance(d, dict) and isinstance(d.get("accounts"), list):
-        return [a for a in d["accounts"]
-                if isinstance(a, dict) and a.get("email")
-                and a.get("salt") and a.get("hash")]
+        out = [a for a in d["accounts"]
+               if isinstance(a, dict) and a.get("email")
+               and a.get("salt") and a.get("hash")]
+        for a in out:
+            p = a.get("perms")
+            if isinstance(p, dict) and "mailimport" not in p:
+                # Migration: das Recht 'mailimport' kam spaeter dazu.
+                # Bestandsaccounts erhalten es mit dem Wert des Mail-Rechts
+                # (Wer das Postfach verwalten darf, darf den Mail-Import
+                # einrichten); explizit gesetzte Werte bleiben unberuehrt.
+                p["mailimport"] = bool(p.get("mail"))
+        return out
     if isinstance(d, dict) and d.get("email") and d.get("salt") and d.get("hash"):
         acct = {"email": d["email"], "salt": d["salt"], "hash": d["hash"],
                 "perms": all_perms()}
@@ -3172,6 +3544,89 @@ def do_mailtest(recipient):
     return res
 
 
+# ---- Mail-Import (Phase 1: Mailtext-Direktbuchung) ----
+
+def mailimport_rules():
+    """Aktuelle Mail-Import-Regeln aus der .env + Postfach-Status."""
+    mc = mail_config()
+    try:
+        interval = int(env_read("MAILIMPORT_INTERVAL") or 300)
+    except ValueError:
+        interval = 300
+    try:
+        since_days = int(env_read("MAILIMPORT_SINCE_DAYS") or 7)
+    except ValueError:
+        since_days = 7
+    return {
+        "enabled": (env_read("MAILIMPORT_ENABLED") or "").lower() in ("1", "true", "yes", "on"),
+        "interval": interval,
+        "senders": env_read("MAILIMPORT_SENDERS") or "",
+        "subjects": env_read("MAILIMPORT_SUBJECTS") or "",
+        "unseen_only": (env_read("MAILIMPORT_UNSEEN_ONLY") or "true").lower()
+                       not in ("0", "false", "no", "off"),
+        "since_days": since_days,
+        "imap_ready": bool(mc.get("imap_host") and
+                           (mc.get("imap_user") or mc.get("mail_user")) and
+                           (mc.get("imap_pass") or mc.get("mail_pass"))),
+        "folder": mc.get("imap_folder") or "INBOX",
+    }
+
+
+def do_mailimport_save(cfg):
+    """Schreibt die Mail-Import-Regeln in die .env (surgikal via
+    env_update) und startet den Brueckendienst neu."""
+    try:
+        interval = max(60, int(cfg.get("interval") or 300))
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "interval must be a number (min 60 seconds)"}
+    try:
+        since_days = max(1, int(cfg.get("since_days") or 7))
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "since_days must be a number (min 1)"}
+    senders = ", ".join(s.strip() for s in str(cfg.get("senders") or "").split(",")
+                        if s.strip())
+    subjects = ", ".join(s.strip() for s in str(cfg.get("subjects") or "").split(",")
+                        if s.strip())
+    updates = (
+        ("MAILIMPORT_ENABLED", "true" if cfg.get("enabled") else "false"),
+        ("MAILIMPORT_INTERVAL", str(interval)),
+        ("MAILIMPORT_SENDERS", senders),
+        ("MAILIMPORT_SUBJECTS", subjects),
+        ("MAILIMPORT_UNSEEN_ONLY",
+         "true" if cfg.get("unseen_only", True) else "false"),
+        ("MAILIMPORT_SINCE_DAYS", str(since_days)),
+    )
+    for key, value in updates:
+        if not env_update(key, value):
+            return {"ok": False, "error": "could not write %s to the .env" % key}
+    systemctl("restart", BRIDGE_SERVICE)
+    LOG("Mail import rules saved from the setup page")
+    return {"ok": True}
+
+
+def do_mailimport_test(limit=10):
+    """Analysiert die letzten Mails OHNE zu buchen, ohne Seen-Flags
+    zu setzen (readonly). Nutzt die Bruecken-Logik aus paperledger.py;
+    der Trockenlauf greift bewusst nicht auf ezBookkeeping zu."""
+    try:
+        import paperledger as pl
+    except ImportError:
+        return {"error": "paperledger.py not found next to setup_server.py"}
+    cfg = pl.Config.__new__(pl.Config)      # ohne os.environ-Zauber aufbauen
+    cfg.strict_amount = (env_read("AMOUNT_STRICT") or "true").lower() != "false"
+    cfg.ebk_timezone = env_read("EBK_TIMEZONE") or "Europe/Berlin"
+    cfg.ebk_account_id = env_read("EBK_ACCOUNT_ID") or ""
+    cfg.default_category = (env_read("EBK_DEFAULT_CATEGORY") or "").strip()
+    cfg.tag_name = (env_read("EBK_TAG_NAME") or "Paperless").strip() or "Paperless"
+    cfg.category_map = pl.Config._parse_category_map(env_read("CATEGORY_MAP") or "[]")
+    cfg.dry_run = True
+    try:
+        return pl.mail_run_once(cfg, None, None, mark_seen=False, dry=True,
+                                readonly=True, limit=limit)
+    except Exception as exc:
+        return {"error": str(exc)}
+
+
 def app_version():
     """Version from the VERSION file next to this script (written by the
     installer and refreshed by the update command); '0.0.0' if missing."""
@@ -3996,6 +4451,7 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     <div><button class="sec" id="navGeneral"></button></div>
     <div><button class="sec" id="navAccounts"></button></div>
     <div><button class="sec" id="navMail"></button></div>
+    <div><button class="sec" id="navMailImport"></button></div>
     <div><button class="sec" id="navUpdates"></button></div>
   </div>
   <div id="pageGeneral">
@@ -4067,6 +4523,25 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     </div>
     <div class="hint" id="mailTo"></div>
     <div class="status" id="mailStatus"></div>
+  </div>
+  <div class="hidden" id="pageMailImport">
+    <div class="hint" id="miHint" style="margin-top:0"></div>
+    <div class="check"><input type="checkbox" id="miEnabled"><label style="margin:0" for="miEnabled" id="miEnabledLbl"></label></div>
+    <div class="row">
+      <div><label id="miIntervalLbl"></label><input type="text" id="miInterval" style="max-width:110px"></div>
+      <div><label id="miSinceLbl"></label><input type="text" id="miSince" style="max-width:110px"></div>
+    </div>
+    <label id="miSendersLbl"></label>
+    <textarea id="miSenders" rows="2"></textarea>
+    <label id="miSubjectsLbl"></label>
+    <textarea id="miSubjects" rows="2"></textarea>
+    <div class="check"><input type="checkbox" id="miUnseen"><label style="margin:0" for="miUnseen" id="miUnseenLbl"></label></div>
+    <div class="row" style="margin-top:10px">
+      <div><button class="sec" id="miSave"></button></div>
+      <div><button class="sec" id="miTest"></button></div>
+    </div>
+    <div class="status" id="miStatus"></div>
+    <div id="miResults" class="status"></div>
   </div>
   <div class="hidden" id="pageAccounts">
     <h3 id="lblAcctSelf"></h3>
@@ -4355,6 +4830,30 @@ de: {
   perm_updates: "Updates",
   perm_accounts: "Accounts",
   perm_log: "Protokoll",
+  perm_mailimport: "Mail-Import",
+  mi_nav: "Mail-Import",
+  mi_hint: "Der Brückendienst prüft das Postfach im Intervall auf neue Mails von freigegebenen Absendern und bucht Betrag und Datum aus dem <b>Mailtext</b> direkt in ezBookkeeping (Kategorie und Konto je Absender wie üblich, Dry-Run gilt auch hier). PDF-Anhänge werden aktuell noch nicht ausgewertet - das folgt in Phase 2 über Paperless-ngx. Sicherheitsregel: Ohne Absender-Whitelist wird nichts gebucht.",
+  mi_enabled: "Mail-Import aktivieren",
+  mi_interval: "Prüf-Intervall in Sekunden (min. 60)",
+  mi_since: "Abruf: Mails der letzten X Tage",
+  mi_senders: "Absender-Whitelist (Komma-getrennt: ganze Adressen oder Domains, z. B. stadtwerke.de, shop@example.com)",
+  mi_subjects: "Betreff-Keywords (optional, Komma-getrennt; leer = alle Mails der Whitelist)",
+  mi_unseen: "Nur ungelesene Mails berücksichtigen",
+  mi_save: "Speichern",
+  mi_saved: "Gespeichert - der Brückendienst wurde neu gestartet.",
+  mi_test: "Letzte Mails analysieren (ohne Buchung)",
+  mi_tested: "{n} Mail(s) analysiert - nichts wurde gebucht, keine Flags gesetzt.",
+  mi_notready: "Achtung: Das Postfach (IMAP) ist nicht eingerichtet - zuerst auf der Unterseite 'Mail' konfigurieren.",
+  mi_ready: "Postfach bereit (Ordner '{f}').",
+  mi_col_subj: "Betreff",
+  mi_col_from: "Absender",
+  mi_col_state: "Ergebnis",
+  mi_r_booked: "gebucht: {n} EUR, Kategorie '{c}'",
+  mi_r_dry: "würde buchen: {n} EUR am {d}, Kategorie '{c}'",
+  mi_r_noamount: "übersprungen: kein Betrag im Mailtext erkannt",
+  mi_r_nodate: "übersprungen: kein Datum ermittelbar",
+  mi_r_ignored: "ignoriert: passt nicht zu den Regeln",
+  mi_r_dupe: "bereits verarbeitet",
   no_perm_svc: "Kein Recht f\u00fcr die Dienst-Konfiguration",
   no_perm_svc_hint: "Dieser Account darf die Dienste-Konfiguration nicht \u00e4ndern. Ein Account mit dem Recht 'Dienste' kann die Einrichtung sehen und speichern.",
   log_hint: "Zeigt ausschlie\u00dflich die Meldungen des eigenen Dienstes inklusive Update-L\u00e4ufen (journalctl) - keine Daten aus Paperless-ngx oder ezBookkeeping."
@@ -4567,6 +5066,30 @@ en: {
   perm_updates: "Updates",
   perm_accounts: "Accounts",
   perm_log: "Log",
+  perm_mailimport: "Mail import",
+  mi_nav: "Mail import",
+  mi_hint: "The bridge service checks the mailbox at the interval for new mails from approved senders and books amount and date from the <b>mail text</b> directly into ezBookkeeping (category and account per correspondent as usual, dry-run applies here too). PDF attachments are not evaluated yet - that follows in phase 2 via Paperless-ngx. Safety rule: without a sender whitelist nothing is booked.",
+  mi_enabled: "Enable the mail import",
+  mi_interval: "Check interval in seconds (min. 60)",
+  mi_since: "Fetch: mails of the last X days",
+  mi_senders: "Sender whitelist (comma-separated: full addresses or domains, e.g. utilities.com, shop@example.com)",
+  mi_subjects: "Subject keywords (optional, comma-separated; empty = all whitelisted mails)",
+  mi_unseen: "Only consider unread mails",
+  mi_save: "Save",
+  mi_saved: "Saved - the bridge service was restarted.",
+  mi_test: "Analyse the last mails (no booking)",
+  mi_tested: "{n} mail(s) analysed - nothing was booked, no flags set.",
+  mi_notready: "Note: the mailbox (IMAP) is not configured - set it up on the 'Mail' sub-page first.",
+  mi_ready: "Mailbox ready (folder '{f}').",
+  mi_col_subj: "Subject",
+  mi_col_from: "Sender",
+  mi_col_state: "Result",
+  mi_r_booked: "booked: {n} EUR, category '{c}'",
+  mi_r_dry: "would book: {n} EUR on {d}, category '{c}'",
+  mi_r_noamount: "skipped: no amount found in the mail text",
+  mi_r_nodate: "skipped: no date determinable",
+  mi_r_ignored: "ignored: does not match the rules",
+  mi_r_dupe: "already processed",
   no_perm_svc: "No permission for the service configuration",
   no_perm_svc_hint: "This account may not change the service configuration. An account with the 'Services' permission can see and save the setup.",
   log_hint: "Shows only the messages of the paperledger service itself, including update runs (journalctl) - no data from Paperless-ngx or ezBookkeeping."
@@ -4671,6 +5194,16 @@ function applyI18n(){
   document.getElementById("lblImapPass").textContent = t("imap_pass");
   document.getElementById("mailSave").textContent = t("mail_save");
   document.getElementById("mailTest").textContent = t("mail_test");
+  document.getElementById("navMailImport").textContent = t("mi_nav");
+  document.getElementById("miHint").innerHTML = t("mi_hint");
+  document.getElementById("miEnabledLbl").textContent = t("mi_enabled");
+  document.getElementById("miIntervalLbl").textContent = t("mi_interval");
+  document.getElementById("miSinceLbl").textContent = t("mi_since");
+  document.getElementById("miSendersLbl").textContent = t("mi_senders");
+  document.getElementById("miSubjectsLbl").textContent = t("mi_subjects");
+  document.getElementById("miUnseenLbl").textContent = t("mi_unseen");
+  document.getElementById("miSave").textContent = t("mi_save");
+  document.getElementById("miTest").textContent = t("mi_test");
   document.getElementById("mailTo").textContent = t("mail_to");
 }
 
@@ -4741,6 +5274,77 @@ async function testMail(){
   } finally { b.disabled = false; }
 }
 
+async function loadMailImport(){
+  const st = document.getElementById("miStatus");
+  st.className = "status"; st.textContent = "";
+  let r;
+  try { r = await api("/api/mailimport"); } catch (e) { return; }
+  if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
+  document.getElementById("miEnabled").checked = !!r.enabled;
+  document.getElementById("miInterval").value = r.interval || 300;
+  document.getElementById("miSince").value = r.since_days || 7;
+  document.getElementById("miSenders").value = r.senders || "";
+  document.getElementById("miSubjects").value = r.subjects || "";
+  document.getElementById("miUnseen").checked = r.unseen_only !== false;
+  if (!r.imap_ready){
+    st.className = "status warn";
+    st.textContent = t("mi_notready");
+  } else {
+    st.textContent = tf("mi_ready", {f: r.folder || "INBOX"});
+  }
+}
+
+async function saveMailImport(){
+  const st = document.getElementById("miStatus");
+  const b = document.getElementById("miSave");
+  if (b.disabled) return;
+  b.disabled = true;
+  try {
+    const r = await api("/api/mailimport", {
+      enabled: document.getElementById("miEnabled").checked,
+      interval: parseInt(document.getElementById("miInterval").value, 10) || 300,
+      since_days: parseInt(document.getElementById("miSince").value, 10) || 7,
+      senders: document.getElementById("miSenders").value.trim(),
+      subjects: document.getElementById("miSubjects").value.trim(),
+      unseen_only: document.getElementById("miUnseen").checked});
+    if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
+    st.className = "status ok"; st.textContent = t("mi_saved");
+  } finally { b.disabled = false; }
+}
+
+function mailImportStatusText(r){
+  if (r.status === "booked") return tf("mi_r_booked", {n: (r.amount_cents / 100).toFixed(2), c: r.category || ""});
+  if (r.status === "dry_run") return tf("mi_r_dry", {n: (r.amount_cents / 100).toFixed(2), c: r.category || "", d: r.date || "?"});
+  if (r.status === "skipped") return t(r.reason === "no_amount" ? "mi_r_noamount" : "mi_r_nodate");
+  if (r.status === "ignored") return t("mi_r_ignored");
+  if (r.status === "duplicate") return t("mi_r_dupe");
+  return (r.error || r.status || "?");
+}
+
+async function testMailImport(){
+  const st = document.getElementById("miStatus");
+  const out = document.getElementById("miResults");
+  const b = document.getElementById("miTest");
+  if (b.disabled) return;
+  b.disabled = true;
+  st.className = "status"; st.textContent = t("testing");
+  out.textContent = "";
+  try {
+    const r = await api("/api/mailimporttest", {});
+    if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
+    st.className = "status ok";
+    st.textContent = tf("mi_tested", {n: r.checked || 0});
+    let html = '<table class="log"><tr><th>' + esc(t("mi_col_subj")) + '</th><th>' +
+      esc(t("mi_col_from")) + '</th><th>' + esc(t("mi_col_state")) + '</th></tr>';
+    (r.results || []).forEach(x => {
+      html += "<tr><td>" + esc(x.subject || "") + "</td><td>" + esc(x.from || "") +
+        "</td><td>" + esc(mailImportStatusText(x)) + "</td></tr>";
+    });
+    html += "</table>";
+    out.innerHTML = html;
+  } finally { b.disabled = false; }
+}
+
 let totpMode = "";   // "" | "enable" | "disable"
 let backupWarn = "";  // gesetzt, wenn der Login per Backup-Code lief
 async function totpLoad(){
@@ -4806,7 +5410,7 @@ async function totpGoFn(){
   } finally { b.disabled = false; }
 }
 
-const PERM_AREAS = ["services", "mail", "updates", "accounts", "log"];
+const PERM_AREAS = ["services", "mail", "mailimport", "updates", "accounts", "log"];
 function permBoxesHtml(prefix, perms){
   return PERM_AREAS.map(p =>
     '<div class="check"><input type="checkbox" id="' + prefix + p + '"' +
@@ -4917,6 +5521,7 @@ async function saveSelf(){
 }
 function updNavVis(){
   document.getElementById("navMail").classList.toggle("hidden", !perm("mail"));
+  document.getElementById("navMailImport").classList.toggle("hidden", !perm("mailimport"));
   document.getElementById("navUpdates").classList.toggle("hidden", !perm("updates"));
 }
 
@@ -4924,12 +5529,15 @@ function showSetPage(p){
   document.getElementById("pageGeneral").classList.toggle("hidden", p !== "general");
   document.getElementById("pageUpdates").classList.toggle("hidden", p !== "updates");
   document.getElementById("pageMail").classList.toggle("hidden", p !== "mail");
+  document.getElementById("pageMailImport").classList.toggle("hidden", p !== "mailimport");
   document.getElementById("pageAccounts").classList.toggle("hidden", p !== "accounts");
   document.getElementById("navGeneral").classList.toggle("on", p === "general");
   document.getElementById("navUpdates").classList.toggle("on", p === "updates");
   document.getElementById("navMail").classList.toggle("on", p === "mail");
+  document.getElementById("navMailImport").classList.toggle("on", p === "mailimport");
   document.getElementById("navAccounts").classList.toggle("on", p === "accounts");
   if (p === "mail" && data.logged) loadMail(false);
+  if (p === "mailimport") loadMailImport();
   if (p === "accounts"){
     totpLoad();
     document.getElementById("selfEmail").value = (data.state || {}).email || "";
@@ -4948,11 +5556,14 @@ document.getElementById("setBack").onclick = function(){
 document.getElementById("navGeneral").onclick = () => showSetPage("general");
 document.getElementById("navUpdates").onclick = () => showSetPage("updates");
 document.getElementById("navMail").onclick = () => showSetPage("mail");
+document.getElementById("navMailImport").onclick = () => showSetPage("mailimport");
 document.getElementById("navAccounts").onclick = () => showSetPage("accounts");
 document.getElementById("selfSave").onclick = saveSelf;
 document.getElementById("acctCreate").onclick = createAccount;
 document.getElementById("mailSave").onclick = saveMail;
 document.getElementById("mailTest").onclick = testMail;
+document.getElementById("miSave").onclick = saveMailImport;
+document.getElementById("miTest").onclick = testMailImport;
 document.getElementById("totpOn").onclick = totpStart;
 document.getElementById("totpOff").onclick = totpAskOff;
 document.getElementById("totpGo").onclick = totpGoFn;
@@ -6052,6 +6663,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(403, {"error": "no permission for the mail account"})
                 return
             self._json(200, do_mailconfig_get())
+        elif self.path == "/api/mailimport":
+            if not self._authed():
+                self._json(401, {"error": "not logged in"})
+                return
+            if not self._perm("mailimport"):
+                self._json(403, {"error": "no permission for the mail import"})
+                return
+            self._json(200, mailimport_rules())
         elif self.path == "/api/totpstate":
             if not self._authed():
                 self._json(401, {"error": "not logged in"})
@@ -6305,6 +6924,17 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(403, {"error": "no permission for the mail account"})
                 return
             self._json(200, do_mailtest((self._session_account() or {}).get("email", "")))
+        elif self.path == "/api/mailimport":
+            if not self._perm("mailimport"):
+                self._json(403, {"error": "no permission for the mail import"})
+                return
+            r = do_mailimport_save(payload)
+            self._json(200 if r.get("ok") else 400, r)
+        elif self.path == "/api/mailimporttest":
+            if not self._perm("mailimport"):
+                self._json(403, {"error": "no permission for the mail import"})
+                return
+            self._json(200, do_mailimport_test())
         elif self.path == "/api/totpstart":
             # generate a secret that is NOT yet active; it becomes active
             # only after a successful /api/totpverify. Bound to the session.
@@ -6528,7 +7158,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.9a' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.9b' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

@@ -8,6 +8,27 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- Mail import, phase 1 (mail text): the bridge service can now watch
+  the mailbox (IMAP from setup.ini) in a configurable interval and
+  book amount and date from the mail text directly into ezBookkeeping
+  - with the usual per-sender category and account, the booking time
+  from the mail, the Paperless tag and dry-run support. Safety rules:
+  nothing is booked without a sender whitelist, mails are never
+  deleted, only marked as read, every mail is deduplicated by its
+  Message-ID (state.db) and skipped mails are logged. PDF attachments
+  are not evaluated yet (phase 2: upload to Paperless-ngx).
+- New "Mail import" sub-page in the settings: enable/interval/sender
+  whitelist/subject keywords/unread-only/first-fetch window, plus an
+  analysis button that examines the last ~10 mails without booking
+  anything and without setting any flags (readonly, dry-run, works
+  without an ezBookkeeping connection). Saving restarts the bridge.
+- New fine-grained permission "Mail import"; existing accounts receive
+  it together with the mail permission (whoever may configure the
+  mailbox may configure the mail import), explicit assignments stay
+  untouched.
+
 ### Fixed
 
 - Update page: "Latest changes" was empty after a release - the box

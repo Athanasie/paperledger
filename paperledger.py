@@ -23,7 +23,10 @@ Start:        python3 paperledger.py
 """
 
 import argparse
+import configparser
+import hashlib
 import hmac
+import imaplib
 import json
 import logging
 import os
@@ -31,7 +34,10 @@ import re
 import sqlite3
 import sys
 import threading
-from datetime import datetime, date, time
+import time
+from datetime import datetime, date, time, timedelta
+from email import message_from_bytes
+from email import utils as email_utils
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib import request as urlreq
 from urllib.error import HTTPError, URLError
@@ -457,6 +463,16 @@ class State:
                 " category TEXT,"
                 " booked_at TEXT)"
             )
+            self.conn.execute(
+                "CREATE TABLE IF NOT EXISTS mail_bookings ("
+                " message_id TEXT PRIMARY KEY,"
+                " ebk_transaction_id TEXT,"
+                " subject TEXT,"
+                " from_addr TEXT,"
+                " amount_cents INTEGER,"
+                " category TEXT,"
+                " booked_at TEXT)"
+            )
             self.conn.commit()
 
     def already_booked(self, paperless_id: int) -> bool:
@@ -472,6 +488,24 @@ class State:
             self.conn.execute(
                 "INSERT OR REPLACE INTO bookings VALUES (?, ?, ?, ?, ?, ?)",
                 (paperless_id, ebk_id, title, amount_cents, category,
+                 datetime.now().isoformat(timespec="seconds")),
+            )
+            self.conn.commit()
+
+    def mail_already_booked(self, message_id: str) -> bool:
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT 1 FROM mail_bookings WHERE message_id = ?",
+                (message_id,)
+            ).fetchone()
+        return row is not None
+
+    def mail_record(self, message_id: str, ebk_id: str, subject: str,
+                    from_addr: str, amount_cents: int, category: str) -> None:
+        with self.lock:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO mail_bookings VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (message_id, ebk_id, subject, from_addr, amount_cents, category,
                  datetime.now().isoformat(timespec="seconds")),
             )
             self.conn.commit()
@@ -658,6 +692,266 @@ def handle_webhook(cfg: Config, state: State, ebk: EzBookkeeping,
                             doc_url=str(payload.get("doc_url") or ""))
 
 
+# ---------------------------------------------------------------------------
+# Mail-Import (Phase 1: Mailtext-Direktbuchung)
+# ---------------------------------------------------------------------------
+
+DEFAULT_INI_FILE = "setup.ini"
+
+
+def _ini_mail_section() -> dict:
+    """[mail]-Abschnitt der setup.ini (Zugangsdaten des Postfachs;
+    die Einrichtungsseite verwaltet sie dort, die Bruecke liest nur)."""
+    cp = configparser.ConfigParser()
+    path = os.environ.get("SETUP_INI", DEFAULT_INI_FILE)
+    if os.path.exists(path):
+        try:
+            cp.read(path, encoding="utf-8")
+        except configparser.Error:
+            pass
+    if not cp.has_section("mail"):
+        return {}
+    return {k: v for k, v in cp.items("mail")}
+
+
+class MailImportConfig:
+    """Regeln und Zugangsdaten des Mail-Imports. Regeln stehen in der
+    .env (MAILIMPORT_*), Zugangsdaten in der setup.ini ([mail])."""
+
+    def __init__(self) -> None:
+        env = os.environ.get
+        self.enabled = env("MAILIMPORT_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
+        try:
+            self.interval = max(60, int(env("MAILIMPORT_INTERVAL", "300")))
+        except ValueError:
+            self.interval = 300
+        self.senders = [s.strip().lower() for s in env("MAILIMPORT_SENDERS", "").split(",") if s.strip()]
+        self.subjects = [s.strip().lower() for s in env("MAILIMPORT_SUBJECTS", "").split(",") if s.strip()]
+        self.unseen_only = env("MAILIMPORT_UNSEEN_ONLY", "true").strip().lower() not in ("0", "false", "no", "off")
+        try:
+            self.since_days = max(1, int(env("MAILIMPORT_SINCE_DAYS", "7")))
+        except ValueError:
+            self.since_days = 7
+        ini = _ini_mail_section()
+        self.imap_host = (ini.get("imap_host") or "").strip()
+        try:
+            self.imap_port = int(ini.get("imap_port") or 993)
+        except ValueError:
+            self.imap_port = 993
+        self.imap_tls = (ini.get("imap_tls") or "ssl").strip() or "ssl"
+        self.imap_user = (ini.get("imap_user") or ini.get("mail_user") or "").strip()
+        self.imap_pass = (ini.get("imap_pass") or ini.get("mail_pass") or "").strip()
+        self.folder = (ini.get("imap_folder") or "").strip() or "INBOX"
+        self.ready = bool(self.imap_host and self.imap_user and self.imap_pass)
+
+    def matches(self, from_addr: str, subject: str) -> bool:
+        """Absender-Whitelist (Adressen ODER Domains) UND Betreff-Keywords.
+        Ohne Absender-Whitelist wird NICHT gebucht (Sicherheitsregel)."""
+        addr = (from_addr or "").strip().lower()
+        domain = addr.rsplit("@", 1)[-1] if "@" in addr else ""
+        if not self.senders:
+            return False
+        ok = False
+        for s in self.senders:
+            if "@" in s:
+                if s == addr:
+                    ok = True
+                    break
+            elif s == domain:
+                ok = True
+                break
+        if not ok:
+            return False
+        if self.subjects:
+            subj = (subject or "").lower()
+            if not any(s in subj for s in self.subjects):
+                return False
+        return True
+
+
+def mail_body_text(msg) -> str:
+    """Textkoerper einer Mail: text/plain-Teile; wenn es die nicht
+    gibt, HTML-Teile grob enttagt (Layout-Infos gehen verloren,
+    aber Betrag/Datum-Zeilen ueberleben das meist)."""
+    plain, html = [], []
+    for part in msg.walk() if msg.is_multipart() else (msg,):
+        ctype = part.get_content_type()
+        if ctype not in ("text/plain", "text/html") or part.get_filename():
+            continue
+        payload = part.get_payload(decode=True)
+        if not payload:
+            continue
+        text_part = payload.decode(part.get_content_charset() or "utf-8", "replace")
+        (plain if ctype == "text/plain" else html).append(text_part)
+    if plain:
+        return "\n".join(plain)
+    if html:
+        return "\n".join(re.sub(r"<[^>]+>", " ", h) for h in html)
+    return ""
+
+
+def mail_message_id(msg) -> str:
+    """Message-ID der Mail oder ein stabiler Ersatz aus den Kopfzeilen
+    (fuer Mails ohne Message-ID)."""
+    mid = (msg.get("Message-ID") or "").strip()
+    if mid:
+        return mid
+    h = hashlib.sha1()
+    for key in ("From", "Subject", "Date"):
+        h.update(str(msg.get(key) or "").encode("utf-8", "replace"))
+    return "<paperledger-%s>" % h.hexdigest()[:32]
+
+
+def process_mail(cfg: Config, state: State, ebk, msg, dry=None) -> dict:
+    """Analysiert EINE Mail und bucht sie gemaess den Regeln. `dry`
+    erzwingt den Probelauf unabhaengig von DRY_RUN."""
+    if dry is None:
+        dry = cfg.dry_run
+    from_addr = email_utils.parseaddr(str(msg.get("From") or ""))[1]
+    subject = re.sub(r"[\r\n]+", " ", str(msg.get("Subject") or "")).strip()
+    message_id = mail_message_id(msg)
+    if not dry and state.mail_already_booked(message_id):
+        return {"status": "duplicate", "subject": subject, "from": from_addr}
+    text = mail_body_text(msg)
+    amount_cents = extract_amount_cents(text, strict=cfg.strict_amount)
+    invoice_date, invoice_time = extract_invoice_datetime(text)
+    fallback_date = None
+    try:
+        dt = email_utils.parsedate_to_datetime(msg.get("Date"))
+        if dt is not None:
+            fallback_date = dt.astimezone(ZoneInfo(cfg.ebk_timezone)).date()
+    except (TypeError, ValueError):
+        fallback_date = None
+    use_date = invoice_date or fallback_date
+    use_time = invoice_time
+    if amount_cents is None or use_date is None:
+        return {"status": "skipped", "subject": subject, "from": from_addr,
+                "reason": "no_amount" if amount_cents is None else "no_date"}
+    haystack = "%s %s" % (from_addr, subject)
+    category_name = cfg.match_category(haystack) or cfg.default_category
+    account_id = cfg.match_account_id(haystack) or cfg.ebk_account_id
+    when = datetime(use_date.year, use_date.month, use_date.day,
+                    use_time.hour if use_time else 0,
+                    use_time.minute if use_time else 0,
+                    use_time.second if use_time else 0,
+                    tzinfo=ZoneInfo(cfg.ebk_timezone))
+    comment = "Mail: %s | %s" % (subject or "(ohne Betreff)", from_addr)
+    if dry:
+        # Trockenlauf/Analyse: absichtlich OHNE ezBookkeeping-Zugriff -
+        # die Analyse-Ansicht der Einrichtungsseite funktioniert auch
+        # ohne laufende EBK-Verbindung.
+        LOG.info("[DRY-RUN] Wuerde Mail buchen: %.2f am %s, Kategorie '%s', "
+                 "Konto '%s', '%s'", amount_cents / 100.0,
+                 when.strftime("%Y-%m-%d %H:%M"), category_name, account_id,
+                 comment)
+        return {"status": "dry_run", "subject": subject, "from": from_addr,
+                "amount_cents": amount_cents, "date": when.date().isoformat(),
+                "time": when.strftime("%H:%M:%S"), "category": category_name,
+                "account_id": account_id}
+    category_id = ebk.categories().get(category_name.lower())
+    if not category_id:
+        raise ProcessingError(
+            "Kategorie '%s' existiert nicht in ezBookkeeping." % category_name,
+            http_status=500)
+    tag_id = ebk.ensure_tag(cfg.tag_name)
+    ebk_id = ebk.add_expense(amount_cents=amount_cents, when=when,
+                             category_id=category_id, account_id=account_id,
+                             tag_ids=[tag_id], comment=comment)
+    state.mail_record(message_id, ebk_id, subject, from_addr, amount_cents,
+                      category_name)
+    LOG.info("Mail gebucht: %.2f '%s' von %s (ezBookkeeping-ID %s).",
+             amount_cents / 100.0, subject, from_addr, ebk_id or "?")
+    return {"status": "booked", "subject": subject, "from": from_addr,
+            "amount_cents": amount_cents, "date": when.date().isoformat(),
+            "time": when.strftime("%H:%M:%S"), "category": category_name,
+            "account_id": account_id, "transaction_id": ebk_id}
+
+
+def mail_connect(mc: MailImportConfig):
+    if mc.imap_tls == "ssl":
+        return imaplib.IMAP4_SSL(mc.imap_host, mc.imap_port, timeout=20)
+    im = imaplib.IMAP4(mc.imap_host, mc.imap_port, timeout=20)
+    if mc.imap_tls == "starttls":
+        im.starttls()
+    return im
+
+
+def mail_run_once(cfg: Config, state: State, ebk, mark_seen: bool = True,
+                  dry: bool = False, readonly: bool = False, limit: int = 0) -> dict:
+    """Ein Abruf: Mails im Postfach pruefen, passende buchen.
+    Test-Modus: readonly, nichts buchen (dry), nichts markieren."""
+    mc = MailImportConfig()
+    if not mc.ready:
+        return {"error": "mail account not configured (IMAP host/user/password)"}
+    im = mail_connect(mc)
+    results = []
+    try:
+        im.login(mc.imap_user, mc.imap_pass)
+        typ, _ = im.select(mc.folder, readonly=readonly)
+        if typ != "OK":
+            return {"error": "folder '%s' not selectable" % mc.folder}
+        criteria = []
+        if mc.unseen_only and not readonly:
+            criteria.append("(UNSEEN)")
+        since = date.today() - timedelta(days=mc.since_days)
+        criteria.append('(SINCE "%s")' % since.strftime("%d-%b-%Y"))
+        typ, data = im.search(None, *criteria)
+        if typ != "OK":
+            return {"error": "IMAP search failed"}
+        nums = (data[0] or b"").split()
+        if limit and len(nums) > limit:
+            nums = nums[-limit:]
+        for num in nums:
+            typ, msg_data = im.fetch(num, "(RFC822)")
+            if typ != "OK" or not msg_data or not msg_data[0]:
+                continue
+            msg = message_from_bytes(msg_data[0][1])
+            from_addr = email_utils.parseaddr(str(msg.get("From") or ""))[1]
+            subject = re.sub(r"[\r\n]+", " ", str(msg.get("Subject") or "")).strip()
+            if not mc.matches(from_addr, subject):
+                results.append({"status": "ignored", "subject": subject,
+                                "from": from_addr})
+                continue
+            try:
+                r = process_mail(cfg, state, ebk, msg, dry=dry)
+            except Exception as exc:
+                LOG.exception("Mail-Import: Fehler bei '%s': %s", subject, exc)
+                r = {"status": "error", "subject": subject, "error": str(exc)}
+            results.append(r)
+            if mark_seen and r.get("status") == "booked":
+                try:
+                    im.store(num, "+FLAGS", "(\\Seen)")
+                except Exception:
+                    pass
+        booked = sum(1 for r in results if r.get("status") == "booked")
+        return {"ok": True, "checked": len(nums), "booked": booked,
+                "results": results}
+    finally:
+        try:
+            im.logout()
+        except Exception:
+            pass
+
+
+def mail_loop(cfg: Config, state: State, ebk) -> None:
+    """Endlosschleife des Mail-Imports; Konfiguration wird je Runde
+    neu gelesen (.env/setup.ini), der Dienst startet einmalig sofort."""
+    time.sleep(10)
+    while True:
+        mc = MailImportConfig()
+        if mc.enabled and mc.ready:
+            try:
+                r = mail_run_once(cfg, state, ebk, mark_seen=True)
+                if r.get("error"):
+                    LOG.warning("Mail-Import fehlgeschlagen: %s", r["error"])
+                else:
+                    LOG.info("Mail-Import: %d Mail(s) geprueft, %d gebucht.",
+                             r.get("checked", 0), r.get("booked", 0))
+            except Exception as exc:
+                LOG.warning("Mail-Import fehlgeschlagen: %s", exc)
+        time.sleep(mc.interval if mc.ready else 300)
+
+
 def serve(cfg: Config) -> None:
     state = State(cfg.state_db)
     ebk = EzBookkeeping(cfg)
@@ -671,6 +965,17 @@ def serve(cfg: Config) -> None:
              cfg.host, cfg.port, cfg.dry_run)
     LOG.info("Paperless: %s | ezBookkeeping: %s | Zeitzone: %s",
              cfg.paperless_url, cfg.ebk_url, cfg.ebk_timezone)
+    mc = MailImportConfig()
+    if mc.enabled:
+        if mc.ready:
+            threading.Thread(target=mail_loop, args=(cfg, state, ebk),
+                             daemon=True).start()
+            LOG.info("Mail-Import aktiv: alle %d s, Ordner '%s', Absender: %s.",
+                     mc.interval, mc.folder,
+                     ", ".join(mc.senders) or "(leer - nichts wird gebucht)")
+        else:
+            LOG.warning("Mail-Import aktiviert, aber das Postfach ist nicht "
+                        "konfiguriert (setup.ini, Abschnitt [mail]).")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -764,6 +1069,57 @@ def selftest() -> int:
           cfg.match_account_id("Stadtwerke GmbH"), "")
     check("Konto Fallback (unbekannt -> Standardkonto)",
           cfg.match_account_id("Unbekannt X"), "")
+
+    # Mail-Import: Regeln, Textkoerper, Dedup
+    os.environ["MAILIMPORT_SENDERS"] = "stadtwerke-musterstadt.de, shop@example.com"
+    os.environ["MAILIMPORT_SUBJECTS"] = "rechnung, invoice"
+    mc = MailImportConfig()
+    check("Mail-Regel: Domain passt",
+          mc.matches("kunde@stadtwerke-musterstadt.de", "Ihre Rechnung"), True)
+    check("Mail-Regel: Absender nicht in Whitelist",
+          mc.matches("x@fremd.de", "Ihre Rechnung"), False)
+    check("Mail-Regel: Betreff ohne Keyword",
+          mc.matches("shop@example.com", "Newsletter"), False)
+    check("Mail-Regel: Volle Adresse + Keyword",
+          mc.matches("shop@example.com", "Invoice #42"), True)
+    os.environ["MAILIMPORT_SUBJECTS"] = ""
+    check("Mail-Regel: leere Betreff-Filter = alle",
+          MailImportConfig().matches("shop@example.com", "Newsletter"), True)
+    os.environ.pop("MAILIMPORT_SENDERS", None)
+    os.environ.pop("MAILIMPORT_SUBJECTS", None)
+    check("Mail-Regel: ohne Whitelist wird NICHT gebucht (Sicherheit)",
+          MailImportConfig().matches("shop@example.com", "Rechnung"), False)
+
+    sample_mail = (b"From: Rechnung <rechnung@stadtwerke-musterstadt.de>\r\n"
+                   b"To: ich@example.com\r\n"
+                   b"Subject: Ihre Rechnung 03/2026\r\n"
+                   b"Message-ID: <test-1@mail.example>\r\n"
+                   b"Date: Sat, 20 Dec 2026 10:00:00 +0100\r\n"
+                   b"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+                   b"Rechnungsdatum: 15.03.2026\r\n"
+                   b"Rechnungsbetrag: 143,87 EUR\r\n")
+    msg = message_from_bytes(sample_mail)
+    check("Mail: Message-ID", mail_message_id(msg), "<test-1@mail.example>")
+    check("Mail: Absender geparst",
+          email_utils.parseaddr(str(msg.get("From") or ""))[1],
+          "rechnung@stadtwerke-musterstadt.de")
+    check("Mail: Textkoerper enthaelt Betrag",
+          "143,87" in mail_body_text(msg), True)
+    check("Mail: Betrag aus dem Mailtext",
+          extract_amount_cents(mail_body_text(msg), strict=True), 14387)
+    check("Mail: Datum aus dem Mailtext",
+          str(extract_invoice_datetime(mail_body_text(msg))[0]), "2026-03-15")
+
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        st = State(os.path.join(td, "state.db"))
+        check("Mail-Dedup: neu ist nicht gebucht",
+              st.mail_already_booked("<test-1@mail.example>"), False)
+        st.mail_record("<test-1@mail.example>", "99", "Ihre Rechnung",
+                       "rechnung@stadtwerke-musterstadt.de", 14387, "Strom")
+        check("Mail-Dedup: verarbeitet ist gebucht",
+              st.mail_already_booked("<test-1@mail.example>"), True)
+        st.conn.close()
 
     if failures:
         print("\n%d Test(s) fehlgeschlagen." % len(failures))
