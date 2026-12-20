@@ -5232,6 +5232,7 @@ function renderExpiry(){
 
 function fillSelect(id, items, noneLabel){
   const s = document.getElementById(id);
+  if (!s) return;
   s.innerHTML = (noneLabel ? "<option value=''>" + noneLabel + "</option>" : "") +
     items.map(i => "<option value='" + esc(i.id) + "'>" + esc(i.name) + "</option>").join("");
 }
@@ -5902,7 +5903,7 @@ async function loadStats(){
   const out = document.getElementById("statLine");
   if (!out) return;
   try {
-    const r = await api("/api/stats", {});
+    const r = await api("/api/stats");
     if (r.error){ out.textContent = ""; return; }
     const s = r.stats || {};
     out.className = "status";
@@ -5984,6 +5985,19 @@ async function init(){
   }
 }
 
+function setVal(id, v){
+  // Null-sicher: Nicht gerenderte Felder einfach uebergehen. Felder
+  // koennen fehlen, wenn das Buchungsziel ganze Sektionen ausblendet
+  // (Sparky-only: kein EBK-Formular) oder Rechte den Betriebsteil
+  // reduzieren - gespeicherte Werte bleiben davon unberuehrt.
+  const el = document.getElementById(id);
+  if (el) el.value = v;
+}
+function setChk(id, v){
+  const el = document.getElementById(id);
+  if (el) el.checked = !!v;
+}
+
 function prefillForm(){
   // Nach einem Seiten-Reload das Formular aus der gespeicherten
   // Konfiguration fuellen. Geheimnisse (Tokens) kommen nie zurueck -
@@ -5995,30 +6009,30 @@ function prefillForm(){
   updMainBtnVis();
   const c = ((data.state || {}).config) || {};
   if (typeof c.auto_update !== "undefined")
-    document.getElementById("autoUpd").checked = !!c.auto_update;
+    setChk("autoUpd", c.auto_update);
   if (c.auto_update_freq)
-    document.getElementById("auFreq").value = c.auto_update_freq;
+    setVal("auFreq", c.auto_update_freq);
   if (c.auto_update_time)
-    document.getElementById("auTime").value = c.auto_update_time;
+    setVal("auTime", c.auto_update_time);
   if (typeof c.auto_update_nightly !== "undefined")
-    document.getElementById("auNightly").checked = !!c.auto_update_nightly;
+    setChk("auNightly", c.auto_update_nightly);
   // Ohne Services-Recht existieren die Formular-Elemente (Wizard bzw.
   // Dienste-Reiter) nicht im DOM - ihr Vorbelegen muss komplett entfallen.
   if (!perm("services")) return;
-  if (c.paperless_url) document.getElementById("ppUrl").value = c.paperless_url;
-  if (c.ebk_url) document.getElementById("ebkUrl").value = c.ebk_url;
-  if (c.sparky_url){ const el = document.getElementById("spUrl"); if (el) el.value = c.sparky_url; }
-  if (c.sparky_user){ const el = document.getElementById("spUser"); if (el) el.value = c.sparky_user; }
+  if (c.paperless_url) setVal("ppUrl", c.paperless_url);
+  if (c.ebk_url) setVal("ebkUrl", c.ebk_url);
+  if (c.sparky_url) setVal("spUrl", c.sparky_url);
+  if (c.sparky_user) setVal("spUser", c.sparky_user);
   if (typeof c.max_booking_eur !== "undefined")
-    document.getElementById("maxEur").value = c.max_booking_eur || "0";
-  document.getElementById("tag").value = c.tag_name || "Paperless";
-  document.getElementById("reqtype").value = c.required_document_type || "";
-  document.getElementById("tz").value = c.timezone || "Europe/Berlin";
+    setVal("maxEur", c.max_booking_eur || "0");
+  setVal("tag", c.tag_name || "Paperless");
+  setVal("reqtype", c.required_document_type || "");
+  setVal("tz", c.timezone || "Europe/Berlin");
   try { data.savedCatMap = JSON.parse(c.category_map || "[]"); } catch (e) { data.savedCatMap = []; }
   if (data.state.dry_run !== null && data.state.dry_run !== undefined)
-    document.getElementById("dry").checked = !!data.state.dry_run;
-  if (c.amount_strict !== undefined) document.getElementById("strict").checked = !!c.amount_strict;
-  if (c.update_channel) document.getElementById("selChan").value = c.update_channel;
+    setChk("dry", data.state.dry_run);
+  if (c.amount_strict !== undefined) setChk("strict", c.amount_strict);
+  if (c.update_channel) setVal("selChan", c.update_channel);
   ["ppTok", "ebkTok", "spPass", "wtok"].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.placeholder = t("tok_kept");
@@ -6065,7 +6079,7 @@ async function loadEbkLists(c){
             if (misc) defcat.value = misc.id;
           }
         }
-        if (r.url) document.getElementById("ebkUrl").value = r.url;
+        if (r.url) setVal("ebkUrl", r.url);
       }
     }
     if (tgt !== "ebk"){

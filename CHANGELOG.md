@@ -9,6 +9,22 @@ and this project adheres to
 ## [Unreleased]
 
 ### Fixed
+- Page error after login with SparkyBudget as the only booking
+  target: the stored ezBookkeeping URL is kept when switching targets
+  (deliberately - no data loss), but the form pre-fill still wrote it
+  into the ezBookkeeping URL field - which is not rendered for a
+  Sparky-only target. The pre-fill now writes every field null-safe
+  and simply skips fields that are not in the page; the stored values
+  stay untouched. Also fixed the statistics card calling its endpoint
+  with POST instead of GET (404 in the network tab).
+- Page error after login with SparkyBudget as the only booking
+  target: the stored ezBookkeeping URL is kept when switching targets
+  (deliberately - no data loss), but the form pre-fill still wrote it
+  into the ezBookkeeping URL field - which is not rendered for a
+  Sparky-only target. The pre-fill now writes every field null-safe
+  and simply skips fields that are not in the page; the stored values
+  stay untouched. Also fixed the statistics card calling its endpoint
+  with POST instead of GET (404 in the network tab).
 
 - 0.0.9ac shipped a broken page: the new error-page strings were
   inserted into the translation dictionaries without the separating

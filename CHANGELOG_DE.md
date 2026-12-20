@@ -11,6 +11,16 @@ und dieses Projekt folgt
 ## [Unreleased]
 
 ### Behoben
+- Seiten-Fehler nach der Anmeldung mit SparkyBudget als einzigem
+  Buchungsziel: Die gespeicherte ezBookkeeping-URL bleibt beim
+  Zielwechsel bewusst erhalten (kein Datenverlust), aber das
+  Vorbelegen des Formulars schrieb sie weiterhin in das
+  ezBookkeeping-URL-Feld - das bei Ziel 'nur SparkyBudget' gar nicht
+  gerendert wird. Das Vorbelegen schreibt jetzt null-sicher in jedes
+  Feld und uebergeht Felder, die nicht auf der Seite existieren; die
+  gespeicherten Werte bleiben unberuehrt. Behoben ist auch die
+  Statistik-Karte, die ihren Endpunkt mit POST statt GET aufrief (404
+  in der Netzwerkanalyse).
 
 - 0.0.9ac enthielt eine kaputte Seite: Die neuen Texte der Fehlerseite
   wurden ohne das trennende Komma nach dem vorherigen Eintrag in die
