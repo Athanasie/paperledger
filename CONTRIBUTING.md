@@ -24,6 +24,9 @@ project is structured and what a good contribution looks like.
 - **Feature requests:** open an issue with the *Feature request* form.
   Keep in mind the project's scope (LAN-only, standard library only).
 - **Pull requests** are welcome for bugs and small, focused improvements.
+- **Community:** the [Paperledger Discord](https://discord.gg/xyuwy6znat) is
+  the place for questions and discussion; bugs still go to the issue tracker
+  (or the Bug-Reports forum on the server) so they do not get lost.
 
 ## Branches and releases
 

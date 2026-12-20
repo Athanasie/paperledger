@@ -13,6 +13,9 @@ Paperless-ngx into ezBookkeeping or SparkyBudget (selectable booking
 target). It runs entirely locally in your own network and requires
 neither cloud services nor AI models.
 
+**Community:** Join the [Paperledger Discord](https://discord.gg/xyuwy6znat) —
+questions, bug reports and everything around the project.
+
 ```
 Mail inbox (IMAP) ──────────────┐  invoice mails: mail text or PDF
                                 |  attachment (also via Paperless)
