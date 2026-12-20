@@ -139,6 +139,17 @@ und dieses Projekt folgt
 
 ### Behoben
 
+- Zeitzone des Auto-Update-Timers: systemd bewertet OnCalendar in der
+  eigenen Zeitzone des Containers - Debian-LXC laufen standardmäßig
+  auf UTC, ein eingestelltes „14:10" feuerte also um 14:10 UTC
+  (15:10 deutsche Zeit) und wirkte wie „keine Reaktion". Der
+  Kalenderausdruck trägt jetzt die konfigurierte Buchungs-Zeitzone
+  als explizites Suffix (OnCalendar=... Europe/Berlin) - die Uhrzeit
+  gilt damit immer in deiner lokalen Zeit, unabhängig von der
+  Container-Uhr. Der update-Befehl schreibt den Timer bei jedem Lauf
+  mit den .env-Werten neu, jedes Dienste-Speichern gleicht ihn ab,
+  und die Updates-Seite zeigt nach dem Speichern die Containerzeit
+  sowie den geplanten nächsten Lauf an.
 - Deutsche Oberfläche: 14 in jüngsten Nightly-Builds ergänzte Texte
   zeigten Literal-Sequenzen wie „\u00e4" statt Umlaute (doppelt
   escapte Unicode-Escapes in der eingebetteten Seite) - u. a. bei der

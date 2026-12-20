@@ -127,6 +127,16 @@ and this project adheres to
 
 ### Fixed
 
+- Auto-update timer timezone: systemd evaluates OnCalendar in the
+  container's own timezone - Debian LXC containers run on UTC by
+  default, so a configured "14:10" fired at 14:10 UTC (15:10 German
+  local time) and looked like "no reaction". The timer calendar now
+  carries the configured booking timezone as an explicit suffix
+  (OnCalendar=... Europe/Berlin), so the time is your local time
+  regardless of the container clock. The update command rewrites the
+  timer with the .env values on every run, every services save aligns
+  it as well, and the Updates page now shows the container time and
+  the scheduled next run after saving.
 - German UI: 14 texts added in recent nightly builds showed literal
   sequences like "\u00e4" instead of umlauts (double-escaped Unicode
   escapes in the embedded page) - e.g. in the auto-update frequency

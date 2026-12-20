@@ -185,18 +185,25 @@ then
       && echo "  update command refreshed."
   fi
   sed -i '/^UPDATE_ALLOW_DOWNGRADE=/d' "$ENV_FILE" 2>/dev/null || true
-  # Auto-Update-Timer fehlt noch (aeltere Installation)? Selbst einrichten -
-  # mit der in der .env gespeicherten Frequenz/Uhrzeit (Standard: taeglich 04:30).
-  if [ ! -f /etc/systemd/system/paperledger-autoupdate.timer ]; then
-    AU_FREQ="$(grep '^AUTO_UPDATE_FREQ=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
-    AU_TIME="$(grep '^AUTO_UPDATE_TIME=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
-    [ -n "$AU_TIME" ] || AU_TIME="04:30"
-    case "$AU_FREQ" in
-      weekly)  AU_CAL="Mon *-*-* $AU_TIME:00" ;;
-      monthly) AU_CAL="*-*-01 $AU_TIME:00" ;;
-      *)       AU_CAL="*-*-* $AU_TIME:00" ;;
-    esac
-    cat > /etc/systemd/system/paperledger-autoupdate.service <<'AU_SVC_EOF'
+  # Auto-Update-Timer mit den .env-Werten neu schreiben (Frequenz,
+  # Uhrzeit, Zeitzone). systemd bewertet OnCalendar in der Zeitzone
+  # des Ausdrucks - ohne Suffix gilt die Container-Zeitzone (Debian-LXC
+  # laufen standardmaessig auf UTC). Die Buchungs-Zeitzone
+  # (EBK_TIMEZONE) wird daher als Suffix angehaengt, wenn systemd-analyze
+  # den Ausdruck akzeptiert.
+  AU_FREQ="$(grep '^AUTO_UPDATE_FREQ=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+  AU_TIME="$(grep '^AUTO_UPDATE_TIME=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+  AU_TZ="$(grep '^EBK_TIMEZONE=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+  [ -n "$AU_TIME" ] || AU_TIME="04:30"
+  case "$AU_FREQ" in
+    weekly)  AU_CAL="Mon *-*-* $AU_TIME:00" ;;
+    monthly) AU_CAL="*-*-01 $AU_TIME:00" ;;
+    *)       AU_CAL="*-*-* $AU_TIME:00" ;;
+  esac
+  if [ -n "$AU_TZ" ] && systemd-analyze calendar "$AU_CAL $AU_TZ" >/dev/null 2>&1; then
+    AU_CAL="$AU_CAL $AU_TZ"
+  fi
+  cat > /etc/systemd/system/paperledger-autoupdate.service <<'AU_SVC_EOF'
 [Unit]
 Description=Paperledger - automatic update (guard: AUTO_UPDATE in the .env)
 
@@ -204,7 +211,7 @@ Description=Paperledger - automatic update (guard: AUTO_UPDATE in the .env)
 Type=oneshot
 ExecStart=/usr/local/bin/update --auto
 AU_SVC_EOF
-    cat > /etc/systemd/system/paperledger-autoupdate.timer <<AU_TMR_EOF
+  cat > /etc/systemd/system/paperledger-autoupdate.timer <<AU_TMR_EOF
 [Unit]
 Description=Paperledger - automatic update check
 
@@ -215,10 +222,10 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 AU_TMR_EOF
-    systemctl daemon-reload 2>/dev/null || true
-    systemctl enable --now paperledger-autoupdate.timer 2>/dev/null || true
-    echo "  auto-update timer installed ($AU_CAL; guard: AUTO_UPDATE=true, nightly additionally with AUTO_UPDATE_NIGHTLY=true)."
-  fi
+  systemctl daemon-reload 2>/dev/null || true
+  systemctl enable paperledger-autoupdate.timer >/dev/null 2>&1 || true
+  systemctl restart paperledger-autoupdate.timer 2>/dev/null || true
+  echo "  auto-update timer set to: $AU_CAL (guard: AUTO_UPDATE=true, nightly additionally with AUTO_UPDATE_NIGHTLY=true)."
   echo "Update complete: $LOCAL_VER -> $REMOTE_VER (channel $CHANNEL, health check passed)."
   echo "Backup of the previous version: $BAK"
 else

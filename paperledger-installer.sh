@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.9m"
+VERSION="0.0.9n"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -4560,14 +4560,27 @@ def env_write(cfg):
     os.chmod(ENV_PATH, 0o600)
 
 
-def autoupdate_oncalendar(freq, hhmm):
+def autoupdate_oncalendar(freq, hhmm, tz=""):
     """OnCalendar-Ausdruck des Auto-Update-Timers fuer die eingestellte
-    Frequenz/Uhrzeit (daily / weekly = montags / monthly = jeweils am 1.)."""
+    Frequenz/Uhrzeit (daily / weekly = montags / monthly = jeweils am 1.).
+    `tz` haengt die konfigurierte Zeitzone an den Ausdruck (systemd
+    versteht einen Zeitzonen-Suffix): die Uhrzeit gilt dann z.B. in
+    Europe/Berlin - unabhaengig davon, auf welche Zeitzone der Container
+    selbst steht (Debian-LXC laufen standardmaessig auf UTC)."""
     if freq == "weekly":
-        return "Mon *-*-* %s:00" % hhmm
-    if freq == "monthly":
-        return "*-*-01 %s:00" % hhmm
-    return "*-*-* %s:00" % hhmm
+        cal = "Mon *-*-* %s:00" % hhmm
+    elif freq == "monthly":
+        cal = "*-*-01 %s:00" % hhmm
+    else:
+        cal = "*-*-* %s:00" % hhmm
+    if tz:
+        try:
+            from zoneinfo import ZoneInfo
+            ZoneInfo(tz)
+        except Exception:
+            return cal
+        cal += " " + tz
+    return cal
 
 
 def ensure_autoupdate_timer(freq, hhmm):
@@ -4575,6 +4588,9 @@ def ensure_autoupdate_timer(freq, hhmm):
     Frequenz/Uhrzeit neu und laedt ihn (daemon-reload + restart). Der
     Guard im update-Befehl entscheidet anhand der .env, ob der Lauf
     wirklich aktualisiert."""
+    # Zeitzone der Buchungseinstellung als Kalender-Suffix: die Uhrzeit
+    # gilt dann in der Zeitzone des Nutzers, nicht in der des Containers
+    cal = autoupdate_oncalendar(freq, hhmm, (env_read("EBK_TIMEZONE") or "").strip())
     timer_path = "/etc/systemd/system/paperledger-autoupdate.timer"
     unit = ("[Unit]\n"
             "Description=Paperledger - automatic update check\n\n"
@@ -4582,7 +4598,7 @@ def ensure_autoupdate_timer(freq, hhmm):
             "OnCalendar=%s\n"
             "Persistent=true\n\n"
             "[Install]\n"
-            "WantedBy=timers.target\n") % autoupdate_oncalendar(freq, hhmm)
+            "WantedBy=timers.target\n") % cal
     try:
         with open(timer_path, "w", encoding="utf-8") as fh:
             fh.write(unit)
@@ -4967,6 +4983,11 @@ def do_save(cfg):
                 healthz = True
                 break
             time.sleep(1)
+    # Auto-Update-Timer mit den gespeicherten Werten angleichen (Zeitzone
+    # aus EBK_TIMEZONE als Kalender-Suffix - der Container selbst steht
+    # oft auf UTC, die eingestellte Uhrzeit soll aber lokale Zeit sein)
+    ensure_autoupdate_timer(cfg.get("auto_update_freq") or "daily",
+                            cfg.get("auto_update_time") or "04:30")
     return {"ok": True, "service_started": started, "healthz": healthz,
             "webhook_url": "http://%s:%d/webhook/paperless" % (container_ip(), BRIDGE_PORT),
             "dry_run": cfg["dry_run"], "notes": notes,
@@ -5564,6 +5585,8 @@ de: {
   au_nightly_hint: "Achtung: Nightly-Builds sind weniger getestet. Mit diesem Schalter installiert der Timer automatisch neue Nightly-Versionen - pr\u00fcfe danach deine Buchungen (Tag 'Paperless'). Ohne den Schalter passiert auf dem Nightly-Kanal nichts.",
   au_saved: "Gespeichert - der systemd-Timer wurde angepasst.",
   au_timer_fail: "Hinweis: der Timer konnte im Container nicht neu geschrieben werden - beim n\u00e4chsten 'update'-Lauf wird er nachinstalliert.",
+  au_server_now: "Containerzeit: {t} (dort gilt der Timer, nicht die Uhr deines Browsers).",
+  au_next: "Geplanter n\u00e4chster Lauf: {t}.",
   ver_label: "Version",
   ver_check: "Nach Updates suchen",
   ver_latest: "Letzte \u00c4nderungen",
@@ -5865,6 +5888,8 @@ en: {
   au_nightly_hint: "Warning: nightly builds are less tested. With this switch the timer installs new nightly versions automatically - review your bookings afterwards (tag 'Paperless'). Without the switch nothing happens on the nightly channel.",
   au_saved: "Saved - the systemd timer was adjusted.",
   au_timer_fail: "Note: the timer could not be rewritten in the container - the next 'update' run installs it.",
+  au_server_now: "Container time: {t} (the timer follows that clock, not your browser).",
+  au_next: "Scheduled next run: {t}.",
   ver_label: "Version",
   ver_check: "Check for updates",
   ver_latest: "Latest changes",
@@ -6708,7 +6733,10 @@ async function auSave(){
     document.getElementById("auNightly").checked = !!r.nightly;
     if (st){
       st.className = "status " + (r.timer_ok === false ? "warn" : "ok");
-      st.textContent = t("au_saved") + (r.timer_ok === false ? " " + t("au_timer_fail") : "");
+      let msg = t("au_saved") + (r.timer_ok === false ? " " + t("au_timer_fail") : "");
+      if (r.server_now) msg += " " + tf("au_server_now", {t: r.server_now});
+      if (r.enabled && r.next_run) msg += " " + tf("au_next", {t: r.next_run});
+      st.textContent = msg;
     }
   } catch (e) { if (st){ st.className = "status err"; st.textContent = String(e); } }
 }
@@ -8479,9 +8507,24 @@ class Handler(BaseHTTPRequestHandler):
             LOG("Auto-update %s (freq=%s, time=%s, nightly=%s)"
                 % ("enabled" if enabled else "disabled", freq, au_time, nightly))
             timer_ok = ensure_autoupdate_timer(freq, au_time) if enabled else None
+            # Transparenz: Containerzeit + geplanter naechster Lauf -
+            # der Timer bewertet OnCalendar in der Zeitzone des Ausdrucks,
+            # nicht unbedingt der lokalen Uhr des Browsers
+            next_run = None
+            if enabled and timer_ok:
+                try:
+                    r = subprocess.run(
+                        ["systemctl", "show", "paperledger-autoupdate.timer",
+                         "--property=NextElapseUSecRealtime", "--value"],
+                        capture_output=True, text=True, timeout=10)
+                    next_run = (r.stdout or "").strip().splitlines()[0] or None
+                except Exception:
+                    next_run = None
             self._json(200, {"ok": True, "enabled": enabled, "freq": freq,
                              "time": au_time, "nightly": nightly,
-                             "timer_ok": timer_ok})
+                             "timer_ok": timer_ok, "next_run": next_run,
+                             "server_now": time.strftime("%Y-%m-%d %H:%M:%S"),
+                             "server_tz": (time.tzname or [""])[0]})
         elif self.path == "/api/updatecheck":
             # lang waehlt die Changelog-Sprache (CHANGELOG_DE.md / CHANGELOG.md)
             if not self._perm("updates"):
@@ -8764,7 +8807,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.9m' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.9n' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by
@@ -8993,18 +9036,25 @@ then
       && echo "  update command refreshed."
   fi
   sed -i '/^UPDATE_ALLOW_DOWNGRADE=/d' "$ENV_FILE" 2>/dev/null || true
-  # Auto-Update-Timer fehlt noch (aeltere Installation)? Selbst einrichten -
-  # mit der in der .env gespeicherten Frequenz/Uhrzeit (Standard: taeglich 04:30).
-  if [ ! -f /etc/systemd/system/paperledger-autoupdate.timer ]; then
-    AU_FREQ="$(grep '^AUTO_UPDATE_FREQ=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
-    AU_TIME="$(grep '^AUTO_UPDATE_TIME=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
-    [ -n "$AU_TIME" ] || AU_TIME="04:30"
-    case "$AU_FREQ" in
-      weekly)  AU_CAL="Mon *-*-* $AU_TIME:00" ;;
-      monthly) AU_CAL="*-*-01 $AU_TIME:00" ;;
-      *)       AU_CAL="*-*-* $AU_TIME:00" ;;
-    esac
-    cat > /etc/systemd/system/paperledger-autoupdate.service <<'AU_SVC_EOF'
+  # Auto-Update-Timer mit den .env-Werten neu schreiben (Frequenz,
+  # Uhrzeit, Zeitzone). systemd bewertet OnCalendar in der Zeitzone
+  # des Ausdrucks - ohne Suffix gilt die Container-Zeitzone (Debian-LXC
+  # laufen standardmaessig auf UTC). Die Buchungs-Zeitzone
+  # (EBK_TIMEZONE) wird daher als Suffix angehaengt, wenn systemd-analyze
+  # den Ausdruck akzeptiert.
+  AU_FREQ="$(grep '^AUTO_UPDATE_FREQ=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+  AU_TIME="$(grep '^AUTO_UPDATE_TIME=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+  AU_TZ="$(grep '^EBK_TIMEZONE=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+  [ -n "$AU_TIME" ] || AU_TIME="04:30"
+  case "$AU_FREQ" in
+    weekly)  AU_CAL="Mon *-*-* $AU_TIME:00" ;;
+    monthly) AU_CAL="*-*-01 $AU_TIME:00" ;;
+    *)       AU_CAL="*-*-* $AU_TIME:00" ;;
+  esac
+  if [ -n "$AU_TZ" ] && systemd-analyze calendar "$AU_CAL $AU_TZ" >/dev/null 2>&1; then
+    AU_CAL="$AU_CAL $AU_TZ"
+  fi
+  cat > /etc/systemd/system/paperledger-autoupdate.service <<'AU_SVC_EOF'
 [Unit]
 Description=Paperledger - automatic update (guard: AUTO_UPDATE in the .env)
 
@@ -9012,7 +9062,7 @@ Description=Paperledger - automatic update (guard: AUTO_UPDATE in the .env)
 Type=oneshot
 ExecStart=/usr/local/bin/update --auto
 AU_SVC_EOF
-    cat > /etc/systemd/system/paperledger-autoupdate.timer <<AU_TMR_EOF
+  cat > /etc/systemd/system/paperledger-autoupdate.timer <<AU_TMR_EOF
 [Unit]
 Description=Paperledger - automatic update check
 
@@ -9023,10 +9073,10 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 AU_TMR_EOF
-    systemctl daemon-reload 2>/dev/null || true
-    systemctl enable --now paperledger-autoupdate.timer 2>/dev/null || true
-    echo "  auto-update timer installed ($AU_CAL; guard: AUTO_UPDATE=true, nightly additionally with AUTO_UPDATE_NIGHTLY=true)."
-  fi
+  systemctl daemon-reload 2>/dev/null || true
+  systemctl enable paperledger-autoupdate.timer >/dev/null 2>&1 || true
+  systemctl restart paperledger-autoupdate.timer 2>/dev/null || true
+  echo "  auto-update timer set to: $AU_CAL (guard: AUTO_UPDATE=true, nightly additionally with AUTO_UPDATE_NIGHTLY=true)."
   echo "Update complete: $LOCAL_VER -> $REMOTE_VER (channel $CHANNEL, health check passed)."
   echo "Backup of the previous version: $BAK"
 else
