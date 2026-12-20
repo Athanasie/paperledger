@@ -63,6 +63,14 @@ and this project adheres to
   navigation ("General" / "Mail account") and a close button - the
   mail account is a full sub-page now instead of a collapsible
   section (fields and test button unchanged).
+- Login: optional two-factor authentication (TOTP, RFC 6238,
+  stdlib only). Activate it in the settings ("General" page): the
+  page shows the secret for the authenticator app (Google
+  Authenticator, Aegis, 2FAS, ...) and activates 2FA after a
+  verified code; disabling requires a valid current code. The
+  login form asks for the one-time code while 2FA is active.
+  Console fallback for a lost authenticator: --disable-2fa
+  (removes only the 2FA secret; a password reset keeps 2FA).
 
 ## [0.0.8] - 2026-12-20
 

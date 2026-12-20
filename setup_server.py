@@ -49,11 +49,16 @@ Endpoints (JSON, session cookie unless noted):
                            (always answers ok - no account enumeration)
   POST /api/pwreset        public: set a new password with a valid token
                            (single-use, 30 min, invalidates all sessions)
+  GET  /api/totpstate      is 2FA enabled?
+  POST /api/totpstart      generate a secret (not yet active) + otpauth URI
+  POST /api/totpverify     check the code and activate 2FA
+  POST /api/totpdisable    disable 2FA (requires a valid current code)
   POST /api/updatecheck    installed vs. remote version (read-only)
   POST /api/switchmain     set channel to main + allow one downgrade
   POST /api/finish         completes the setup; the server keeps running
 """
 
+import base64
 import configparser
 import hashlib
 import hmac
@@ -64,6 +69,7 @@ import secrets
 import smtplib
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -141,15 +147,61 @@ def load_auth():
     return None
 
 
-def check_login(email, password):
-    """Constant-time check; always runs the hash to avoid timing leaks."""
+def check_login(email, password, totp=""):
+    """Constant-time check; always runs the hash to avoid timing leaks.
+    With a stored 2FA secret the one-time code is required as well."""
     a = load_auth()
     if not a:
         time.sleep(0.5)
         return False
     calc = hash_password(password, a["salt"], int(a.get("iterations") or PBKDF2_ITERATIONS))
-    return (hmac.compare_digest(norm_email(email), a["email"])
-            and hmac.compare_digest(calc, a["hash"]))
+    ok = (hmac.compare_digest(norm_email(email), a["email"])
+          and hmac.compare_digest(calc, a["hash"]))
+    if ok and a.get("totp_secret"):
+        ok = totp_ok(a["totp_secret"], totp)
+    return ok
+
+
+# ---- 2FA (TOTP, RFC 6238) - stdlib only, no third-party code ----
+
+TOTP_PENDING = {}           # session token -> [secret, expires]
+TOTP_PENDING_LOCK = threading.Lock()
+TOTP_PENDING_TTL = 600      # a started activation expires after 10 min
+
+
+def totp_generate_secret():
+    return base64.b32encode(secrets.token_bytes(20)).decode("ascii")
+
+
+def totp_code(secret_b32, offset=0):
+    """RFC 6238: HMAC-SHA1, 6 digits, 30-second step."""
+    key = base64.b32decode(secret_b32, casefold=True)
+    counter = int(time.time() // 30) + offset
+    digest = hmac.new(key, counter.to_bytes(8, "big"), hashlib.sha1).digest()
+    o = digest[-1] & 0x0F
+    return "%06d" % ((struct.unpack(">I", digest[o:o + 4])[0] & 0x7FFFFFFF) % 1000000)
+
+
+def totp_ok(secret_b32, code):
+    """Checks the code for the current step and +/- 1 step of drift."""
+    if not secret_b32 or not re.match(r"^[0-9]{6}$", code or ""):
+        return False
+    for off in (-1, 0, 1):
+        if hmac.compare_digest(totp_code(secret_b32, off), code):
+            return True
+    return False
+
+
+def totp_uri(secret_b32, email):
+    return ("otpauth://totp/PaperLedger:%s?secret=%s&issuer=PaperLedger"
+            "&algorithm=SHA1&digits=6&period=30"
+            % (urllib.parse.quote(email), secret_b32))
+
+
+def auth_save(a):
+    with open(AUTH_PATH, "w", encoding="utf-8") as fh:
+        json.dump(a, fh)
+    os.chmod(AUTH_PATH, 0o600)
 
 
 def create_session():
@@ -238,14 +290,17 @@ def read_password():
 
 
 def write_auth(email, password):
-    """Store login credentials (PBKDF2) in setup.auth."""
+    """Store login credentials (PBKDF2) in setup.auth. An existing 2FA
+    secret survives password changes (mail reset or console password
+    change)."""
+    prev = load_auth() or {}
     salt = secrets.token_hex(16)
     rec = {"email": email, "salt": salt,
            "hash": hash_password(password, salt),
            "iterations": PBKDF2_ITERATIONS}
-    with open(AUTH_PATH, "w", encoding="utf-8") as fh:
-        json.dump(rec, fh)
-    os.chmod(AUTH_PATH, 0o600)
+    if prev.get("totp_secret"):
+        rec["totp_secret"] = prev["totp_secret"]
+    auth_save(rec)
 
 
 def cmd_set_login():
@@ -299,6 +354,26 @@ def cmd_reset_login():
         return 1
     print("The setup page shows the account creation on the next visit.")
     print("Mail account settings and the saved configuration are kept.")
+    return 0
+
+
+def cmd_disable_2fa():
+    """
+    Console fallback for a lost authenticator: removes ONLY the 2FA
+    secret from setup.auth. The password stays untouched - the login
+    works again without a one-time code afterwards.
+    """
+    a = load_auth()
+    if not a:
+        print("No login account exists (%s missing) - nothing to do." % AUTH_PATH)
+        return 1
+    if not a.get("totp_secret"):
+        print("2FA is not enabled - nothing to do.")
+        return 1
+    del a["totp_secret"]
+    auth_save(a)
+    print("2FA disabled for the login account '%s'." % a["email"])
+    print("The login works with e-mail and password only again.")
     return 0
 
 
@@ -1583,6 +1658,22 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <span id="verOut" class="mono"></span></div>
   </div>
   <div class="hint" id="verRes"></div>
+  <hr>
+  <h3 id="lbl2fa"></h3>
+  <div class="hint" id="totpState"></div>
+  <div class="row" style="margin-top:10px">
+    <div><button class="sec" id="totpOn"></button></div>
+    <div><button class="sec hidden" id="totpOff"></button></div>
+  </div>
+  <div class="hidden" id="totpBox">
+    <div class="hint" id="totpHint"></div>
+    <div class="mono" id="totpSecret" style="word-break:break-all"></div>
+    <div class="row" style="margin-top:10px">
+      <div><label id="lblTotpCode"></label><input type="text" id="totpCode" inputmode="numeric" maxlength="6" style="max-width:140px"></div>
+    </div>
+    <button class="sec" id="totpGo"></button>
+    <div class="status" id="totpStatus"></div>
+  </div>
   </div>
   <div class="hidden" id="pageMail">
   <div class="hint" id="mailHint" style="margin-top:0"></div>
@@ -1782,6 +1873,20 @@ de: {
   mail_section: "Mail-Konto",
   set_back: "Schlie\u00dfen",
   nav_general: "Allgemein",
+  totp_hdr: "Zwei-Faktor-Authentifizierung (2FA)",
+  totp_label: "2FA-Code (6 Stellen)",
+  totp_on: "Aktivieren",
+  totp_off: "Deaktivieren",
+  totp_state_on: "2FA ist aktiv: die Anmeldung verlangt zus\u00e4tzlich einen 6-stelligen Einmalcode aus deiner Authenticator-App.",
+  totp_state_off: "2FA ist nicht aktiv: die Anmeldung l\u00e4uft nur mit E-Mail und Passwort.",
+  totp_hint_on: "Diesen Geheimschl\u00fcssel in eine Authenticator-App aufnehmen (z. B. Google Authenticator, Aegis, 2FAS), dann den aktuellen 6-stelligen Code eingeben und best\u00e4tigen.",
+  totp_hint_off: "Zum Deaktivieren den aktuellen 6-stelligen Code aus der Authenticator-App eingeben.",
+  totp_code: "6-stelliger Code",
+  totp_go_on: "Pr\u00fcfen und aktivieren",
+  totp_go_off: "Mit Code deaktivieren",
+  totp_bad: "Code falsch oder abgelaufen.",
+  totp_done: "2FA ist jetzt aktiv.",
+  totp_offdone: "2FA ist jetzt deaktiviert.",
   mail_hint: "SMTP versendet Mails (u. a. den sp\u00e4teren Passwort-Reset). IMAP ist f\u00fcr die sp\u00e4tere Option reserviert, Rechnungen direkt aus dem Postfach zu laden - jetzt konfigurierbar, gelesen wird es noch nicht. Alternativ l\u00e4sst sich die [mail]-Sektion der setup.ini von Hand bearbeiten.",
   mail_user: "Postfach-Login (gemeinsam)",
   mail_pass: "Postfach-Passwort",
@@ -1944,6 +2049,20 @@ en: {
   mail_section: "Mail account",
   set_back: "Close",
   nav_general: "General",
+  totp_hdr: "Two-factor authentication (2FA)",
+  totp_label: "2FA code (6 digits)",
+  totp_on: "Enable",
+  totp_off: "Disable",
+  totp_state_on: "2FA is active: the login additionally requires a 6-digit one-time code from your authenticator app.",
+  totp_state_off: "2FA is not active: the login uses e-mail and password only.",
+  totp_hint_on: "Add this secret to an authenticator app (e.g. Google Authenticator, Aegis, 2FAS), then enter the current 6-digit code and confirm.",
+  totp_hint_off: "To disable 2FA enter the current 6-digit code from your authenticator app.",
+  totp_code: "6-digit code",
+  totp_go_on: "Verify and enable",
+  totp_go_off: "Disable with code",
+  totp_bad: "Code wrong or expired.",
+  totp_done: "2FA is now active.",
+  totp_offdone: "2FA is now disabled.",
   mail_hint: "SMTP sends mails (including the later password reset). IMAP is reserved for the later option to fetch invoices directly from the mailbox - configurable now, nothing reads it yet. Alternatively edit the [mail] section of setup.ini by hand.",
   mail_user: "Mailbox login (shared)",
   mail_pass: "Mailbox password",
@@ -2037,6 +2156,10 @@ function applyI18n(){
   document.getElementById("setBack").textContent = t("set_back");
   document.getElementById("navGeneral").textContent = t("nav_general");
   document.getElementById("navMail").textContent = t("mail_section");
+  document.getElementById("lbl2fa").textContent = t("totp_hdr");
+  document.getElementById("totpOn").textContent = t("totp_on");
+  document.getElementById("totpOff").textContent = t("totp_off");
+  document.getElementById("lblTotpCode").textContent = t("totp_code");
   document.getElementById("mailHint").textContent = t("mail_hint");
   document.getElementById("lblMailUser").textContent = t("mail_user");
   document.getElementById("lblMailFrom").textContent = t("mail_from");
@@ -2126,11 +2249,64 @@ async function testMail(){
   } finally { b.disabled = false; }
 }
 
+let totpMode = "";   // "" | "enable" | "disable"
+async function totpLoad(){
+  let r;
+  try { r = await api("/api/totpstate"); } catch (e) { return; }
+  if (r.error) return;
+  const st = document.getElementById("totpState");
+  const on = !!r.enabled;
+  st.textContent = on ? t("totp_state_on") : t("totp_state_off");
+  document.getElementById("totpOn").classList.toggle("hidden", on);
+  document.getElementById("totpOff").classList.toggle("hidden", !on);
+}
+async function totpStart(){
+  const st = document.getElementById("totpStatus");
+  const r = await api("/api/totpstart", {});
+  if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
+  totpMode = "enable";
+  document.getElementById("totpSecret").textContent = r.secret;
+  document.getElementById("totpHint").textContent = t("totp_hint_on");
+  document.getElementById("lblTotpCode").textContent = t("totp_code");
+  document.getElementById("totpGo").textContent = t("totp_go_on");
+  document.getElementById("totpCode").value = "";
+  st.className = "status"; st.textContent = "";
+  document.getElementById("totpBox").classList.remove("hidden");
+}
+function totpAskOff(){
+  totpMode = "disable";
+  document.getElementById("totpSecret").textContent = "";
+  document.getElementById("totpHint").textContent = t("totp_hint_off");
+  document.getElementById("lblTotpCode").textContent = t("totp_code");
+  document.getElementById("totpGo").textContent = t("totp_go_off");
+  document.getElementById("totpCode").value = "";
+  const st = document.getElementById("totpStatus");
+  st.className = "status"; st.textContent = "";
+  document.getElementById("totpBox").classList.remove("hidden");
+}
+async function totpGoFn(){
+  const st = document.getElementById("totpStatus");
+  const b = document.getElementById("totpGo");
+  if (b.disabled) return;
+  b.disabled = true;
+  try {
+    const r = await api("/api/totpverify",
+      {code: document.getElementById("totpCode").value.trim(),
+       mode: totpMode === "disable" ? "disable" : "enable"});
+    if (r.error){ st.className = "status err"; st.textContent = t("totp_bad"); return; }
+    st.className = "status ok";
+    st.textContent = r.enabled ? t("totp_done") : t("totp_offdone");
+    document.getElementById("totpBox").classList.add("hidden");
+    await totpLoad();
+  } finally { b.disabled = false; }
+}
+
 function showSetPage(p){
   document.getElementById("pageGeneral").classList.toggle("hidden", p !== "general");
   document.getElementById("pageMail").classList.toggle("hidden", p !== "mail");
   document.getElementById("navGeneral").classList.toggle("on", p === "general");
   document.getElementById("navMail").classList.toggle("on", p === "mail");
+  if (p === "general") totpLoad();
   if (p === "mail" && data.logged) loadMail(false);
 }
 document.getElementById("settingsBtn").onclick = function(){
@@ -2145,6 +2321,9 @@ document.getElementById("navGeneral").onclick = () => showSetPage("general");
 document.getElementById("navMail").onclick = () => showSetPage("mail");
 document.getElementById("mailSave").onclick = saveMail;
 document.getElementById("mailTest").onclick = testMail;
+document.getElementById("totpOn").onclick = totpStart;
+document.getElementById("totpOff").onclick = totpAskOff;
+document.getElementById("totpGo").onclick = totpGoFn;
 document.getElementById("selLang").onchange = function(){
   localStorage.setItem("pl_lang", this.value); LANG = this.value;
   applyI18n();
@@ -2331,6 +2510,8 @@ function showLogin(errMsg){
   '<input type="text" id="lemail" autocomplete="username">' +
   '<label>' + t("password") + '</label>' +
   '<input type="password" id="lpass" autocomplete="current-password">' +
+  (data.totp ? '<label>' + t("totp_label") + '</label>' +
+   '<input type="text" id="ltotp" inputmode="numeric" autocomplete="one-time-code" maxlength="6">' : '') +
   '<button type="submit" id="go">' + t("login_btn") + '</button>' +
   '<div class="hint">' + t("login_hint") + '</form>' +
   '<div class="hint" style="margin-top:14px"><button class="sec" id="pwForgot" style="margin:0">' +
@@ -2346,7 +2527,8 @@ function showLogin(errMsg){
         method: "POST",
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({email: document.getElementById("lemail").value.trim(),
-                              password: document.getElementById("lpass").value})
+                              password: document.getElementById("lpass").value,
+                              totp: (document.getElementById("ltotp") || {}).value || ""})
       });
       if (res.status === 200) { data.logged = true; init(); }
       else if (res.status === 429) { showLogin((await res.json()).error); }
@@ -2900,6 +3082,7 @@ document.getElementById("warnDays").value = warnDays();
 async function init(){
   let mode = {account: true};
   try { mode = await (await fetch("/api/authmode")).json(); } catch (e) {}
+  data.totp = !!mode.totp;
   if (!mode.account) { showCreateAccount(""); return; }
   try {
     data.state = await api("/api/state");
@@ -3123,8 +3306,10 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         elif self.path == "/api/authmode":
             # public: tells the page whether to show the first-run account
-            # creation or the login form
-            self._json(200, {"account": load_auth() is not None})
+            # creation or the login form (and whether 2FA is active)
+            a = load_auth()
+            self._json(200, {"account": a is not None,
+                             "totp": bool(a and a.get("totp_secret"))})
         elif self.path == "/api/updatestatus":
             # public BY DESIGN: during an update the setup server restarts,
             # which discards every login session - the page must still be
@@ -3166,6 +3351,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(401, {"error": "not logged in"})
                 return
             self._json(200, do_mailconfig_get())
+        elif self.path == "/api/totpstate":
+            if not self._authed():
+                self._json(401, {"error": "not logged in"})
+                return
+            a = load_auth()
+            self._json(200, {"enabled": bool(a and a.get("totp_secret"))})
         else:
             self._json(404, {"error": "not found"})
 
@@ -3211,7 +3402,8 @@ class Handler(BaseHTTPRequestHandler):
                                           "Try again in %d seconds." % left})
                 return
             payload = self._body()
-            if check_login(payload.get("email", ""), payload.get("password", "")):
+            if check_login(payload.get("email", ""), payload.get("password", ""),
+                           payload.get("totp", "")):
                 fail_reset(ip)
                 tok = create_session()
                 body = json.dumps({"ok": True}).encode("utf-8")
@@ -3331,6 +3523,59 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, do_mailconfig_post(payload))
         elif self.path == "/api/mailtest":
             self._json(200, do_mailtest())
+        elif self.path == "/api/totpstart":
+            # generate a secret that is NOT yet active; it becomes active
+            # only after a successful /api/totpverify. Bound to the session.
+            a = load_auth()
+            if not a:
+                self._json(409, {"error": "no login account"})
+                return
+            if a.get("totp_secret"):
+                self._json(409, {"error": "2FA is already enabled"})
+                return
+            secret = totp_generate_secret()
+            tok = self._session_token()
+            with TOTP_PENDING_LOCK:
+                now = time.time()
+                for k in [k for k, v in TOTP_PENDING.items() if v[1] < now]:
+                    del TOTP_PENDING[k]
+                TOTP_PENDING[tok] = [secret, now + TOTP_PENDING_TTL]
+            self._json(200, {"secret": secret, "uri": totp_uri(secret, a["email"])})
+        elif self.path == "/api/totpverify":
+            # activate 2FA (pending start) or - with mode="disable" -
+            # disable it; both need a valid current code.
+            a = load_auth()
+            if not a:
+                self._json(409, {"error": "no login account"})
+                return
+            code = str(payload.get("code", "")).strip()
+            if payload.get("mode") == "disable":
+                if not a.get("totp_secret"):
+                    self._json(409, {"error": "2FA is not enabled"})
+                    return
+                if not totp_ok(a["totp_secret"], code):
+                    self._json(400, {"error": "code wrong or expired"})
+                    return
+                del a["totp_secret"]
+                auth_save(a)
+                LOG("2FA disabled from the setup page")
+                self._json(200, {"enabled": False})
+                return
+            tok = self._session_token()
+            with TOTP_PENDING_LOCK:
+                rec = TOTP_PENDING.get(tok)
+            if not rec or rec[1] < time.time():
+                self._json(400, {"error": "no 2FA activation started (or expired)"})
+                return
+            if not totp_ok(rec[0], code):
+                self._json(400, {"error": "code wrong or expired"})
+                return
+            a["totp_secret"] = rec[0]
+            auth_save(a)
+            with TOTP_PENDING_LOCK:
+                TOTP_PENDING.pop(tok, None)
+            LOG("2FA enabled for the login account")
+            self._json(200, {"enabled": True})
         elif self.path == "/api/updatecheck":
             # lang waehlt die Changelog-Sprache (CHANGELOG_DE.md / CHANGELOG.md)
             self._json(200, do_updatecheck(payload.get("lang", "en")))
@@ -3361,6 +3606,8 @@ def main():
         sys.exit(cmd_set_login())
     if "--reset-login" in sys.argv:
         sys.exit(cmd_reset_login())
+    if "--disable-2fa" in sys.argv:
+        sys.exit(cmd_disable_2fa())
     global TLS_ON
     global RESOLVED_PORT
     RESOLVED_PORT = None

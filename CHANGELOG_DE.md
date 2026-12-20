@@ -69,6 +69,15 @@ und dieses Projekt folgt
   Navigation („Allgemein" / „Mail-Konto") und Schließen-Button - das
   Mail-Konto ist damit eine vollwertige Unterseite statt einer
   ausklappbaren Sektion (Felder und Test-Button unverändert).
+- Anmeldung: optionale Zwei-Faktor-Authentifizierung (TOTP, RFC 6238,
+  nur Standardbibliothek). Aktivieren in den Einstellungen (Seite
+  „Allgemein"): die Seite zeigt den Geheimschlüssel für die
+  Authenticator-App (Google Authenticator, Aegis, 2FAS, ...) und
+  aktiviert 2FA nach einem geprüften Code; das Deaktivieren verlangt
+  einen gültigen aktuellen Code. Das Anmeldeformular fragt den
+  Einmalcode ab, solange 2FA aktiv ist. Konsolen-Fallback bei
+  verlorenem Authenticator: --disable-2fa (entfernt nur das
+  2FA-Geheimnis; ein Passwort-Reset behält 2FA).
 
 ## [0.0.8] - 2026-12-20
 
