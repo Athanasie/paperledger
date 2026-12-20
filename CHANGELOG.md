@@ -6,8 +6,436 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.0] - 2026-12-20
 
+### Added
+- Nightly banner: instances on the nightly channel show a distinct
+  NIGHTLY banner at the top of the page instead of the beta banner -
+  it is visible immediately, even on the login page, because the
+  server injects the channel on every page load. Switching the channel
+  in the settings updates the banner without a reload.
+
+- Reset button on the general settings page (signal red, like the
+  confirm button in the dialog): deletes the complete
+  service configuration (.env: Paperless-ngx, ezBookkeeping,
+  SparkyBudget, mail import, booking target, sender rules, webhook
+  token), stops the bridge and returns to the first-run setup.
+  Deliberately kept BY DEFAULT: accounts (always), the mail account,
+  backups, the booking history (state.db) and the auto-update timer -
+  each of those four is additionally deletable via opt-in checkboxes in
+  the reset dialog (with warnings: the booking history protects
+  against duplicate bookings, backups are the only way back). The
+  button needs the 'services' right and a confirmation checkbox; it
+  only shows on configured instances.
+
+- Sessions survive update restarts: the setup server now persists its
+  login sessions to `sessions.json` in the container (0600, included in
+  backups). An automatic update used to kill every session with the
+  server restart - the open tab was thrown to the login page and never
+  reloaded itself. Sessions now survive, and the page's background check
+  notices the version change and reloads once, directly after the
+  update - while staying logged in, so the update popup with the
+  changelog appears without any interaction.
+
+- Blind-tab fix for the version check: the background poll now also
+  asks the public update status when the session is gone (expired or
+  killed by an update restart). An open tab therefore always notices a
+  new version and reloads exactly once - even from the login view.
+
+- Update popup hardened: the modal opens first and the text is
+  assigned afterwards (with a plain-text fallback), so no formatting
+  or translation error can suppress the popup anymore.
+
+- The activity log now also shows automatic update runs: the auto
+  update timer runs under its own unit (`paperledger-autoupdate`),
+  which was missing from the journal filter - automatic updates were
+  therefore invisible in the activity log and the log export.
+
+- Parallel booking into BOTH services: the booking target is now
+  ezBookkeeping, SparkyBudget or both. The wizard and the 'Booking'
+  tab ask for the account and default category of each active target;
+  per correspondent you pick where the booking goes (like default /
+  ezBookkeeping / SparkyBudget / both) alongside the per-target
+  category. The correspondent list grows by itself - besides the
+  Paperless correspondents it includes every sender already processed
+  by the mail import (works without Paperless too). If one service
+  fails mid-booking, the other booking is kept and a retry only books
+  the missing target - no duplicates from retries.
+
+- SparkyBudget as an alternative booking target: the booking target
+  (ezBookkeeping or SparkyBudget) is selectable in the first-run wizard
+  and on the new "Booking" settings tab - switching keeps the
+  credentials of both services. SparkyBudget has no API tokens: the
+  bridge logs in with the web login (SPARKY_USER/SPARKY_PASS) and books
+  via /addTransaction, setting the sub-category directly (the payee is
+  the correspondent); expenses are booked negative like a bank account.
+  Accounts and sub-categories load via the web UI's JSON endpoints.
+  Connection test with 0.01 EUR test booking (SparkyBudget has no
+  delete endpoint - the test booking stays visible and is labelled).
+
+- Reliable update popup: the update command only started writing its
+  notice marker in 0.0.9o, so the first update after that feature ran
+  with the old command and showed no popup. The server now tracks the
+  last version the page has seen (`last-seen-version`) and shows the
+  update popup itself whenever the installed version changes -
+  regardless of which update-script version ran. Dismissing the popup
+  acknowledges both sources.
+
+- Automatic page reload after backup restore and updates: a restore
+  replaces .env, accounts and history, so the page reloads itself
+  afterwards (all forms show the restored state instead of stale
+  values). Page-driven updates already reloaded on completion; an
+  open tab now also notices automatic updates - a slow background
+  check (every 60 s) shows the update popup and reloads the page when
+  the installed version changes.
+
+- Time input without fiddling: the auto-update time accepts 1500,
+  15.00 and 9,30 as well and normalizes them to HH:MM itself -
+  invalid values (24:00 and the like) are still rejected.
+
+- Dates are shown in the locally usual format everywhere on the page
+  (German: 21.12.2026, 14:35): the scheduled auto-update run, the
+  update popup, the history card, the backup list, the token expiry
+  and the "last booking" statistic. The log export file keeps ISO
+  dates on purpose (technical artifact).
+
+- Update notice popup: every completed update (manual or automatic)
+  now writes a marker; on the next page load a prominent popup shows
+  the version jump (from -> to, date, channel) and the changelog.
+  Dismissing it removes the marker, so automatic nightly installs are
+  no longer silent.
+
+- Backups: new settings sub-page. "Create backup" writes a compressed
+  archive of the application data (.env, setup.ini, setup.auth,
+  state.db) into the container (backups/, file mode 0600 - it
+  contains secrets). "Restore last backup" plus a list of the 10 most
+  recent backups with icons for restore, rename and delete. A restore
+  stops the bridge service while state.db is replaced and creates a
+  safety backup of the current state automatically - so a restore can
+  itself be undone.
+
+- Paperless-ngx as a loss-free on/off switch: on the settings
+  sub-page the switch, the status hint and the save button now sit
+  ABOVE the collapsible configuration. Unchecking only sets
+  PAPERLESS_ENABLED=false (webhook inactive) - URL, token, tag,
+  document type, webhook token and category assignments stay stored
+  and re-enabling needs no re-entry. The hint states this explicitly.
+
+- The first-run mail import checkbox now persists: checking "Set up
+  mail import" enables the import (MAILIMPORT_ENABLED=true) with the
+  first save; mailbox and rules are configured afterwards under
+  Settings, as the hint explains. The mail import switch on its
+  settings page was already loss-free.
+
+- Log export: the activity log can be downloaded from the protocol card
+  as a text file ("Export (anonymized)"). IP addresses, hostnames/domains
+  and e-mail addresses are masked automatically before the download -
+  each distinct value gets a stable pseudonym ([IP-1], [Host-1],
+  [E-Mail-1], ...), so relations in the log stay readable. Timestamps,
+  versions, file paths, systemd units and the public GitHub update host
+  remain visible; the file header records version, channel and
+  dry-run state for bug reports.
+
+- First-run service selection: the setup wizard now asks which
+  services PaperLedger should use - Paperless-ngx and/or mail import
+  (ezBookkeeping is always required as the booking target). The wizard
+  only shows the dialogs for the selected services, and Paperless-ngx
+  is optional overall: without it the bridge runs as a pure mail
+  import (PAPERLESS_ENABLED=false), the webhook stays inactive and
+  no Paperless URL/token is required.
+
+- Operations view after setup: once configured, the main page shows
+  only test functions, history, statistics and the activity log. The
+  service configuration moved to the new settings sub-pages
+  "Paperless-ngx" and "ezBookkeeping" (navigation order: General,
+  Account, Mail, Mail import, Paperless-ngx, ezBookkeeping, Updates).
+
+- History: the last bookings made by PaperLedger (documents and
+  mails, from state.db via /api/history) as their own card on the
+  main page - only PaperLedger's own data, nothing read back from
+  ezBookkeeping.
+
+- Auto-update is configurable: frequency (daily, weekly on Mondays,
+  monthly on the 1st) and time (HH:MM) can be set on the Updates
+  page; the systemd timer is rewritten accordingly. A separate
+  warning-guarded switch enables auto-updates on the nightly channel
+  (AUTO_UPDATE_NIGHTLY) - without it, auto-update stays main-only.
+
+- Mail import, phase 1 (mail text): the bridge service can now watch
+  the mailbox (IMAP from setup.ini) in a configurable interval and
+  book amount and date from the mail text directly into ezBookkeeping
+  - with the usual per-sender category and account, the booking time
+  from the mail, the Paperless tag and dry-run support. Safety rules:
+  nothing is booked without a sender whitelist, mails are never
+  deleted, only marked as read, every mail is deduplicated by its
+  Message-ID (state.db) and skipped mails are logged. PDF attachments
+  are not evaluated yet (phase 2: upload to Paperless-ngx).
+
+- New "Mail import" sub-page in the settings: enable/interval/sender
+  whitelist/subject keywords/unread-only/first-fetch window, plus an
+  analysis button that examines the last ~10 mails without booking
+  anything and without setting any flags (readonly, dry-run, works
+  without an ezBookkeeping connection). Saving restarts the bridge.
+
+- New fine-grained permission "Mail import"; existing accounts receive
+  it together with the mail permission (whoever may configure the
+  mailbox may configure the mail import), explicit assignments stay
+  untouched.
+
+- Booking safety net: a configurable maximum amount per booking
+  (MAX_BOOKING_EUR, field on the booking page, 0 = off). Amounts
+  above it are deliberately NOT booked and only logged.
+
+- Duplicate hint: if an identical amount was already booked within
+  the last 3 days, a warning goes into the log and a note into the
+  booking comment - catches invoices that arrive twice (paper and
+  mail, or a resent mail).
+
+- Invoice numbers are extracted from the document/mail text and
+  appended to the booking comment ("| Nr: ...").
+
+- Statistics on the activity log card: total bookings (documents +
+  mails), their sum, the last booking - and a warning when the
+  container's free disk space drops below 500 MB.
+
+- Mail import, phase 2 (PDF attachments): in mode "Auto" a PDF
+  attachment from a whitelisted mail is uploaded to Paperless-ngx via
+  its API - OCR and the existing workflow take over the booking, so
+  scanned invoices land in ezBookkeeping with the full pipeline
+  (correspondent detection, category, account). Mails without a PDF
+  keep being booked from the mail text; exactly one path per message.
+  The mode is selectable on the "Mail import" sub-page (Auto / mail
+  text only), the analysis button reports what would be uploaded.
+
+- Error notifications by mail: a new "Notifications to" field on the
+  "Mail" sub-page (setup.ini, [mail] notify_to). When a booking or
+  the mail import fails, the bridge sends a short error mail via the
+  configured SMTP account - throttled to at most one mail every 30
+  minutes; empty field = off.
+
+- Prometheus endpoint: the bridge serves /metrics on port 8080
+  (bookings_total by source, errors_total, dry_run, up) - usable
+  with Prometheus or Home Assistant RESTful sensors. Like /healthz
+  it answers without a token (LAN only, no amounts or secrets in it).
+
+- Auto-update (main channel): a daily systemd timer in the container
+  (04:30, Persistent) runs "update --auto". A switch on the "Updates"
+  sub-page controls it (AUTO_UPDATE in the .env); the timer itself
+  double-checks channel and switch and does nothing on the nightly
+  channel or when disabled. Updates run with backup and rollback like
+  a manual update. The timer ships with fresh installs and installs
+  itself on existing containers with the next update run.
+
+- Mail import, reworked rules: the sender filter is now a blacklist
+  (empty = all senders allowed; addresses or domains) - with many
+  potential invoice senders a whitelist was too much effort. Subject
+  keywords now ALWAYS apply, with sensible default terms preselected
+  (invoice, Rechnung, payment, order, ...). The mode dropdown now has
+  three short options - Auto / mail text only / PDF attachments only -
+  with the details as tooltips, and Auto/PDF show a warning about
+  possible duplicate bookings when Paperless-ngx is configured
+  (same invoice via document AND mailbox).
+
+### Changed
+- Version numbering: the beta continues with 0.1.0; the following
+  main releases count 0.1.1, 0.1.2, ... and significant new features
+  (further services like Nextcloud) bump the minor version (0.2.0).
+  Nightly builds keep the letter suffix of their main release
+  (0.1.0a, 0.1.0b, ..., 0.1.0z, 0.1.0aa, ...); the first stable
+  release will be 1.0.0.
+
+- The page header is just "Paperledger" now - the suffix "setup
+  (Paperless-ngx -> ezBookkeeping)" is gone.
+
+- The account and default-category fields now follow the booking
+  target: with only SparkyBudget selected, the ezBookkeeping fields
+  ("account for expenses", "default category") are hidden (and vice
+  versa) - in the wizard and in the settings. The stored values are
+  kept: hiding only affects the form, and saving an empty field
+  keeps the stored value as before.
+
+- Version scheme: after `0.0.9z` the letter suffix continues with two
+  letters (`0.0.9aa`, `0.0.9ab`, ...), spreadsheet-style. The version
+  comparison in the setup page and the update command handles
+  multi-letter suffixes correctly (GNU `sort -V` would sort `aa`
+  before `z` and is no longer used for that).
+
+### Fixed
+- Page error after login with SparkyBudget as the only booking
+  target: the stored ezBookkeeping URL is kept when switching targets
+  (deliberately - no data loss), but the form pre-fill still wrote it
+  into the ezBookkeeping URL field - which is not rendered for a
+  Sparky-only target. The pre-fill now writes every field null-safe
+  and simply skips fields that are not in the page; the stored values
+  stay untouched. Also fixed the statistics card calling its endpoint
+  with POST instead of GET (404 in the network tab).
+
+- 0.0.9ac shipped a broken page: the new error-page strings were
+  inserted into the translation dictionaries without the separating
+  comma after the previous entry, making the whole page script
+  unparseable ("Uncaught SyntaxError"). The page then showed only the
+  unlabelled beta banner and no logic at all. Fixed; the release
+  procedure now includes a full-page JavaScript syntax check in a
+  real JS engine (the previous bracket-balance check cannot catch
+  missing commas).
+
+- Login with an account WITHOUT the "services" permission stayed on
+  the login page: the server delivers the service configuration only
+  to accounts with that right, and the form pre-fill crashed on the
+  null config - the error handler then showed the login page again,
+  disguising a rendering bug as a login problem. The pre-fill now
+  handles a missing config and skips the form fields entirely without
+  the permission (they are not in the page anyway). And rendering
+  errors now show a clear error page with the details instead of the
+  login mask, so this class of bug can never masquerade again.
+  Reproduced and verified against the real page code in a JS engine.
+
+- Plain-text mails that put label and value on separate lines
+  ("Rechnungsbetrag:" then "24,90 EUR" - typical for the text/plain
+  part that many HTML mails carry, e.g. o2) were skipped with "no
+  amount found": the amount search required keyword and amount in
+  the SAME line. A second pass now reads the amount from the next
+  non-empty line below a keyword line. Discount labels on their own
+  line stay ignored; same-line matches keep priority. Self-tested
+  with a quoted-printable/Windows-1252 o2 mail as received in the
+  wild.
+
+- The update popup never showed: the notice modal was accidentally
+  nested INSIDE the update modal in the page markup. It opened as
+  designed, but stayed invisible inside its hidden parent element -
+  no JavaScript error, which is why every previous check passed (the
+  server delivered the notice, the logic opened the modal). The modal
+  is now a sibling. A new structure check (modals must never nest)
+  runs against the page source and the served page, so this class of
+  bug cannot slip through again.
+
+- HTML mails whose invoice amount only appears in a table card (label
+  and value in separate cells, e.g. "Rechnungsbetrag" | "24,90 EUR")
+  were skipped with "no amount found in the mail text": the HTML-to-
+  text conversion replaced every tag with a space, collapsing the
+  whole mail into one giant line - one discount word ("Rabatt") in
+  any footer then suppressed every keyword match, and CSS numbers
+  could match as amounts. The conversion now keeps line structure
+  (block ends become line breaks, table cells join into one line,
+  script/style blocks are removed, HTML entities are decoded).
+  Covered by self-tests with an O2-style card mail.
+
+- Update to a version with the mail section failed and rolled back when
+  the mail password in `setup.ini` contains a `%` character: the
+  configparser interpolation choked on it with an
+  `InterpolationSyntaxError`, the bridge could not start and the
+  update's health check rolled the installation back. All ini reads
+  (bridge and setup page) now run without interpolation, so `%` in
+  passwords and hosts is passed through unchanged. Covered by a
+  self-test and a smoke test.
+
+- Fixed a crash in the mail import loop ("type object
+  'datetime.time' has no attribute 'sleep'") - the datetime import
+  shadowed the time module.
+
+- Switching the booking target no longer clears other services'
+  credentials: empty service fields now always mean "keep the stored
+  value" (previously an empty Paperless URL could wipe the stored URL
+  when saving from another tab), and the page re-fills all fields
+  after switching the target instead of showing them blank.
+
+- Update popup after all: the version-tracker fallback had a second
+  bootstrap gap - if the version change happened before the page ever
+  saw a version (auto-update ran with a pre-0.0.9o update command that
+  writes no marker), the silent first-visit initialization swallowed
+  exactly that change. The server now reads the previous version from
+  the newest update backup (the update command always backs up the old
+  version) and shows the popup for it; rollbacks stay silent.
+
+- Auto-update times are now completely local: the entered time applies
+  in your timezone and the conversion stays invisible. The scheduled
+  next run is computed by the app itself and displayed in your
+  timezone (e.g. "2026-12-21 14:35 Europe/Berlin") - previously
+  systemd formatted it in the container's zone (UTC), which looked
+  like a one-hour error although the timer actually fired correctly.
+  The update popup's date is written in your timezone as well, and
+  the status line after saving shows just the confirmation and the
+  next run - no timezone hints, no mental math anywhere.
+
+- The setup page is now served with Cache-Control: no-store - the
+  browser can no longer keep a stale page after an update. That
+  stale page was why the top banner showed an old version (e.g.
+  v0.0.9i) while the version badge was already current, and why
+  long-fixed texts (umlauts) kept showing. On top of that the page
+  now self-heals: it knows the version it was served with and
+  reloads itself exactly once if the installed version differs -
+  even an already-cached old page disappears automatically after
+  the next update.
+
+- Mail analysis test crashed with "'Config' object has no attribute
+  'max_booking_cents'": the test-only Config shim did not carry the
+  booking limit attributes. The shim is now built in one place and
+  the smoke test runs process_mail against it, so the analysis path
+  cannot drift from the real Config again.
+
+- German UI (continued): the mail settings hint still contained
+  double-escaped quotes (the \u201eGesendet\u201c rendered literally);
+  all double-escaped Unicode sequences are gone and a check forbids
+  them from now on.
+
+- Auto-update timer timezone: systemd evaluates OnCalendar in the
+  container's own timezone - Debian LXC containers run on UTC by
+  default, so a configured "14:10" fired at 14:10 UTC (15:10 German
+  local time) and looked like "no reaction". The timer calendar now
+  carries the configured booking timezone as an explicit suffix
+  (OnCalendar=... Europe/Berlin), so the time is your local time
+  regardless of the container clock. The update command rewrites the
+  timer with the .env values on every run, every services save aligns
+  it as well, and the Updates page now shows the container time and
+  the scheduled next run after saving.
+
+- German UI: 14 texts added in recent nightly builds showed literal
+  sequences like "\u00e4" instead of umlauts (double-escaped Unicode
+  escapes in the embedded page) - e.g. in the auto-update frequency
+  ("T\u00e4glich") and the log export hint. All normalized.
+
+- Data loss: saving the services configuration (Paperless-ngx /
+  ezBookkeeping settings pages or the wizard) rewrote the whole .env
+  and thereby DROPPED all mail import rules (MAILIMPORT_*). env_write
+  now regenerates the mail import keys as well - a services save
+  keeps the enabled flag, interval, blacklist, keywords, unseen-only,
+  mode and since-days; the smoke test covers the round trip.
+
+- Mail import: order confirmation mails were skipped with "no amount
+  recognized" although the total was right there (e.g.
+  "Gesamtbestellwert: 13.44 €") - the amount extraction only knew
+  invoice-typical keywords. Added shop-typical total keywords (order
+  total, total amount, Gesamtbestellwert, Bestellwert, Gesamt,
+  Betrag, Amount) plus a guard that ignores discount/voucher/coupon
+  lines, so a rebate never gets booked instead of the total. The
+  selftest now covers a shop confirmation (dot decimals, € symbol,
+  several item prices, discount line) and HTML-only mails.
+
+- The bridge service crashed at startup when the mail import was
+  enabled: the startup log line still referenced the sender whitelist
+  attribute removed with the blacklist rework (mc.senders), so every
+  update failed its health check and rolled back. The line now logs
+  the folder and the import mode instead.
+
+- Mail import thread can no longer die silently: unexpected crashes
+  (like the former `time.sleep` AttributeError) are caught, logged AND
+  trigger the throttled error mail (notify_to) - the loop keeps
+  running instead of stopping without any message.
+
+- The logout button in setup step 4 now actually works (it shared
+  its element id with the top bar button, so clicks did nothing); the
+  top bar logout is wired explicitly as well.
+
+- 2FA: the disable button now sits left-aligned next to the activate
+  button instead of floating in a right-hand column.
+
+- Update page: "Latest changes" was empty after a release - the box
+  showed only the empty `[Unreleased]` heading. It now shows the
+  newest changelog section that has content (the current release
+  right after a release, the unreleased entries once nightly work
+  accumulates). The changelog excerpt in the update dialog skips
+  empty sections as well, so no bare `[Unreleased]` heading shows
+  up there either.
 ## [0.0.9] - 2026-12-20
 
 ### Added
@@ -183,6 +611,10 @@ and this project adheres to
 
 ### Changed
 
+- Page reload after automatic updates is now near-immediate: an open
+  tab polls the installed version every 15 s and, while the server is
+  restarting mid-update, every 3 s - reload and popup appear within
+  seconds of the service coming back (previously up to 60 s).
 - Setup page / options: the update section follows a two-column layout -
   the action buttons (check for updates, switch to Main, perform update)
   on the left, the "Latest changes" box on the right. The version badge
@@ -515,7 +947,8 @@ and this project adheres to
   light/dark/system theme.
 - README (EN/DE), `env.example`, LICENSE, NOTICE, alpha disclaimer.
 
-[Unreleased]: https://github.com/Athanasie/paperledger/compare/v0.0.9...HEAD
+[Unreleased]: https://github.com/Athanasie/paperledger/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/Athanasie/paperledger/compare/v0.0.9...v0.1.0
 [0.0.9]: https://github.com/Athanasie/paperledger/compare/v0.0.8...v0.0.9
 [0.0.8]: https://github.com/Athanasie/paperledger/compare/v0.0.7...v0.0.8
 [0.0.7]: https://github.com/Athanasie/paperledger/compare/v0.0.6...v0.0.7

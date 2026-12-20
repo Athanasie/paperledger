@@ -1,4 +1,4 @@
-> **STATUS: BETA (v0.0.9) — IN TESTING.** The core features work, but this
+> **STATUS: BETA (v0.1.0) — IN TESTING.** The core features work, but this
 > project is still in beta. The bridge may create wrong, missing or duplicate
 > bookings — review the bookings with the tag "Paperless" before closing the
 > month. No warranty — see `LICENSE` and `NOTICE`.
@@ -9,43 +9,107 @@ English | [Deutsch](README_DE.md) | [Changelog](CHANGELOG.md)
 
 A small, self-hosted service that automatically books invoices and receipts
 from document management into your bookkeeping — currently from
-Paperless-ngx into ezBookkeeping. It runs entirely locally in your own
-network and requires neither cloud services nor AI models.
+Paperless-ngx into ezBookkeeping or SparkyBudget (selectable booking
+target). It runs entirely locally in your own network and requires
+neither cloud services nor AI models.
 
 ```
-Mail attachment (PDF)
-      |
-      v
-Paperless-ngx (OCR, tag/document type "invoice")
-      |  workflow webhook (Document Added)
-      v
+Mail inbox (IMAP) ──────────────┐  invoice mails: mail text or PDF
+                                |  attachment (also via Paperless)
+Paperless-ngx (OCR, tag/        |
+document type "invoice")       |
+      |  workflow webhook       |
+      v                         v
 Bridge service (this script)
    |  1. load document + OCR text via the Paperless REST API
-   |  2. extract amount and date from the OCR text (rules, no LLM)
+   |     or fetch the mail via IMAP
+   |  2. extract amount and date from the text (rules, no LLM)
    |  3. assign a category based on the correspondent
-   |  4. create the booking via the ezBookkeeping REST API
+   |  4. create the booking (ezBookkeeping REST API and/or
+   |     SparkyBudget - per instance and per sender)
       v
-ezBookkeeping (expense with tag "Paperless")
+ezBookkeeping / SparkyBudget (expense, category per correspondent)
 ```
 
 ## Features
 
 - Python standard library only, no pip dependencies (Python ≥ 3.9)
-- Idempotent: every Paperless document ID is booked exactly once (SQLite)
+- Two sources: the Paperless-ngx webhook and a direct mail import
+  (IMAP) — either or both; PDF attachments can go to Paperless-ngx
+  first (OCR + webhook) or be booked straight from the mail text
+- Selectable booking target per instance AND per sender: ezBookkeeping,
+  SparkyBudget or both in parallel
+- Idempotent: every Paperless document and every mail is booked exactly
+  once (SQLite)
 - Double safeguard: the document type is checked again on the bridge side
-- Conservative: if no amount is found, nothing is booked, only logged
+- Conservative: if no amount is found, nothing is booked, only logged;
+  an optional per-booking limit (`MAX_BOOKING_EUR`) rejects implausible
+  amounts
 - All automatically created bookings carry a tag (default: "Paperless")
-  and a comment referencing the Paperless document
+  and a comment referencing the document or mail
+- Setup page with e-mail login, optional 2FA (TOTP), multiple accounts
+  with fine-grained permissions, backups, automatic updates and a reset
 
 ## Screenshots
 
-**Setup page: URLs and API tokens are validated live, with hints on
-where to find each token**
-![Setup page: services step with live validation](docs/img/setup-services.png)
+**Login: e-mail + password (optional 2FA); the account is created on the
+first visit**
+![Login](docs/img/login.png)
 
-**Options: update channel, "Latest changes" and the one-click update
-(including the switch back to the latest Main release)**
-![Options: update channel, latest changes, perform update](docs/img/options-update.png)
+**Initial setup: pick the services you use, enter URLs and tokens -
+everything is validated live**
+![Initial setup](docs/img/setup-initial.png)
+
+**Main page of a configured instance: connection test with a 0.01 EUR
+test booking, history and the activity log**
+![Main page](docs/img/main-page.png)
+
+**Connection test: Paperless-ngx read access, 0.01 EUR test booking and
+the workflow instructions**
+![Connection test](docs/img/connection-test.png)
+
+**History: the last bookings made by the bridge**
+![History](docs/img/history.png)
+
+**Settings - general: language, appearance, token expiry warning and the
+reset (signal red)**
+![Settings: general](docs/img/settings-general.png)
+
+**Settings - reset: deletes the whole service configuration; the opt-in
+checkboxes additionally remove mail account, booking history, backups
+or the auto-update timer**
+![Settings: reset](docs/img/settings-reset.png)
+
+**Settings - account: own e-mail/password, 2FA and further accounts
+with their permissions**
+![Settings: account](docs/img/settings-account.png)
+
+**Settings - mail account: SMTP for sending (password reset mails),
+IMAP for the invoice import, with a send/receive test**
+![Settings: mail](docs/img/settings-mail.png)
+
+**Settings - mail import: check interval, blacklist, subject keywords
+and a dry analysis without booking**
+![Settings: mail import](docs/img/settings-mailimport.png)
+
+**Settings - Paperless-ngx: optional, toggleable without losing the
+stored data**
+![Settings: Paperless-ngx](docs/img/settings-paperless.png)
+
+**Settings - booking: target (ezBookkeeping, SparkyBudget or both),
+accounts, default categories and the per-sender rules**
+![Settings: booking](docs/img/settings-booking.png)
+
+**Settings - backups: create, restore, rename and delete**
+![Settings: backups](docs/img/settings-backups.png)
+
+**Settings - updates: channel, one-click update, automatic updates with
+frequency and time**
+![Settings: updates](docs/img/settings-updates.png)
+
+**Workflow instructions for the Paperless-ngx webhook (with copyable
+placeholders)**
+![Workflow instructions for Paperless-ngx](docs/img/workflow-instructions.png)
 
 **Activity log: webhooks received, documents processed, bookings and
 update runs - nothing is read from Paperless-ngx or ezBookkeeping**
@@ -58,10 +122,17 @@ asks only for Proxmox details (CT ID, storage, network). All URLs, API tokens
 and booking options are entered afterwards on the setup web page
 (`http(s)://<LXC-IP>:8081`, protected by an e-mail + password login), which
 validates each value live against your services and shows where to find it.
-The three steps below are the reference for that phase — do them when the
-setup page asks for the values.
+The steps below are the reference for that phase — do them when the
+setup page asks for the values. Which of them apply depends on what you
+selected on the first page: **ezBookkeeping** only as a booking target
+(step 1), **Paperless-ngx** for the document path (steps 2–3),
+**SparkyBudget** needs no preparation at all — it has no API tokens; the
+setup page logs in with the web credentials and reads accounts and
+sub-categories from the web UI. The **mail account** (SMTP for sending,
+IMAP for the mail import) is configured on the settings page — no
+preparation needed there either.
 
-### 1. ezBookkeeping: activate and create the API token
+### 1. ezBookkeeping (only if it is one of your booking targets): activate and create the API token
 
 The API token is created manually; the setup page asks for it as `EBK_TOKEN`:
 
@@ -136,44 +207,67 @@ Copy `.env.example` to `.env` and fill in your values:
 | Variable | Required | Meaning |
 | --- | --- | --- |
 | `WEBHOOK_TOKEN` | yes | Secret for the webhook (header `X-Webhook-Token`) |
-| `PAPERLESS_URL` | yes | Base URL of the Paperless-ngx instance |
-| `PAPERLESS_TOKEN` | yes | Paperless API token |
-| `EBK_URL` | yes | Base URL of the ezBookkeeping instance |
-| `EBK_TOKEN` | yes | ezBookkeeping API token (Bearer) |
+| `BOOKING_TARGET` | no | `ebk` (default), `sparky` or `both`: which service receives the bookings — selectable per sender as well |
+| `PAPERLESS_ENABLED` | no | `false`: run as a pure mail import without Paperless-ngx (the webhook stays inactive) |
+| `PAPERLESS_URL` | yes\*\* | Base URL of the Paperless-ngx instance |
+| `PAPERLESS_TOKEN` | yes\*\* | Paperless API token |
+| `EBK_URL` | yes\* | Base URL of the ezBookkeeping instance |
+| `EBK_TOKEN` | yes\* | ezBookkeeping API token (Bearer) |
 | `EBK_TOKEN_EXPIRY` | no | Expiry date (YYYY-MM-DD) of the EBK token; the setup page shows a countdown and warns in time |
-| `EBK_ACCOUNT_ID` | yes | ID of the account expenses are booked to |
+| `EBK_ACCOUNT_ID` | yes\* | ID of the account expenses are booked to |
 | `EBK_DEFAULT_CATEGORY` | no | Category for unmatched correspondents |
-| `CATEGORY_MAP` | no | JSON: correspondent keywords → category name; generated by the setup page from the per-correspondent assignment (see below) |
+| `SPARKY_URL` | yes\* | Base URL of the SparkyBudget instance |
+| `SPARKY_USER` / `SPARKY_PASS` | yes\* | SparkyBudget web login (SparkyBudget has no API tokens) |
+| `SPARKY_ACCOUNT_ID` | yes\* | SparkyBudget account (AccountID) expenses are booked to |
+| `SPARKY_ACCOUNT_NAME` | no | Display name of that account (filled automatically) |
+| `SPARKY_DEFAULT_CATEGORY` | no | SparkyBudget sub-category for unmatched senders |
+| `CATEGORY_MAP` | no | JSON: sender rules with category (and, if needed, account, target and Sparky category); generated by the setup page from the per-correspondent assignment (see below) |
 | `EBK_TAG_NAME` | no | Tag for automatic bookings (default: `Paperless`; created if missing) |
 | `EBK_TIMEZONE` | no | Time zone (default: `Europe/Berlin`) |
 | `REQUIRED_DOCUMENT_TYPE` | no | Additional document type check on the bridge side |
+| `MAX_BOOKING_EUR` | no | Upper limit per booking (default `0` = off); larger amounts are only logged |
+| `MAILIMPORT_ENABLED` | no | `true`: book invoice mails directly from the mailbox (IMAP) |
+| `MAILIMPORT_INTERVAL` | no | Mail check interval in seconds (default `300`, minimum 60) |
+| `MAILIMPORT_MODE` | no | `auto` (default: PDF attachment to Paperless-ngx, otherwise book from the mail text), `text` (mail text only) or `pdf` (only PDF attachments) |
+| `MAILIMPORT_SINCE_DAYS` | no | How many days back the mailbox is scanned (default `7`) |
+| `MAILIMPORT_UNSEEN_ONLY` | no | `true` (default): only unread mails are considered |
+| `MAILIMPORT_BLOCKED` | no | Blacklist: comma-separated senders/domains that are never booked (empty = all allowed) |
+| `MAILIMPORT_SUBJECTS` | no | Comma-separated subject keywords; empty = the default terms (Rechnung, Invoice, ...) |
 | `STATE_DB` | no | Path of the SQLite idempotency database (default: `state.db`) |
 | `BRIDGE_HOST` / `BRIDGE_PORT` | no | Listen address (default: `0.0.0.0:8080`) |
 | `DRY_RUN` | no | `true`: log only, do not book (for testing) |
 | `AMOUNT_STRICT` | no | `true` (default): only keyword-bound amounts; `false`: fall back to the largest currency amount |
 | `UPDATE_CHANNEL` | no | Branch for the `update` command: `main` (default) or `nightly` — set on the setup page |
-| `UPDATE_CHANNEL` | no | Branch for the `update` command: `main` (default) or `nightly` — set on the setup page |
+| `AUTO_UPDATE` | no | `true`: a systemd timer installs new versions automatically (backup + rollback like a manual update) |
+| `AUTO_UPDATE_FREQ` | no | `daily` (default), `weekly` (Mondays) or `monthly` (1st) |
+| `AUTO_UPDATE_TIME` | no | Update time in the local time zone (default `04:30`) |
+| `AUTO_UPDATE_NIGHTLY` | no | `true`: the timer also installs nightly builds (off by default) |
+
+\* required for the selected booking target only; the credentials of the
+other target stay stored, so you can switch back and forth without data
+loss.
+
+\*\* required only while Paperless-ngx is enabled.
 
 Example for `CATEGORY_MAP`:
 
 ```json
 [{"category": "Electricity", "match": ["Power Co", "Energy"]},
- {"category": "Internet", "match": ["Vodafone", "Telecom"]}]
+ {"category": "Internet", "match": ["Vodafone", "Telecom"]},
+ {"category": "SAV1", "target": "sparky", "sparky_category": "SAV1",
+  "match": ["Streaming Service"]}]
 ```
 
 The keywords are matched against correspondent name and document title
 (case-insensitive). The category names must exist in ezBookkeeping
-(sub-categories are included).
+(sub-categories are included); a rule with `"target": "sparky"` books to
+SparkyBudget with its own category instead.
 
-You do not have to write this JSON yourself: on the setup page (step 2)
-"Load correspondents from Paperless-ngx" lists every correspondent with a
-category dropdown — pre-filled by name similarity — and generates exactly
-this map from the selection.
-
-You do not have to write this JSON yourself: on the setup page (step 2)
-"Load correspondents from Paperless-ngx" lists every correspondent with a
-category dropdown — pre-filled by name similarity — and generates exactly
-this map from the selection.
+You do not have to write this JSON yourself: on the setup page
+"Load correspondents from Paperless-ngx" lists every correspondent with
+a category dropdown — pre-filled by name similarity — and generates
+exactly this map from the selection (per-sender target and category
+included).
 
 ## Operation
 
@@ -212,20 +306,23 @@ small unprivileged Debian 12 LXC and installs everything:
     automatic /etc/hosts mapping - no code change to the service)
   - writes the .env, starts the bridge service and checks /healthz
   - connection test with a 0.01 EUR test booking (auto-removable)
-  - per-correspondent category assignment: correspondents are loaded from
-    Paperless-ngx, categories are pre-selected by name and adjustable per
-    sender — the CATEGORY_MAP is generated from the selection
-  - options panel: installed version with update-check button, update
-    channel (Main/Nightly) and "Switch to the latest Main release" with a
-    confirmation dialog (one-time downgrade permission for the next
-    `update` run)
-  - per-correspondent category assignment: correspondents are loaded from
-    Paperless-ngx, categories are pre-selected by name and adjustable per
-    sender — the CATEGORY_MAP is generated from the selection
-  - options panel: installed version with update-check button, update
-    channel (Main/Nightly) and "Switch to the latest Main release" with a
-    confirmation dialog (one-time downgrade permission for the next
-    `update` run)
+  - per-sender rules: correspondents/senders are loaded from
+    Paperless-ngx or the mailbox, categories are pre-selected by name
+    and adjustable per sender — including the booking target
+    (ezBookkeeping, SparkyBudget or both) per sender; the CATEGORY_MAP
+    is generated from the selection
+  - mail import: IMAP access, blacklist, subject keywords, check
+    interval and a dry analysis without booking
+  - updates panel: installed version with update-check button, update
+    channel (Main/Nightly), one-click update, "Switch to the latest
+    Main release" with a confirmation dialog and automatic updates
+    (systemd timer with frequency and time)
+  - backups: create, restore, rename and delete the application data
+  - accounts: multiple logins with fine-grained permissions, optional
+    2FA (TOTP) with backup codes, password reset by mail
+  - reset: wipe the whole service configuration and return to the
+    first-run setup (accounts stay; opt-ins for mail account, booking
+    history, backups and the auto-update timer)
   - activity log: the bridge service's own journal (journalctl) — webhooks
     received, documents processed or skipped, bookings/dry-run notes and
     errors; nothing is read from Paperless-ngx or ezBookkeeping
@@ -439,8 +536,8 @@ instances apart.
   XML. A future extension could parse that XML directly, which would make
   extraction error-free; the matching data can be brought into the
   workflow via custom fields from an e-invoice plugin for Paperless-ngx.
-- Deleted Paperless documents are not automatically deleted in
-  ezBookkeeping; the booking carries the reference for a manual
+- Deleted Paperless documents are not automatically deleted in the
+  booking target(s); the booking carries the reference for a manual
   reconciliation.
 
 ## License & notices

@@ -6,8 +6,9 @@ Paperless-ngx -> ezBookkeeping Brueckendienst
 
 Empfaengt Workflow-Webhooks von Paperless-ngx (Dokumenttyp/Tag "Rechnung"),
 liest das Dokument samt OCR-Text ueber die Paperless-REST-API, extrahiert
-Rechnungsbetrag und Rechnungsdatum und legt die Buchung ueber die
-ezBookkeeping-REST-API an ("transactions/add.json").
+Rechnungsbetrag und Rechnungsdatum und legt die Buchung an - im
+Buchungsziel ezBookkeeping (REST-API) oder SparkyBudget (Web-Login,
+/addTransaction).
 
 Designziele:
   * Nur Python-Standardbibliothek (keine pip-Abhaengigkeiten, Python >= 3.9)
@@ -23,7 +24,11 @@ Start:        python3 paperledger.py
 """
 
 import argparse
+import configparser
+import hashlib
 import hmac
+import html as _html_mod
+import imaplib
 import json
 import logging
 import os
@@ -31,10 +36,16 @@ import re
 import sqlite3
 import sys
 import threading
-from datetime import datetime, date, time
+import time
+from datetime import datetime, date, timedelta
+from datetime import time as dtime
+from email import message_from_bytes
+from email import utils as email_utils
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib import parse as urlparse
 from urllib import request as urlreq
 from urllib.error import HTTPError, URLError
+import http.cookiejar
 from zoneinfo import ZoneInfo
 
 LOG = logging.getLogger("paperledger")
@@ -73,12 +84,50 @@ class Config:
         self.host = os.environ.get("BRIDGE_HOST", "0.0.0.0")
         self.port = int(os.environ.get("BRIDGE_PORT", "8080"))
         self.webhook_token = self._req("WEBHOOK_TOKEN")
-        self.paperless_url = self._req("PAPERLESS_URL").rstrip("/")
-        self.paperless_token = self._req("PAPERLESS_TOKEN")
-        self.ebk_url = self._req("EBK_URL").rstrip("/")
-        self.ebk_token = self._req("EBK_TOKEN")
+        # Paperless ist optional: ohne PAPERLESS_ENABLED=false waere es
+        # Pflicht; deaktiviert laeuft die Bruecke als reiner Mail-Import
+        # und der Webhook bleibt inaktiv.
+        self.paperless_enabled = os.environ.get(
+            "PAPERLESS_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+        if self.paperless_enabled:
+            self.paperless_url = self._req("PAPERLESS_URL").rstrip("/")
+            self.paperless_token = self._req("PAPERLESS_TOKEN")
+        else:
+            self.paperless_url = os.environ.get("PAPERLESS_URL", "").strip().rstrip("/")
+            self.paperless_token = os.environ.get("PAPERLESS_TOKEN", "").strip()
+        self.booking_target = (os.environ.get("BOOKING_TARGET")
+                               or "ebk").strip().lower()
+        if self.booking_target not in ("ebk", "sparky", "both"):
+            raise ConfigError(
+                "BOOKING_TARGET muss 'ebk', 'sparky' oder 'both' sein.")
+        # ezBookkeeping-Zugangsdaten sind nur Pflicht, wenn auch dorthin
+        # gebucht wird - im Sparky-Modus bleiben vorhandene Werte erhalten
+        # (Umschalten ohne Datenverlust).
+        if self.booking_target in ("ebk", "both"):
+            self.ebk_url = self._req("EBK_URL").rstrip("/")
+            self.ebk_token = self._req("EBK_TOKEN")
+            self.ebk_account_id = self._req("EBK_ACCOUNT_ID")
+        else:
+            self.ebk_url = os.environ.get("EBK_URL", "").strip().rstrip("/")
+            self.ebk_token = os.environ.get("EBK_TOKEN", "").strip()
+            self.ebk_account_id = os.environ.get("EBK_ACCOUNT_ID", "").strip()
         self.ebk_timezone = os.environ.get("EBK_TIMEZONE", "Europe/Berlin")
-        self.ebk_account_id = self._req("EBK_ACCOUNT_ID")
+        self.sparky_url = os.environ.get("SPARKY_URL", "").strip().rstrip("/")
+        self.sparky_user = os.environ.get("SPARKY_USER", "").strip()
+        self.sparky_pass = os.environ.get("SPARKY_PASS", "").strip()
+        self.sparky_account_id = os.environ.get(
+            "SPARKY_ACCOUNT_ID", "").strip()
+        self.sparky_account_name = os.environ.get(
+            "SPARKY_ACCOUNT_NAME", "").strip()
+        if self.booking_target in ("sparky", "both"):
+            for name, value in (("SPARKY_URL", self.sparky_url),
+                                ("SPARKY_USER", self.sparky_user),
+                                ("SPARKY_PASS", self.sparky_pass),
+                                ("SPARKY_ACCOUNT_ID", self.sparky_account_id)):
+                if not value:
+                    raise ConfigError(
+                        "Erforderliche Umgebungsvariable %s ist nicht "
+                        "gesetzt (Buchungsziel %s)." % (name, self.booking_target))
         self.default_category = os.environ.get("EBK_DEFAULT_CATEGORY", "").strip()
         self.tag_name = os.environ.get("EBK_TAG_NAME", "Paperless").strip() or "Paperless"
         self.required_document_type = os.environ.get("REQUIRED_DOCUMENT_TYPE", "").strip()
@@ -86,8 +135,20 @@ class Config:
         self.dry_run = os.environ.get("DRY_RUN", "").strip().lower() in ("1", "true", "yes", "on")
         self.strict_amount = os.environ.get("AMOUNT_STRICT", "true").strip().lower() not in ("0", "false", "no", "off")
         self.category_map = self._parse_category_map(os.environ.get("CATEGORY_MAP", "").strip())
+        # Standard-Unterkategorie fuer SparkyBudget: eigene Vorgabe, sonst
+        # die gleiche wie bei ezBookkeeping (Namen muessen dort existieren).
+        self.sparky_default_category = os.environ.get(
+            "SPARKY_DEFAULT_CATEGORY", "").strip() or self.default_category
         if not self.default_category and not self.category_map:
             raise ConfigError("Weder EBK_DEFAULT_CATEGORY noch CATEGORY_MAP konfiguriert.")
+        # Betragsschranke: 0 = ausgeschaltet. Groessere Betraege werden
+        # bewusst NICHT gebucht, sondern nur protokolliert.
+        try:
+            self.max_booking_eur = float(
+                (os.environ.get("MAX_BOOKING_EUR") or "0").strip().replace(",", "."))
+        except ValueError:
+            self.max_booking_eur = 0.0
+        self.max_booking_cents = int(round(self.max_booking_eur * 100))
 
     @staticmethod
     def _req(name: str) -> str:
@@ -114,9 +175,20 @@ class Config:
                 matches = [matches]
             matches = [str(m).strip().lower() for m in matches if str(m).strip()]
             account_id = str(entry.get("account_id", "") or "").strip()
-            if category and matches:
-                rules.append({"category": category, "match": matches,
-                              "account_id": account_id})
+            sparky_category = str(
+                entry.get("sparky_category", "") or "").strip()
+            # Regel gilt, wenn ein Ziel versorgt wird: die EBK-Kategorie,
+            # die Sparky-Kategorie oder eine Ziel-Vorgabe ('target').
+            if matches and (category or sparky_category
+                            or str(entry.get("target", "")).strip()):
+                rules.append({
+                    "category": category, "match": matches,
+                    "account_id": account_id,
+                    "sparky_category": sparky_category,
+                    "sparky_account_id": str(
+                        entry.get("sparky_account_id", "") or "").strip(),
+                    "target": str(entry.get("target", "") or "").strip().lower(),
+                })
         return rules
 
     def match_rule(self, haystack: str) -> dict:
@@ -134,6 +206,56 @@ class Config:
     def match_account_id(self, haystack: str) -> str:
         """Konto je Absender aus der Regel oder '' (-> EBK_ACCOUNT_ID)."""
         return self.match_rule(haystack).get("account_id", "")
+
+
+def booking_targets(cfg, rule: dict) -> list:
+    """Aktive Buchungsziele: die Absender-Regel schlaegt das globale Ziel
+    (BOOKING_TARGET). 'both' bucht parallel in beide Systeme."""
+    t = str((rule or {}).get("target")
+            or getattr(cfg, "booking_target", "ebk") or "ebk").strip().lower()
+    if t == "both":
+        return ["ebk", "sparky"]
+    if t == "sparky":
+        return ["sparky"]
+    return ["ebk"]
+
+
+def booking_fields(cfg, rule: dict, target: str):
+    """(Kategorie, Konto) fuer ein Buchungsziel: Absender-Regel vor den
+    Standardwerten des jeweiligen Ziels."""
+    if target == "sparky":
+        category = (rule.get("sparky_category")
+                    or getattr(cfg, "sparky_default_category", "")
+                    or cfg.default_category) or ""
+        account = (rule.get("sparky_account_id")
+                   or cfg.sparky_account_id) or ""
+        return category, account
+    category = (rule.get("category") or cfg.default_category) or ""
+    account = (rule.get("account_id") or cfg.ebk_account_id) or ""
+    return category, account
+
+
+def pack_txids(txids) -> str:
+    """Buchungs-IDs mehrerer Ziele als String ('ebk:1|sparky:ab')."""
+    if isinstance(txids, dict):
+        return "|".join("%s:%s" % (k, txids[k]) for k in sorted(txids))
+    return str(txids or "")
+
+
+def unpack_txids(raw) -> dict:
+    """Rueckrichtung; aeltere Einzelbuchungen (nackte EBK-ID) zaehlen als
+    {'ebk': id}; Paperless-Uploads gelten fuer beide Ziele als erledigt."""
+    out = {}
+    for part in str(raw or "").split("|"):
+        if part == "paperless-upload":
+            return {"ebk": "paperless-upload", "sparky": "paperless-upload"}
+        if ":" in part:
+            k, _, v = part.partition(":")
+            if k in ("ebk", "sparky") and v:
+                out[k] = v
+    if not out and raw and ":" not in str(raw):
+        out = {"ebk": str(raw)}
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -254,6 +376,146 @@ class EzBookkeeping:
 
 
 # ---------------------------------------------------------------------------
+# SparkyBudget-Client (alternatives Buchungsziel)
+# ---------------------------------------------------------------------------
+
+class SparkyRelogin(Exception):
+    """Signal: Session ist abgelaufen, einmal neu einloggen."""
+
+
+def sparky_is_login_page(body: str) -> bool:
+    """Erkennt die SparkyBudget-Login-Seite (Session abgelaufen oder
+    Login fehlgeschlagen)."""
+    return ('name="password"' in body) or ('name="username"' in body)
+
+
+class SparkyBudget:
+    """Minimaler Client fuer die SparkyBudget-Weboberflaeche.
+
+    SparkyBudget hat keine API-Tokens: angemeldet wird mit dem Web-Login
+    (Session-Cookie, 1 Tag gueltig). Bei abgelaufener Session wird einmal
+    automatisch neu eingeloggt. Buchungen laufen ueber /addTransaction,
+    das die Unterkategorie direkt an der Transaktion setzt."""
+
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.base = cfg.sparky_url
+        self._jar = http.cookiejar.CookieJar()
+        self._opener = urlreq.build_opener(
+            urlreq.HTTPCookieProcessor(self._jar))
+        self._logged_in = False
+        self._accounts = None
+        self._subcategories = None
+
+    @staticmethod
+    def expense_amount(amount_cents: int) -> float:
+        """SparkyBudget rechnet wie ein Bankkonto: Ausgaben negativ."""
+        return round(-amount_cents / 100.0, 2)
+
+    def _login(self):
+        data = urlparse.urlencode({
+            "username": self.cfg.sparky_user,
+            "password": self.cfg.sparky_pass,
+        }).encode("utf-8")
+        resp = self._opener.open(self.base + "/login", data=data, timeout=30)
+        body = resp.read().decode("utf-8", "replace")
+        if sparky_is_login_page(body) or str(resp.geturl()).endswith("/login"):
+            raise RuntimeError(
+                "SparkyBudget-Login fehlgeschlagen - Benutzer oder Passwort "
+                "falsch (SPARKY_USER/SPARKY_PASS).")
+        self._logged_in = True
+
+    def _fetch(self, path: str, data=None, json_body=None, retry: bool = True):
+        self._ensure_login()
+        headers = {}
+        body_data = data
+        if json_body is not None:
+            body_data = json.dumps(json_body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urlreq.Request(self.base + path, data=body_data,
+                             headers=headers,
+                             method="POST" if body_data is not None else "GET")
+        try:
+            resp = self._opener.open(req, timeout=40)
+            body = resp.read().decode("utf-8", "replace")
+        except HTTPError as exc:
+            raise RuntimeError("SparkyBudget HTTP %s bei %s" % (exc.code, path))
+        # Abgelaufene Session: flask_login leitet auf die Login-Seite um
+        if sparky_is_login_page(body):
+            if not retry:
+                raise RuntimeError(
+                    "SparkyBudget-Session auch nach Neu-Anmeldung ungueltig.")
+            self._logged_in = False
+            return self._fetch(path, data=data, json_body=json_body,
+                              retry=False)
+        try:
+            return json.loads(body)
+        except json.JSONDecodeError:
+            if not retry:
+                raise RuntimeError(
+                    "SparkyBudget lieferte bei %s kein JSON (Antwort "
+                    "beginnt mit: %s)." % (path, body[:80]))
+            self._logged_in = False
+            return self._fetch(path, data=data, json_body=json_body,
+                              retry=False)
+
+    def _ensure_login(self):
+        if not self._logged_in:
+            self._login()
+
+    def accounts(self) -> dict:
+        """AccountID -> Anzeigename (GET /getAccounts, select2-Format)."""
+        if self._accounts is None:
+            data = self._fetch("/getAccounts")
+            if not isinstance(data, list):
+                raise RuntimeError("SparkyBudget-Konten konnten nicht "
+                                   "geladen werden (%s)." % data)
+            self._accounts = {str(a.get("id")): str(a.get("text") or "")
+                              for a in data}
+        return self._accounts
+
+    def subcategories(self) -> dict:
+        """Kleinbuchstaben -> Unterkategorienname (D_Category)."""
+        if self._subcategories is None:
+            data = self._fetch("/getCategorySubCategory")
+            rows = data.get("data") if isinstance(data, dict) else data
+            self._subcategories = {
+                str(r.get("SubCategory", "")).lower():
+                    str(r.get("SubCategory", ""))
+                for r in rows or [] if r.get("SubCategory")}
+        return self._subcategories
+
+    def add_expense(self, amount_cents: int, when: datetime, payee: str,
+                    description: str, memo: str, subcategory: str,
+                    account_id: str, account_name: str = "") -> str:
+        """Legt eine Ausgabe an (POST /addTransaction) und liefert die
+        von SparkyBudget generierte TransactionID (MD5-Hash) zurueck."""
+        amount = self.expense_amount(amount_cents)
+        date_s = when.strftime("%Y-%m-%d")
+        if not account_name:
+            account_name = self.accounts().get(account_id, "")
+        payload = {
+            "accountID": account_id,
+            "accountName": account_name,
+            "payee": payee or "",
+            "description": description or "",
+            "transactionDate": date_s,
+            "amount": amount,
+            "memo": memo or "",
+            "subcategory": subcategory or "",
+        }
+        result = self._fetch("/addTransaction", json_body=payload)
+        if not (isinstance(result, dict) and result.get("success")):
+            raise RuntimeError("SparkyBudget-Buchung fehlgeschlagen: %s"
+                               % (result.get("error") if isinstance(result, dict)
+                                  else result))
+        # Gleiche ID wie SparkyBudget: md5(accountID+payee+description+date+amount)
+        raw = "%s%s%s%s%s" % (account_id, payload["payee"],
+                              payload["description"], date_s, amount)
+        return hashlib.md5(raw.encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------------
 # Paperless-ngx-Client
 # ---------------------------------------------------------------------------
 
@@ -290,6 +552,24 @@ class Paperless:
             LOG.warning("Dokumenttyp %s konnte nicht geladen werden: %s", document_type_id, exc)
             return ""
 
+    def upload_document(self, filename: str, data: bytes) -> None:
+        """Laedt ein Dokument hoch (Paperless-API, multipart). OCR und
+        die konfigurierten Workflows uebernehmen danach das Weitere -
+        der Webhook feuert und die Bruecke bucht wie gewohnt."""
+        boundary = "paperledger-%s" % hashlib.sha1(data).hexdigest()[:20]
+        head = ("--%s\r\nContent-Disposition: form-data; name=\"document\"; "
+                "filename=\"%s\"\r\nContent-Type: application/pdf\r\n\r\n"
+                % (boundary, filename.replace('"', ""))).encode("utf-8")
+        tail = ("\r\n--%s--\r\n" % boundary).encode("utf-8")
+        req = urlreq.Request(
+            self.base + "/api/documents/post_document/",
+            data=head + data + tail,
+            headers={"Content-Type": "multipart/form-data; boundary=%s" % boundary,
+                     "Authorization": "Token %s" % self.cfg.paperless_token})
+        with urlreq.urlopen(req, timeout=60) as resp:
+            if resp.status not in (200, 201, 202):
+                raise RuntimeError("Paperless-Upload: HTTP %s" % resp.status)
+
 
 # ---------------------------------------------------------------------------
 # Extraktion: Betrag und Datum aus OCR-Text
@@ -298,15 +578,35 @@ class Paperless:
 # Stichworte in Prioritaetsreihenfolge (erste Treffer gewinnen)
 AMOUNT_KEYWORDS = [
     "zu zahlender betrag", "zahlungsbetrag", "amount due", "total due",
-    "grand total", "gesamtbetrag", "gesamtsumme", "endbetrag",
-    "rechnungsbetrag", "rechnungssumme", "balance due", "fällig",
-    "faellig", "summe", "total",
+    "grand total", "order total", "total amount",
+    "gesamtbestellwert", "bestellwert", "gesamtbetrag", "gesamtsumme",
+    "endbetrag", "rechnungsbetrag", "rechnungssumme", "balance due",
+    "fällig", "faellig", "gesamt", "summe",
+    "betrag", "amount", "total",
 ]
+
+# Zeilen mit diesen Markern enthalten KEINEN zu buchenden Gesamtbetrag
+# (Rabatte/Gutscheine wuerden sonst z.B. ueber das Stichwort 'betrag'
+# gezogen werden)
+DISCOUNT_MARKERS = ("rabatt", "discount", "gutschein", "coupon",
+                    "guthaben", "ersparnis", "sie sparen", "you save",
+                    "saved", "gift card")
 
 CURRENCY_RE = re.compile(r"(€|\$|£|EUR|USD|GBP|CHF|Euro)", re.IGNORECASE)
 DATE_DE_RE = re.compile(r"\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b")
 # kein \b am Ende: ISO-Zeitstempel haengen ein 'T' an den Tag an
 DATE_ISO_RE = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)")
+
+INVOICE_NO_RE = re.compile(
+    r"(?:rechnungs?-?\s?(?:nummer|nr\.?)|invoice\s?(?:number|no\.?)|"
+    r"beleg-?\s?(?:nummer|nr\.?))"
+    r"[^0-9A-Za-z]{0,5}\s*([A-Za-z0-9][A-Za-z0-9./_-]{2,24})", re.IGNORECASE)
+
+
+def extract_invoice_number(text: str) -> str:
+    """Rechnungsnummer aus dem Text oder '' (nur fuer den Kommentar)."""
+    m = INVOICE_NO_RE.search(text or "")
+    return m.group(1) if m else ""
 # Uhrzeit 14:32 / 14:32:05; '+' und ':' davor schliessen Zeitzone und
 # Minuten-Reste aus ('+01:00' ist keine Uhrzeit)
 TIME_RE = re.compile(r"(?<![0-9:+])([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?!\d)")
@@ -359,16 +659,42 @@ def extract_amount_cents(text: str, strict: bool = True):
     Ermittelt den Rechnungsbetrag in Cent.
     Strategie: Zeilen mit Stichworten (Rechnungsbetrag, Gesamtbetrag, ...)
     in Prioritaetsreihenfolge; dort zaehlt der letzte Betrag der Zeile.
+    Danach (Prioritaet 2): Label und Wert auf GETRENNNTEN Zeilen - der
+    text/plain-Teil vieler HTML-Mails (o2 & Co.) stellt 'Rechnungsbetrag:'
+    und '24,90 EUR' auf zwei aufeinanderfolgende Zeilen.
     Im Nicht-Strict-Modus faellt die Suche auf die groesste Summe in
     waehrungsmarkierten Zeilen zurueck.
     """
     lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
     for keyword in AMOUNT_KEYWORDS:
         for line in lines:
-            if keyword in line.lower():
+            low = line.lower()
+            if keyword in low:
+                # Rabatt-/Gutscheinzeilen sind kein Rechnungsbetrag
+                if any(m in low for m in DISCOUNT_MARKERS):
+                    continue
                 amounts = _amounts_in_line(line)
                 if amounts:
                     return amounts[-1]
+    # Prioritaet 2: Label-Zeile OHNE Betrag, Wert in der naechsten
+    # nicht-leeren Zeile ('Rechnungsbetrag:' / '24,90 EUR')
+    for keyword in AMOUNT_KEYWORDS:
+        for i, line in enumerate(lines):
+            low = line.lower()
+            if keyword not in low:
+                continue
+            if any(m in low for m in DISCOUNT_MARKERS):
+                continue
+            if _amounts_in_line(line):
+                continue  # gleiche Zeile: schon in Prioritaet 1 geprueft
+            if i + 1 >= len(lines):
+                continue
+            nxt_low = lines[i + 1].lower()
+            if any(m in nxt_low for m in DISCOUNT_MARKERS):
+                continue
+            amounts = _amounts_in_line(lines[i + 1])
+            if amounts:
+                return amounts[-1]
     if strict:
         return None
     candidates = []
@@ -407,7 +733,7 @@ def _first_time_in_text(text: str):
     hour, minute = int(match.group(1)), int(match.group(2))
     second = int(match.group(3) or 0)
     try:
-        return time(hour, minute, second)
+        return dtime(hour, minute, second)
     except ValueError:
         return None
 
@@ -457,6 +783,21 @@ class State:
                 " category TEXT,"
                 " booked_at TEXT)"
             )
+            self.conn.execute(
+                "CREATE TABLE IF NOT EXISTS mail_bookings ("
+                " message_id TEXT PRIMARY KEY,"
+                " ebk_transaction_id TEXT,"
+                " subject TEXT,"
+                " from_addr TEXT,"
+                " amount_cents INTEGER,"
+                " category TEXT,"
+                " booked_at TEXT)"
+            )
+            self.conn.execute(
+                "CREATE TABLE IF NOT EXISTS counters ("
+                " name TEXT PRIMARY KEY,"
+                " value INTEGER)"
+            )
             self.conn.commit()
 
     def already_booked(self, paperless_id: int) -> bool:
@@ -466,15 +807,130 @@ class State:
             ).fetchone()
         return row is not None
 
-    def record(self, paperless_id: int, ebk_id: str, title: str,
+    def record(self, paperless_id: int, ebk_id, title: str,
                amount_cents: int, category: str) -> None:
         with self.lock:
             self.conn.execute(
                 "INSERT OR REPLACE INTO bookings VALUES (?, ?, ?, ?, ?, ?)",
-                (paperless_id, ebk_id, title, amount_cents, category,
+                (paperless_id, pack_txids(ebk_id), title, amount_cents,
+                 category, datetime.now().isoformat(timespec="seconds")),
+            )
+            self.conn.commit()
+
+    def booked_targets(self, paperless_id: int) -> dict:
+        """ Bereits gebuchte Ziele eines Dokuments: {'ebk': txid, ...}."""
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT ebk_transaction_id FROM bookings "
+                "WHERE paperless_id = ?", (paperless_id,)).fetchone()
+        return unpack_txids(row[0]) if row else {}
+
+    def mail_already_booked(self, message_id: str) -> bool:
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT 1 FROM mail_bookings WHERE message_id = ?",
+                (message_id,)
+            ).fetchone()
+        return row is not None
+
+    def mail_record(self, message_id: str, ebk_id, subject: str,
+                    from_addr: str, amount_cents: int, category: str) -> None:
+        with self.lock:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO mail_bookings VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (message_id, pack_txids(ebk_id), subject, from_addr,
+                 amount_cents, category,
                  datetime.now().isoformat(timespec="seconds")),
             )
             self.conn.commit()
+
+    def mail_booked_targets(self, message_id: str) -> dict:
+        """ Bereits gebuchte Ziele einer Mail: {'ebk': txid, ...}."""
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT ebk_transaction_id FROM mail_bookings "
+                "WHERE message_id = ?", (message_id,)).fetchone()
+        return unpack_txids(row[0]) if row else {}
+
+    def similar_amount_recent(self, amount_cents: int, days: int = 3) -> str:
+        """Datum (ISO, YYYY-MM-DD) der letzten Buchung mit identischem
+        Betrag innerhalb von `days` Tagen - als Hinweis auf eine
+        moegliche Doppelbuchung. '' wenn nichts gefunden."""
+        cutoff = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
+        hits = []
+        with self.lock:
+            for table in ("bookings", "mail_bookings"):
+                try:
+                    rows = self.conn.execute(
+                        "SELECT booked_at FROM %s WHERE amount_cents = ? "
+                        "AND booked_at >= ?" % table,
+                        (amount_cents, cutoff)).fetchall()
+                except sqlite3.OperationalError:
+                    continue
+                hits.extend(r[0] for r in rows if r and r[0])
+        if not hits:
+            return ""
+        return max(hits)[:10]
+
+    def recent(self, limit: int = 50) -> list:
+        """Letzte Buchungen beider Quellen (Dokument/Mail), neueste zuerst -
+        Datenbasis der 'Verlauf'-Karte der Einrichtungsseite."""
+        rows = []
+        with self.lock:
+            try:
+                for r in self.conn.execute(
+                    "SELECT booked_at, title, '', amount_cents, category, "
+                    "ebk_transaction_id FROM bookings"):
+                    rows.append(("document",) + tuple(r))
+                for r in self.conn.execute(
+                    "SELECT booked_at, subject, from_addr, amount_cents, "
+                    "category, ebk_transaction_id FROM mail_bookings"):
+                    rows.append(("mail",) + tuple(r))
+            except sqlite3.OperationalError:
+                return []
+        rows.sort(key=lambda r: (r[1] or ""), reverse=True)
+        out = []
+        for source, booked_at, title, sender, cents, category, ebk_id in rows[:max(1, limit)]:
+            out.append({"source": source, "time": (booked_at or "")[:16],
+                        "title": title or "", "sender": sender or "",
+                        "amount_cents": cents or 0,
+                        "category": category or "", "ebk_id": ebk_id or ""})
+        return out
+
+    def stats(self) -> dict:
+        """Aggregierte Kennzahlen fuer die Einrichtungsseite."""
+        out = {"bookings": 0, "mail_bookings": 0, "total_cents": 0, "last": ""}
+        total = mtotal = 0
+        last = mlast = ""
+        with self.lock:
+            try:
+                row = self.conn.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(amount_cents), 0), "
+                    "COALESCE(MAX(booked_at), '') FROM bookings").fetchone()
+                out["bookings"], total, last = row[0], row[1], row[2]
+                row = self.conn.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(amount_cents), 0), "
+                    "COALESCE(MAX(booked_at), '') FROM mail_bookings").fetchone()
+                out["mail_bookings"], mtotal, mlast = row[0], row[1], row[2]
+            except sqlite3.OperationalError:
+                return out
+        out["total_cents"] = (total or 0) + (mtotal or 0)
+        out["last"] = max(last or "", mlast or "")[:16]
+        return out
+
+    def counter_inc(self, name: str, by: int = 1) -> None:
+        with self.lock:
+            self.conn.execute(
+                "INSERT INTO counters VALUES (?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET value = value + ?",
+                (name, by, by))
+            self.conn.commit()
+
+    def counter_get(self, name: str) -> int:
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT value FROM counters WHERE name = ?", (name,)).fetchone()
+        return int(row[0]) if row and row[0] is not None else 0
 
 
 # ---------------------------------------------------------------------------
@@ -487,11 +943,9 @@ class ProcessingError(Exception):
         self.http_status = http_status
 
 
-def process_document(cfg: Config, state: State, ebk: EzBookkeeping,
-                     paperless: Paperless, doc_id: int, doc_url: str = "") -> dict:
-    if state.already_booked(doc_id):
-        return {"status": "duplicate", "document_id": doc_id}
-
+def process_document(cfg: Config, state: State, backends: dict,
+                     paperless: Paperless, doc_id: int,
+                     doc_url: str = "") -> dict:
     doc = paperless.get_document(doc_id)
     title = str(doc.get("title") or "Dokument %d" % doc_id)
     content = str(doc.get("content") or "")
@@ -503,7 +957,8 @@ def process_document(cfg: Config, state: State, ebk: EzBookkeeping,
         if type_name.lower() != cfg.required_document_type.lower():
             LOG.info("Dokument %d uebersprungen: Dokumenttyp '%s' != '%s'.",
                      doc_id, type_name, cfg.required_document_type)
-            return {"status": "skipped", "document_id": doc_id, "reason": "document_type"}
+            return {"status": "skipped", "document_id": doc_id,
+                    "reason": "document_type"}
 
     correspondent = paperless.get_correspondent_name(doc.get("correspondent"))
 
@@ -512,6 +967,19 @@ def process_document(cfg: Config, state: State, ebk: EzBookkeeping,
         raise ProcessingError(
             "Kein Rechnungsbetrag im OCR-Text von Dokument %d gefunden "
             "(AMOUNT_STRICT=%s). Nicht gebucht." % (doc_id, cfg.strict_amount))
+    if cfg.max_booking_cents and amount_cents > cfg.max_booking_cents:
+        LOG.warning("Dokument %d NICHT gebucht: Betrag %.2f ueberschreitet "
+                    "die Betragsschranke von %.2f EUR (MAX_BOOKING_EUR).",
+                    doc_id, amount_cents / 100.0, cfg.max_booking_eur)
+        return {"status": "limit", "document_id": doc_id,
+                "amount_cents": amount_cents,
+                "limit_eur": cfg.max_booking_eur}
+    invoice_no = extract_invoice_number(content)
+    dup_hint = state.similar_amount_recent(amount_cents)
+    if dup_hint:
+        LOG.warning("Hinweis Dokument %d: identischer Betrag (%.2f) wurde "
+                    "am %s bereits gebucht - moegliche Doppelbuchung.",
+                    doc_id, amount_cents / 100.0, dup_hint)
 
     invoice_date, invoice_time = extract_invoice_datetime(content)
     fallback_date, fallback_time = None, None
@@ -541,48 +1009,94 @@ def process_document(cfg: Config, state: State, ebk: EzBookkeeping,
                     use_time.second if use_time else 0,
                     tzinfo=ZoneInfo(cfg.ebk_timezone))
 
-    # Kategorie und Konto bestimmen (Konto je Absender, sonst Standardkonto)
-    category_name = cfg.match_category("%s %s" % (correspondent, title))
-    if not category_name:
-        category_name = cfg.default_category
-    account_id = cfg.match_account_id("%s %s" % (correspondent, title)) \
-        or cfg.ebk_account_id
-    categories = ebk.categories()
-    category_id = categories.get(category_name.lower())
-    if not category_id:
-        raise ProcessingError(
-            "Kategorie '%s' existiert nicht in ezBookkeeping "
-            "(vorhanden: %s)." % (category_name, ", ".join(sorted(categories)) or "-"))
+    # Wohin wird gebucht? Die Absender-Regel schlaegt das globale Ziel.
+    rule = cfg.match_rule("%s %s" % (correspondent, title))
+    targets = booking_targets(cfg, rule)
+    booked = state.booked_targets(doc_id)
+    todo = [t for t in targets if t not in booked]
+    if not todo:
+        return {"status": "duplicate", "document_id": doc_id}
 
-    tag_id = ebk.ensure_tag(cfg.tag_name)
     comment = "Paperless #%d: %s | %s" % (
         doc_id, title, correspondent or "unbekannter Absender")
+    if invoice_no:
+        comment += " | Nr: %s" % invoice_no
+    if dup_hint:
+        comment += " | identischer Betrag bereits am %s" % dup_hint
     if doc_url:
         comment += " | " + doc_url
 
     if cfg.dry_run:
-        LOG.info("[DRY-RUN] Wuerde buchen: %.2f am %s, Kategorie '%s', "
-                 "Konto '%s', Kommentar '%s'", amount_cents / 100.0,
-                 when.strftime("%Y-%m-%d %H:%M"), category_name, account_id,
-                 comment)
+        for tgt in todo:
+            category_name, account_id = booking_fields(cfg, rule, tgt)
+            LOG.info("[DRY-RUN] Wuerde in %s buchen: %.2f am %s, "
+                     "Kategorie '%s', Konto '%s', Kommentar '%s'",
+                     tgt, amount_cents / 100.0,
+                     when.strftime("%Y-%m-%d %H:%M"), category_name,
+                     account_id, comment)
+        first_cat, first_acc = booking_fields(cfg, rule, todo[0])
         return {"status": "dry_run", "document_id": doc_id,
-                "amount_cents": amount_cents, "date": when.date().isoformat(),
+                "amount_cents": amount_cents,
+                "date": when.date().isoformat(),
                 "time": when.strftime("%H:%M:%S"),
-                "category": category_name, "account_id": account_id}
+                "category": first_cat, "account_id": first_acc,
+                "targets": todo}
 
-    ebk_id = ebk.add_expense(
-        amount_cents=amount_cents, when=when, category_id=category_id,
-        account_id=account_id, tag_ids=[tag_id], comment=comment)
-    state.record(doc_id, ebk_id, title, amount_cents, category_name)
-    LOG.info("Dokument %d gebucht: %.2f in Kategorie '%s' auf Konto '%s' "
-             "(ezBookkeeping-ID %s).",
-             doc_id, amount_cents / 100.0, category_name, account_id,
-             ebk_id or "?")
+    txids = dict(booked)
+    booked_now = []
+    try:
+        for tgt in todo:
+            category_name, account_id = booking_fields(cfg, rule, tgt)
+            if tgt == "ebk":
+                categories = backends["ebk"].categories()
+                category_id = categories.get((category_name or "").lower())
+                if not category_id:
+                    raise ProcessingError(
+                        "Kategorie '%s' existiert nicht in ezBookkeeping "
+                        "(vorhanden: %s)." % (
+                            category_name,
+                            ", ".join(sorted(categories)) or "-"))
+                tag_id = backends["ebk"].ensure_tag(cfg.tag_name)
+                txids["ebk"] = backends["ebk"].add_expense(
+                    amount_cents=amount_cents, when=when,
+                    category_id=category_id, account_id=account_id,
+                    tag_ids=[tag_id], comment=comment)
+            else:
+                if category_name and category_name.lower() not in \
+                        backends["sparky"].subcategories():
+                    LOG.warning("Kategorie '%s' existiert (noch) nicht in "
+                                "SparkyBudget - die Buchung wird trotzdem "
+                                "angelegt.", category_name)
+                txids["sparky"] = backends["sparky"].add_expense(
+                    amount_cents=amount_cents, when=when,
+                    payee=correspondent or "unbekannter Absender",
+                    description=title, memo=comment,
+                    subcategory=category_name or "",
+                    account_id=account_id,
+                    account_name=cfg.sparky_account_name)
+            booked_now.append(tgt)
+    except Exception:
+        # Teilerfolg sichern: bereits gebuchte Ziele bleiben gebucht -
+        # der naechste Versuch bucht nur die fehlenden Ziele nach
+        # (keine Dubletten durch Wiederholung).
+        if booked_now:
+            cat0, _ = booking_fields(cfg, rule, booked_now[0])
+            state.record(doc_id, txids, title, amount_cents, cat0)
+        raise
+
+    first_cat, first_acc = booking_fields(cfg, rule, todo[0])
+    state.record(doc_id, txids, title, amount_cents, first_cat)
+    LOG.info("Dokument %d gebucht (%s): %.2f in Kategorie '%s' auf "
+             "Konto '%s' (IDs %s).",
+             doc_id, "+".join(booked_now), amount_cents / 100.0,
+             first_cat, first_acc, pack_txids(txids))
     return {"status": "booked", "document_id": doc_id,
-            "transaction_id": ebk_id, "amount_cents": amount_cents,
+            "transaction_id": pack_txids(txids),
+            "targets": booked_now,
+            "amount_cents": amount_cents,
             "date": when.date().isoformat(),
             "time": when.strftime("%H:%M:%S"),
-            "category": category_name, "account_id": account_id}
+            "category": first_cat, "account_id": first_acc}
 
 
 # ---------------------------------------------------------------------------
@@ -593,7 +1107,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
     server_version = "Paperledger/1.0"
     cfg = None       # wird von serve() gesetzt
     state = None
-    ebk = None
+    backends = None
     paperless = None
 
     def log_message(self, fmt, *args):  # noqa: A003
@@ -607,15 +1121,51 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _metrics_body(self) -> str:
+        """Prometheus-Textformat: Buchungszaehler, Fehler, Dry-Run."""
+        s = self.state.stats()
+        errors = self.state.counter_get("errors")
+        lines = [
+            "# HELP paperledger_bookings_total Booked invoices by source.",
+            "# TYPE paperledger_bookings_total counter",
+            'paperledger_bookings_total{source="document"} %d' % s["bookings"],
+            'paperledger_bookings_total{source="mail"} %d' % s["mail_bookings"],
+            "# HELP paperledger_errors_total Failed processing attempts.",
+            "# TYPE paperledger_errors_total counter",
+            "paperledger_errors_total %d" % errors,
+            "# HELP paperledger_dry_run 1 if the bridge runs in dry-run mode.",
+            "# TYPE paperledger_dry_run gauge",
+            "paperledger_dry_run %d" % (1 if self.cfg.dry_run else 0),
+            "# HELP paperledger_up 1 if the bridge is answering.",
+            "# TYPE paperledger_up gauge",
+            "paperledger_up 1",
+            "",
+        ]
+        return "\n".join(lines)
+
     def do_GET(self):  # noqa: N802
         if self.path == "/healthz":
             self._send(200, {"status": "ok"})
+        elif self.path == "/metrics":
+            body = self._metrics_body().encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type",
+                             "text/plain; charset=utf-8; version=0.0.4")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         else:
             self._send(404, {"error": "not found"})
 
     def do_POST(self):  # noqa: N802
         if self.path != "/webhook/paperless":
             self._send(404, {"error": "not found"})
+            return
+        if not self.cfg.paperless_enabled:
+            self._send(400, {"status": "error",
+                             "error": "Paperless-ngx is disabled on this "
+                                      "bridge (PAPERLESS_ENABLED=false) - "
+                                      "the webhook stays inactive."})
             return
         expected = self.cfg.webhook_token.encode("utf-8")
         received = (self.headers.get("X-Webhook-Token") or "").encode("utf-8")
@@ -633,18 +1183,20 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send(400, {"error": "invalid payload: %s" % exc})
             return
         try:
-            result = handle_webhook(self.cfg, self.state, self.ebk,
+            result = handle_webhook(self.cfg, self.state, self.backends,
                                     self.paperless, payload)
             self._send(200, result)
         except ProcessingError as exc:
             LOG.warning("Verarbeitung abgelehnt: %s", exc)
+            notify_error(self.state, "webhook", str(exc))
             self._send(exc.http_status, {"status": "error", "error": str(exc)})
         except (HTTPError, URLError, RuntimeError, ValueError, KeyError) as exc:
             LOG.exception("Fehler bei der Verarbeitung: %s", exc)
+            notify_error(self.state, "webhook", str(exc))
             self._send(502, {"status": "error", "error": str(exc)})
 
 
-def handle_webhook(cfg: Config, state: State, ebk: EzBookkeeping,
+def handle_webhook(cfg: Config, state: State, backends: dict,
                    paperless: Paperless, payload: dict) -> dict:
     doc_id = payload.get("id", payload.get("document_id"))
     try:
@@ -654,23 +1206,534 @@ def handle_webhook(cfg: Config, state: State, ebk: EzBookkeeping,
                               http_status=400)
     LOG.info("Webhook fuer Dokument %d empfangen (event=%s).",
              doc_id, payload.get("event", "?"))
-    return process_document(cfg, state, ebk, paperless, doc_id,
+    return process_document(cfg, state, backends, paperless, doc_id,
                             doc_url=str(payload.get("doc_url") or ""))
+
+
+# ---------------------------------------------------------------------------
+# Mail-Import (Phase 1: Mailtext-Direktbuchung)
+# ---------------------------------------------------------------------------
+
+DEFAULT_INI_FILE = "setup.ini"
+
+
+def _ini_mail_section() -> dict:
+    """[mail]-Abschnitt der setup.ini (Zugangsdaten des Postfachs;
+    die Einrichtungsseite verwaltet sie dort, die Bruecke liest nur).
+    interpolation=None: Passwoerter duerfen '%' enthalten - ohne das
+    wuerde configparser bei z.B. 'P%ysz' einen InterpolationSyntaxError
+    werfen und den Dienst starten lassen scheitern."""
+    cp = configparser.ConfigParser(interpolation=None)
+    path = os.environ.get("SETUP_INI", DEFAULT_INI_FILE)
+    if os.path.exists(path):
+        try:
+            cp.read(path, encoding="utf-8")
+        except configparser.Error:
+            pass
+    if not cp.has_section("mail"):
+        return {}
+    return {k: v for k, v in cp.items("mail")}
+
+
+DEFAULT_SUBJECTS = ("rechnung", "invoice", "zahlung", "bestellung",
+                    "auftrag", "beleg", "abrechnung", "statement")
+
+
+class MailImportConfig:
+    """Regeln und Zugangsdaten des Mail-Imports. Regeln stehen in der
+    .env (MAILIMPORT_*), Zugangsdaten in der setup.ini ([mail])."""
+
+    def __init__(self) -> None:
+        env = os.environ.get
+        self.enabled = env("MAILIMPORT_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
+        try:
+            self.interval = max(60, int(env("MAILIMPORT_INTERVAL", "300")))
+        except ValueError:
+            self.interval = 300
+        # Blacklist statt Whitelist: viele Absender koennen Rechnungen
+        # senden - ignoriert werden nur explizit genannte (Adresse oder
+        # Domain). Leere Blacklist = alle Absender sind erlaubt.
+        self.blocked = [s.strip().lower() for s in env("MAILIMPORT_BLOCKED", "").split(",") if s.strip()]
+        # Betreff-Keywords werden IMMER angewendet; ohne eigene Eintraege
+        # greifen die Standard-Begriffe rund um Rechnungen.
+        subjects_raw = env("MAILIMPORT_SUBJECTS", "").strip()
+        self.subjects = [k.strip().lower() for k in subjects_raw.split(",") if k.strip()]
+        if not self.subjects:
+            self.subjects = list(DEFAULT_SUBJECTS)
+        self.unseen_only = env("MAILIMPORT_UNSEEN_ONLY", "true").strip().lower() not in ("0", "false", "no", "off")
+        # Modus: auto = PDF-Anhang -> Paperless-Upload (OCR/Workflow
+        #        buchtet), sonst Mailtext; text = nur Mailtext;
+        #        pdf = nur PDF-Anhaenge (Mails ohne PDF werden ignoriert).
+        self.mode = (env("MAILIMPORT_MODE", "auto").strip().lower() or "auto")
+        if self.mode not in ("auto", "text", "pdf"):
+            self.mode = "auto"
+        try:
+            self.since_days = max(1, int(env("MAILIMPORT_SINCE_DAYS", "7")))
+        except ValueError:
+            self.since_days = 7
+        ini = _ini_mail_section()
+        self.imap_host = (ini.get("imap_host") or "").strip()
+        try:
+            self.imap_port = int(ini.get("imap_port") or 993)
+        except ValueError:
+            self.imap_port = 993
+        self.imap_tls = (ini.get("imap_tls") or "ssl").strip() or "ssl"
+        self.imap_user = (ini.get("imap_user") or ini.get("mail_user") or "").strip()
+        self.imap_pass = (ini.get("imap_pass") or ini.get("mail_pass") or "").strip()
+        self.folder = (ini.get("imap_folder") or "").strip() or "INBOX"
+        self.ready = bool(self.imap_host and self.imap_user and self.imap_pass)
+
+    def matches(self, from_addr: str, subject: str) -> bool:
+        """Blacklist (Adressen oder Domains; leer = alle erlaubt) UND
+        Betreff-Keywords (immer angewendet, Standard-Begriffe als
+        Voreinstellung)."""
+        addr = (from_addr or "").strip().lower()
+        domain = addr.rsplit("@", 1)[-1] if "@" in addr else ""
+        for b in self.blocked:
+            if "@" in b:
+                if b == addr:
+                    return False
+            elif b == domain:
+                return False
+        subj = (subject or "").lower()
+        return any(k in subj for k in self.subjects)
+
+
+_HTML_SCRIPT_STYLE_RE = re.compile(
+    r"<(script|style)\b[^>]*>.*?</\1\s*>", re.IGNORECASE | re.DOTALL)
+# Block-/Zeilenenden werden zu Zeilenumbrueechen - die Zeilenstruktur
+# ist fuer die Betragserkennung wesentlich (Stichwort + Betrag in einer
+# Zeile). Tabellen-Zellen werden dagegen MIT Leerzeichen verbunden:
+# Label und Wert stehen in HTML-Mails typischerweise in zwei Zellen
+# derselben Zeile (z.B. 'Rechnungsbetrag' | '24,90 EUR') und muessen
+# zusammen in EINER Textzeile landen.
+_HTML_BLOCK_END_RE = re.compile(
+    r"</(?:tr|table|thead|tbody|p|div|li|h[1-6]|blockquote)>"
+    r"|<br\s*/?>", re.IGNORECASE)
+_HTML_CELL_END_RE = re.compile(
+    r"</(?:td|th)>|</?(?:b|strong|i|em|u|span|font|a|small|sup|sub)\b[^>]*>",
+    re.IGNORECASE)
+
+
+def _html_to_text(h: str) -> str:
+    """HTML grob zu Text: Skripte/Styles raus, Block-Enden zu Zeilen,
+    Zellen-/Inline-Tags zu Leerzeichen, Entities dekodiert
+    (&nbsp; brechen die Betragssuche sonst). Kein volles HTML-Framework -
+    bewusst stdlib-only und fehlertolerant."""
+    h = _HTML_SCRIPT_STYLE_RE.sub(" ", h or "")
+    h = _HTML_BLOCK_END_RE.sub("\n", h)
+    h = _HTML_CELL_END_RE.sub(" ", h)
+    h = re.sub(r"<[^>]+>", " ", h)
+    h = _html_mod.unescape(h)
+    h = re.sub(r"[ \t ]+", " ", h)
+    return "\n".join(ln.strip() for ln in h.splitlines() if ln.strip())
+
+
+def mail_body_text(msg) -> str:
+    """Textkoerper einer Mail: text/plain-Teile; wenn es die nicht
+    gibt, HTML-Teile zu Text konvertiert. Die Zeilenstruktur bleibt
+    erhalten (Label-Zeile + Betrag in derselben Tabellenzeile), sonst
+    wuerde die zeilenbasierte Betragssuche auf einer einzigen
+    Riesenzeile operieren, die jeder Footer vergiftet."""
+    plain, html = [], []
+    for part in msg.walk() if msg.is_multipart() else (msg,):
+        ctype = part.get_content_type()
+        if ctype not in ("text/plain", "text/html") or part.get_filename():
+            continue
+        payload = part.get_payload(decode=True)
+        if not payload:
+            continue
+        text_part = payload.decode(part.get_content_charset() or "utf-8", "replace")
+        (plain if ctype == "text/plain" else html).append(text_part)
+    if plain:
+        return "\n".join(plain)
+    if html:
+        return "\n".join(_html_to_text(h) for h in html)
+    return ""
+
+
+def mail_message_id(msg) -> str:
+    """Message-ID der Mail oder ein stabiler Ersatz aus den Kopfzeilen
+    (fuer Mails ohne Message-ID)."""
+    mid = (msg.get("Message-ID") or "").strip()
+    if mid:
+        return mid
+    h = hashlib.sha1()
+    for key in ("From", "Subject", "Date"):
+        h.update(str(msg.get(key) or "").encode("utf-8", "replace"))
+    return "<paperledger-%s>" % h.hexdigest()[:32]
+
+
+NOTIFY_MIN_INTERVAL = 1800     # Sekunden zwischen zwei Fehler-Mails
+_notify_lock = threading.Lock()
+_notify_last = [0.0]
+
+
+def _mail_send_ini(ini: dict, to_addr: str, subject: str, body: str) -> None:
+    """Kurze Mail ueber das konfigurierte SMTP-Konto (setup.ini [mail]).
+    Leichte Eigenimplementation, damit die Bruecke die Einrichtungsseite
+    nicht importieren muss."""
+    import smtplib
+    from email import utils as eu
+    host = (ini.get("smtp_host") or "").strip()
+    if not host:
+        raise RuntimeError("mail account not configured (smtp_host)")
+    try:
+        port = int(ini.get("smtp_port") or 587)
+    except ValueError:
+        port = 587
+    mode = (ini.get("smtp_tls") or "starttls").strip()
+    from_addr = (ini.get("mail_from") or ini.get("smtp_user") or "").strip()
+    if not from_addr:
+        raise RuntimeError("mail account not configured (sender address)")
+    domain = from_addr.split("@")[-1] if "@" in from_addr else "paperledger.local"
+    msg = ("From: %s\r\nTo: %s\r\nSubject: %s\r\nDate: %s\r\n"
+           "Message-ID: %s\r\nMIME-Version: 1.0\r\n"
+           "Content-Type: text/plain; charset=utf-8\r\n\r\n%s"
+           % (from_addr, to_addr, subject,
+              eu.formatdate(localtime=True),
+              eu.make_msgid(domain=domain), body))
+    if mode == "ssl":
+        server = smtplib.SMTP_SSL(host, port, timeout=20)
+    else:
+        server = smtplib.SMTP(host, port, timeout=20)
+    try:
+        server.ehlo()
+        if mode == "starttls":
+            server.starttls()
+            server.ehlo()
+        if (ini.get("smtp_user") or "").strip():
+            server.login(ini["smtp_user"].strip(),
+                        (ini.get("smtp_pass") or "").strip())
+        server.sendmail(from_addr, [to_addr], msg.encode("utf-8"))
+    finally:
+        try:
+            server.quit()
+        except Exception:
+            pass
+
+
+def notify_error(state, context: str, exc_text: str) -> None:
+    """Zaehlt den Fehler (Zaehler 'errors' fuer /metrics) und sendet -
+    auf hoechstens eine Mail alle 30 Minuten gedrosselt - eine kurze
+    Fehlermail an die konfigurierte Adresse (setup.ini [mail]
+    notify_to). Ohne notify_to passiert nichts."""
+    try:
+        state.counter_inc("errors")
+    except Exception:
+        pass
+    ini = _ini_mail_section()
+    to = (ini.get("notify_to") or "").strip()
+    if not to:
+        return
+    with _notify_lock:
+        now = time.time()
+        if now - _notify_last[0] < NOTIFY_MIN_INTERVAL:
+            return
+        _notify_last[0] = now
+    try:
+        _mail_send_ini(ini, to, "PaperLedger: Verarbeitung fehlgeschlagen",
+                       "Eine Verarbeitung ist fehlgeschlagen.\n\n"
+                       "Kontext: %s\nFehler: %s\n\n"
+                       "Details stehen im Aktivitaetsprotokoll der "
+                       "Einrichtungsseite." % (context, exc_text))
+        LOG.info("Fehler-Mail an %s gesendet (Kontext: %s).", to, context)
+    except Exception as exc:
+        LOG.warning("Fehler-Mail konnte nicht gesendet werden: %s", exc)
+
+
+def mail_pdf_attachment(msg):
+    """Ersten PDF-Anhang als (Dateiname, Bytes) liefern oder None."""
+    for part in (msg.walk() if msg.is_multipart() else (msg,)):
+        fname = part.get_filename() or ""
+        if fname.lower().endswith(".pdf"):
+            payload = part.get_payload(decode=True)
+            if payload:
+                return fname, payload
+    return None
+
+
+def process_mail(cfg: Config, state: State, backends, msg,
+                dry=None, mode="auto") -> dict:
+    """Analysiert EINE Mail und bucht sie gemaess den Regeln. `dry`
+    erzwingt den Probelauf unabhaengig von DRY_RUN; Modus 'auto':
+    PDF-Anhang -> Paperless-Upload, sonst Mailtext-Direktbuchung."""
+    if dry is None:
+        dry = cfg.dry_run
+    from_addr = email_utils.parseaddr(str(msg.get("From") or ""))[1]
+    subject = re.sub(r"[\r\n]+", " ", str(msg.get("Subject") or "")).strip()
+    message_id = mail_message_id(msg)
+    # Wohin wird gebucht? Absender-Regel vor dem globalen Ziel.
+    haystack = "%s %s" % (from_addr, subject)
+    rule = cfg.match_rule(haystack)
+    targets = booking_targets(cfg, rule)
+    booked = {} if dry else state.mail_booked_targets(message_id)
+    todo = [t for t in targets if t not in booked]
+    if not dry and not todo:
+        return {"status": "duplicate", "subject": subject, "from": from_addr}
+    # Phase 2: PDF-Anhang -> Paperless (OCR + Workflow uebernehmen die
+    # Buchung). Pro Message-ID genau EIN Weg; Modus 'pdf' verlangt
+    # einen Anhang und ueberspringt Mails ohne PDF.
+    if mode in ("auto", "pdf"):
+        pdf = mail_pdf_attachment(msg)
+        if pdf:
+            filename, pdf_bytes = pdf
+            if dry:
+                LOG.info("[DRY-RUN] Wuerde PDF '%s' aus '%s' nach "
+                         "Paperless-ngx hochladen.", filename, subject)
+                return {"status": "would_upload", "subject": subject,
+                        "from": from_addr, "filename": filename}
+            paperless = Paperless(cfg)
+            paperless.upload_document(filename, pdf_bytes)
+            state.mail_record(message_id, "paperless-upload", subject,
+                              from_addr, 0, "upload")
+            LOG.info("Mail '%s' von %s: PDF '%s' nach Paperless-ngx "
+                     "hochgeladen - der Workflow uebernimmt die Buchung.",
+                     subject, from_addr, filename)
+            return {"status": "uploaded", "subject": subject,
+                    "from": from_addr, "filename": filename}
+        if mode == "pdf":
+            return {"status": "skipped", "subject": subject,
+                    "from": from_addr, "reason": "no_pdf"}
+    text = mail_body_text(msg)
+    amount_cents = extract_amount_cents(text, strict=cfg.strict_amount)
+    invoice_date, invoice_time = extract_invoice_datetime(text)
+    fallback_date = None
+    try:
+        dt = email_utils.parsedate_to_datetime(msg.get("Date"))
+        if dt is not None:
+            fallback_date = dt.astimezone(ZoneInfo(cfg.ebk_timezone)).date()
+    except (TypeError, ValueError):
+        fallback_date = None
+    use_date = invoice_date or fallback_date
+    use_time = invoice_time
+    if amount_cents is None or use_date is None:
+        return {"status": "skipped", "subject": subject, "from": from_addr,
+                "reason": "no_amount" if amount_cents is None else "no_date"}
+    if cfg.max_booking_cents and amount_cents > cfg.max_booking_cents:
+        LOG.warning("Mail '%s' NICHT gebucht: Betrag %.2f ueberschreitet "
+                    "die Betragsschranke von %.2f EUR (MAX_BOOKING_EUR).",
+                    subject, amount_cents / 100.0, cfg.max_booking_eur)
+        return {"status": "limit", "subject": subject, "from": from_addr,
+                "amount_cents": amount_cents, "limit_eur": cfg.max_booking_eur}
+    invoice_no = extract_invoice_number(text)
+    dup_hint = "" if dry else state.similar_amount_recent(amount_cents)
+    if dup_hint:
+        LOG.warning("Hinweis Mail '%s': identischer Betrag (%.2f) wurde am "
+                    "%s bereits gebucht - moegliche Doppelbuchung.",
+                    subject, amount_cents / 100.0, dup_hint)
+    when = datetime(use_date.year, use_date.month, use_date.day,
+                    use_time.hour if use_time else 0,
+                    use_time.minute if use_time else 0,
+                    use_time.second if use_time else 0,
+                    tzinfo=ZoneInfo(cfg.ebk_timezone))
+    comment = "Mail: %s | %s" % (subject or "(ohne Betreff)", from_addr)
+    if invoice_no:
+        comment += " | Nr: %s" % invoice_no
+    if dup_hint:
+        comment += " | identischer Betrag bereits am %s" % dup_hint
+    if dry:
+        # Trockenlauf/Analyse: absichtlich OHNE Buchhaltungszugriff -
+        # die Analyse-Ansicht der Einrichtungsseite funktioniert auch
+        # ohne laufende Dienste.
+        for tgt in todo:
+            category_name, account_id = booking_fields(cfg, rule, tgt)
+            LOG.info("[DRY-RUN] Wuerde Mail in %s buchen: %.2f am %s, "
+                     "Kategorie '%s', Konto '%s', '%s'",
+                     tgt, amount_cents / 100.0,
+                     when.strftime("%Y-%m-%d %H:%M"), category_name,
+                     account_id, comment)
+        first_cat, first_acc = booking_fields(cfg, rule, todo[0])
+        return {"status": "dry_run", "subject": subject, "from": from_addr,
+                "amount_cents": amount_cents,
+                "date": when.date().isoformat(),
+                "time": when.strftime("%H:%M:%S"),
+                "category": first_cat, "account_id": first_acc,
+                "targets": todo}
+    txids = dict(booked)
+    booked_now = []
+    try:
+        for tgt in todo:
+            category_name, account_id = booking_fields(cfg, rule, tgt)
+            if tgt == "ebk":
+                categories = backends["ebk"].categories()
+                category_id = categories.get((category_name or "").lower())
+                if not category_id:
+                    raise ProcessingError(
+                        "Kategorie '%s' existiert nicht in ezBookkeeping."
+                        % category_name, http_status=500)
+                tag_id = backends["ebk"].ensure_tag(cfg.tag_name)
+                txids["ebk"] = backends["ebk"].add_expense(
+                    amount_cents=amount_cents, when=when,
+                    category_id=category_id, account_id=account_id,
+                    tag_ids=[tag_id], comment=comment)
+            else:
+                if category_name and category_name.lower() not in \
+                        backends["sparky"].subcategories():
+                    LOG.warning("Kategorie '%s' existiert (noch) nicht in "
+                                "SparkyBudget - die Mail wird trotzdem "
+                                "gebucht.", category_name)
+                txids["sparky"] = backends["sparky"].add_expense(
+                    amount_cents=amount_cents, when=when,
+                    payee=from_addr or subject or "unbekannter Absender",
+                    description=subject or "(ohne Betreff)", memo=comment,
+                    subcategory=category_name or "",
+                    account_id=account_id,
+                    account_name=cfg.sparky_account_name)
+            booked_now.append(tgt)
+    except Exception:
+        if booked_now:
+            cat0, _ = booking_fields(cfg, rule, booked_now[0])
+            state.mail_record(message_id, txids, subject, from_addr,
+                              amount_cents, cat0)
+        raise
+    first_cat, first_acc = booking_fields(cfg, rule, todo[0])
+    state.mail_record(message_id, txids, subject, from_addr,
+                      amount_cents, first_cat)
+    LOG.info("Mail gebucht (%s): %.2f '%s' von %s (IDs %s).",
+             "+".join(booked_now), amount_cents / 100.0, subject, from_addr,
+             pack_txids(txids))
+    return {"status": "booked", "subject": subject, "from": from_addr,
+            "amount_cents": amount_cents, "date": when.date().isoformat(),
+            "time": when.strftime("%H:%M:%S"), "category": first_cat,
+            "account_id": first_acc,
+            "transaction_id": pack_txids(txids), "targets": booked_now}
+
+
+def mail_connect(mc: MailImportConfig):
+    if mc.imap_tls == "ssl":
+        return imaplib.IMAP4_SSL(mc.imap_host, mc.imap_port, timeout=20)
+    im = imaplib.IMAP4(mc.imap_host, mc.imap_port, timeout=20)
+    if mc.imap_tls == "starttls":
+        im.starttls()
+    return im
+
+
+def mail_run_once(cfg: Config, state: State, backends, mark_seen: bool = True,
+                  dry: bool = False, readonly: bool = False, limit: int = 0) -> dict:
+    """Ein Abruf: Mails im Postfach pruefen, passende buchen.
+    Test-Modus: readonly, nichts buchen (dry), nichts markieren."""
+    mc = MailImportConfig()
+    if not mc.ready:
+        return {"error": "mail account not configured (IMAP host/user/password)"}
+    im = mail_connect(mc)
+    results = []
+    try:
+        im.login(mc.imap_user, mc.imap_pass)
+        typ, _ = im.select(mc.folder, readonly=readonly)
+        if typ != "OK":
+            return {"error": "folder '%s' not selectable" % mc.folder}
+        criteria = []
+        if mc.unseen_only and not readonly:
+            criteria.append("(UNSEEN)")
+        since = date.today() - timedelta(days=mc.since_days)
+        criteria.append('(SINCE "%s")' % since.strftime("%d-%b-%Y"))
+        typ, data = im.search(None, *criteria)
+        if typ != "OK":
+            return {"error": "IMAP search failed"}
+        nums = (data[0] or b"").split()
+        if limit and len(nums) > limit:
+            nums = nums[-limit:]
+        for num in nums:
+            typ, msg_data = im.fetch(num, "(RFC822)")
+            if typ != "OK" or not msg_data or not msg_data[0]:
+                continue
+            msg = message_from_bytes(msg_data[0][1])
+            from_addr = email_utils.parseaddr(str(msg.get("From") or ""))[1]
+            subject = re.sub(r"[\r\n]+", " ", str(msg.get("Subject") or "")).strip()
+            if not mc.matches(from_addr, subject):
+                results.append({"status": "ignored", "subject": subject,
+                                "from": from_addr})
+                continue
+            try:
+                r = process_mail(cfg, state, backends, msg, dry=dry,
+                                 mode=mc.mode)
+            except Exception as exc:
+                LOG.exception("Mail-Import: Fehler bei '%s': %s", subject, exc)
+                notify_error(state, "mail '%s'" % subject, str(exc))
+                r = {"status": "error", "subject": subject, "error": str(exc)}
+            results.append(r)
+            if mark_seen and r.get("status") in ("booked", "uploaded"):
+                try:
+                    im.store(num, "+FLAGS", "(\\Seen)")
+                except Exception:
+                    pass
+        booked = sum(1 for r in results if r.get("status") == "booked")
+        return {"ok": True, "checked": len(nums), "booked": booked,
+                "results": results}
+    finally:
+        try:
+            im.logout()
+        except Exception:
+            pass
+
+
+def mail_loop(cfg: Config, state: State, backends) -> None:
+    """Endlosschleife des Mail-Imports; Konfiguration wird je Runde
+    neu gelesen (.env/setup.ini), der Dienst startet einmalig sofort.
+    Die gesamte Runde - inklusive der Ruhephasen - liegt im
+    try/except: ein einzelner Fehler (z.B. ein Absturz wie frueher bei
+    time.sleep) darf den Thread nie still_toeten, ohne dass er im
+    Protokoll landet und eine Fehler-Mail (notify_to) ausloest."""
+    while True:
+        try:
+            time.sleep(10)
+            mc = MailImportConfig()
+            if mc.enabled and mc.ready:
+                try:
+                    r = mail_run_once(cfg, state, backends, mark_seen=True)
+                    if r.get("error"):
+                        LOG.warning("Mail-Import fehlgeschlagen: %s", r["error"])
+                    else:
+                        LOG.info("Mail-Import: %d Mail(s) geprueft, %d gebucht.",
+                                 r.get("checked", 0), r.get("booked", 0))
+                except Exception as exc:
+                    LOG.warning("Mail-Import fehlgeschlagen: %s", exc)
+                    notify_error(state, "mail poll", str(exc))
+            time.sleep(mc.interval if mc.ready else 300)
+        except Exception as exc:
+            # Unerwarteter Fehler im Thread selbst (nicht in einer einzelnen
+            # Mail-Verarbeitung): protokollieren, Fehler-Mail senden und
+            # mit verlaengerter Pause weiterlaufen statt sterben.
+            LOG.exception("Mail-Import-Thread: unerwarteter Fehler: %s", exc)
+            try:
+                notify_error(state, "mail thread", str(exc))
+            except Exception:
+                pass
+            try:
+                time.sleep(120)
+            except Exception:
+                return
 
 
 def serve(cfg: Config) -> None:
     state = State(cfg.state_db)
-    ebk = EzBookkeeping(cfg)
+    backends = {
+        "ebk": EzBookkeeping(cfg) if cfg.booking_target != "sparky" else None,
+        "sparky": SparkyBudget(cfg) if cfg.booking_target != "ebk" else None,
+    }
     paperless = Paperless(cfg)
     BridgeHandler.cfg = cfg
     BridgeHandler.state = state
-    BridgeHandler.ebk = ebk
+    BridgeHandler.backends = backends
     BridgeHandler.paperless = paperless
     httpd = ThreadingHTTPServer((cfg.host, cfg.port), BridgeHandler)
     LOG.info("Brueckendienst laeuft auf %s:%d (Dry-Run: %s).",
              cfg.host, cfg.port, cfg.dry_run)
-    LOG.info("Paperless: %s | ezBookkeeping: %s | Zeitzone: %s",
-             cfg.paperless_url, cfg.ebk_url, cfg.ebk_timezone)
+    LOG.info("Paperless: %s | Buchungsziel: %s | Zeitzone: %s",
+             cfg.paperless_url or "(deaktiviert)",
+             "+".join(t for t, c in backends.items() if c) or "-",
+             cfg.ebk_timezone)
+    mc = MailImportConfig()
+    if mc.enabled:
+        if mc.ready:
+            threading.Thread(target=mail_loop, args=(cfg, state, backends),
+                             daemon=True).start()
+            LOG.info("Mail-Import aktiv: alle %d s, Ordner '%s', Modus '%s'.",
+                     mc.interval, mc.folder, mc.mode)
+        else:
+            LOG.warning("Mail-Import aktiviert, aber das Postfach ist nicht "
+                        "konfiguriert (setup.ini, Abschnitt [mail]).")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -764,6 +1827,272 @@ def selftest() -> int:
           cfg.match_account_id("Stadtwerke GmbH"), "")
     check("Konto Fallback (unbekannt -> Standardkonto)",
           cfg.match_account_id("Unbekannt X"), "")
+
+    # Mail-Import: Blacklist-Regeln, Textkoerper, Dedup
+    os.environ["MAILIMPORT_BLOCKED"] = "newsletter.de, spam@example.com"
+    os.environ["MAILIMPORT_SUBJECTS"] = "rechnung, bestellung"
+    mc = MailImportConfig()
+    check("Mail-Regel: Absender erlaubt + Keyword",
+          mc.matches("kunde@stadtwerke.de", "Ihre Rechnung"), True)
+    check("Mail-Regel: Domain auf der Blacklist",
+          mc.matches("x@newsletter.de", "Ihre Rechnung"), False)
+    check("Mail-Regel: volle Adresse auf der Blacklist",
+          mc.matches("spam@example.com", "Ihre Rechnung"), False)
+    check("Mail-Regel: Betreff ohne Keyword",
+          mc.matches("kunde@stadtwerke.de", "Newsletter"), False)
+    check("Mail-Regel: eigenes Keyword (Bestellung)",
+          mc.matches("shop@example.com", "Ihre Bestellung #42"), True)
+    os.environ["MAILIMPORT_SUBJECTS"] = ""
+    mc2 = MailImportConfig()
+    check("Mail-Regel: Standard-Keywords greifen (leere Liste)",
+          mc2.matches("shop@example.com", "Rechnung"), True)
+    check("Mail-Regel: Standard-Keywords greifen nicht (Newsletter)",
+          mc2.matches("shop@example.com", "Newsletter"), False)
+    os.environ.pop("MAILIMPORT_BLOCKED", None)
+    os.environ.pop("MAILIMPORT_SUBJECTS", None)
+    check("Mail-Modus: Standard auto", MailImportConfig().mode, "auto")
+    os.environ["MAILIMPORT_MODE"] = "pdf"
+    check("Mail-Modus: pdf", MailImportConfig().mode, "pdf")
+    os.environ["MAILIMPORT_MODE"] = "unsinn"
+    check("Mail-Modus: ungueltig -> auto", MailImportConfig().mode, "auto")
+    os.environ.pop("MAILIMPORT_MODE", None)
+
+    # setup.ini mit '%' im Passwort: configparser darf nicht
+    # interpolieren (ein InterpolationSyntaxError haette hier frueher
+    # den Dienst-Start und damit den Health-Check des Updates gekillt)
+    import tempfile as _tf
+    _ini = _tf.NamedTemporaryFile("w", suffix=".ini", delete=False,
+                                  encoding="utf-8")
+    _ini.write("[mail]\nmail_user = ich@example.com\n"
+               "mail_pass = P%ysz;tp\nsmtp_host = smtp.example.com\n")
+    _ini.close()
+    os.environ["SETUP_INI"] = _ini.name
+    _ini_sec = _ini_mail_section()
+    check("setup.ini: Passwort mit % wird roh gelesen",
+          _ini_sec.get("mail_pass"), "P%ysz;tp")
+    check("setup.ini: Host mit % unveraendert",
+          _ini_sec.get("smtp_host"), "smtp.example.com")
+    os.environ.pop("SETUP_INI", None)
+    os.unlink(_ini.name)
+
+    sample_mail = (b"From: Rechnung <rechnung@stadtwerke-musterstadt.de>\r\n"
+                   b"To: ich@example.com\r\n"
+                   b"Subject: Ihre Rechnung 03/2026\r\n"
+                   b"Message-ID: <test-1@mail.example>\r\n"
+                   b"Date: Sat, 20 Dec 2026 10:00:00 +0100\r\n"
+                   b"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+                   b"Rechnungsdatum: 15.03.2026\r\n"
+                   b"Rechnungsbetrag: 143,87 EUR\r\n")
+    msg = message_from_bytes(sample_mail)
+    check("Mail: Message-ID", mail_message_id(msg), "<test-1@mail.example>")
+    check("Mail: Absender geparst",
+          email_utils.parseaddr(str(msg.get("From") or ""))[1],
+          "rechnung@stadtwerke-musterstadt.de")
+    check("Mail: Textkoerper enthaelt Betrag",
+          "143,87" in mail_body_text(msg), True)
+    check("Mail: Betrag aus dem Mailtext",
+          extract_amount_cents(mail_body_text(msg), strict=True), 14387)
+    check("Mail: Datum aus dem Mailtext",
+          str(extract_invoice_datetime(mail_body_text(msg))[0]), "2026-03-15")
+
+    # Bestaetigungs-Mails von Shops: Punkt-Dezimal + Euro-Symbol,
+    # mehrere Preise je Artikel, Rabattzeile, Gesamtbestellwert
+    order_mail = (b"From: orders@shop.example\r\n"
+                  b"Subject: Deine Bestellung #8ae9511 ist abgeschlossen!\r\n"
+                  b"Message-ID: <order-1@mail.example>\r\n"
+                  b"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+                  b"Caesar IV\r\n9.99 \xe2\x82\xac 5.45 \xe2\x82\xac\r\n"
+                  b"The Elder Scrolls V: Skyrim\r\n39.99 \xe2\x82\xac 7.99 \xe2\x82\xac\r\n"
+                  b"RABATT \xe2\x80\x93 2026_WINTER_SALE_1 35.64 \xe2\x82\xac\r\n"
+                  b"Gesamtbestellwert: 13.44 \xe2\x82\xac\r\n")
+    omsg = message_from_bytes(order_mail)
+    check("Bestellung: Gesamtbestellwert (Punkt-Dezimal, Euro-Symbol)",
+          extract_amount_cents(mail_body_text(omsg), strict=True), 1344)
+    check("Bestellung: Rabattzeile wird uebersprungen",
+          extract_amount_cents("Rabatt gesamt: 35,64 \u20ac\n"
+                               "Gesamtbestellwert: 13,44 \u20ac", strict=True), 1344)
+    check("Bestellung: Stichwort 'gesamt'",
+          extract_amount_cents("Gesamt: 49,90 EUR", strict=True), 4990)
+    html_mail = (b"From: orders@shop.example\r\n"
+                 b"Subject: Order confirmed\r\n"
+                 b"Message-ID: <order-2@mail.example>\r\n"
+                 b"Content-Type: text/html; charset=utf-8\r\n\r\n"
+                 b"<html><body><p>Order total: <b>13.44 \xe2\x82\xac</b>"
+                 b"</p></body></html>")
+    hmsg = message_from_bytes(html_mail)
+    check("HTML-Mail: enttagter Text liefert den Betrag",
+          extract_amount_cents(mail_body_text(hmsg), strict=True), 1344)
+
+    # O2-artige HTML-Mail: Betrag NUR in einer Karten-Tabelle (Label und
+    # Wert in zwei Zellen derselben Zeile), Promo-Footer mit 'Rabatt'
+    # (Discount-Marker duerfen die Betragssuche nicht vergiften - vorher
+    # war die ganze Mail EINE Zeile) und Style-Block mit CSS-Zahlen.
+    o2_mail = (b"From: O2 <rechnung@o2.example>\r\n"
+               b"Subject: Ihre aktuelle Rechnung\r\n"
+               b"Message-ID: <o2-1@mail.example>\r\n"
+               b"Content-Type: text/html; charset=utf-8\r\n\r\n"
+               b"<html><head><style>.amount{color:rgba(0,0,0,0.75);"
+               b"font-size:12.00px}</style></head><body>"
+               b"<p>Ihre aktuelle Rechnung liegt bereit.</p>"
+               b"<p>Der zu zahlende Betrag wird am 24.12.2026 eingezogen.</p>"
+               b"<table><tr><td>Kundennummer</td><td>123456</td></tr>"
+               b"<tr><td>Rechnungsbetrag</td><td>24,90&nbsp;EUR</td></tr>"
+               b"<tr><td>Abrechnungszeitraum</td>"
+               b"<td>15.11.2026 &ndash; 14.12.2026</td></tr></table>"
+               b"<p>Jetzt 10&nbsp;&euro; Rabatt sichern!</p>"
+               b"</body></html>")
+    o2msg = message_from_bytes(o2_mail)
+    o2text = mail_body_text(o2msg)
+    check("HTML-Mail: Zellen Label+Wert landen in einer Zeile",
+          "Rechnungsbetrag 24,90 EUR" in o2text, True)
+    check("HTML-Mail: Style-Block ist raus",
+          "rgba" in o2text, False)
+    check("HTML-Mail: O2-Karte liefert 24,90 EUR (strict)",
+          extract_amount_cents(o2text, strict=True), 2490)
+
+    # O2-Mail wie real empfangen: multipart mit text/plain (quoted-
+    # printable, Windows-1252). Label und Wert stehen dort auf
+    # GETRENNNTEN Zeilen ('Rechnungsbetrag:' / '24,90 EUR') - Prioritaet 2
+    # (Label-Zeile, Wert in der Folgezeile) muss sie finden. Der
+    # 'zu zahlender Betrag'-Absatz enthaelt nur Datum + IBAN (kein Betrag).
+    o2_qp_mail = (
+        b"From: o2 <no-reply@rechnung.o2online.de>\r\n"
+        b"Subject: Ihre Online-Rechnung von o2\r\n"
+        b"Message-ID: <o2-2@mail.example>\r\n"
+        b"MIME-Version: 1.0\r\n"
+        b"Content-Type: multipart/alternative; boundary=\"O2SEP\"\r\n\r\n"
+        b"--O2SEP\r\n"
+        b"Content-Type: text/plain;\r\n"
+        b"\tcharset=\"Windows-1252\"\r\n"
+        b"Content-Transfer-Encoding: quoted-printable\r\n\r\n"
+        b"Ihre aktuelle Rechnung\r\n"
+        b"Guten Tag,=0A=\r\n"
+        b"Der zu zahlende Betrag wird am 24.12.2026 von dem Konto IBAN DEXX XXXX =\r\n"
+        b"XXXX XXXX XX29 98 eingezogen. <br/>Bitte leiten Sie die Information an =\r\n"
+        b"die kontoinhabende Person weiter.\r\n"
+        b"Kundennummer:\r\n"
+        b"000000000\r\n"
+        b"Rechnungsbetrag:\r\n"
+        b"24,90 EUR\r\n"
+        b"Abrechnungszeitraum:\r\n"
+        b"15.11.2026 - 14.12.2026\r\n"
+        b"Freundliche Gr=C3=BC=C3=9Fe\r\n"
+        b"--O2SEP--\r\n")
+    o2qp = message_from_bytes(o2_qp_mail)
+    o2qp_text = mail_body_text(o2qp)
+    check("QP-Mail: Rechnungsbetrag-Zeile und Wert sind getrennt",
+          ("Rechnungsbetrag:" in o2qp_text and
+           "Rechnungsbetrag: 24,90" not in o2qp_text.replace("\n", " ")), True)
+    check("QP-Mail: Label/Wert auf zwei Zeilen liefert 24,90 EUR (strict)",
+          extract_amount_cents(o2qp_text, strict=True), 2490)
+    check("Label-Zeile + Wert-Zeile direkt (plain)",
+          extract_amount_cents("Rechnungsbetrag:\n24,90 EUR", strict=True), 2490)
+    check("Rabatt-Label auf eigener Zeile wird ignoriert",
+          extract_amount_cents("Rabatt:\n35,64 EUR\nRechnungsbetrag:\n13,44 EUR",
+                                strict=True), 1344)
+
+    # Mail-Import Phase 2: PDF-Anhang -> Paperless
+    pdf_mail = (b"From: Rechnung <rechnung@stadtwerke-musterstadt.de>\r\n"
+                b"To: ich@example.com\r\n"
+                b"Subject: Ihre Rechnung 04/2026\r\n"
+                b"Message-ID: <pdf-1@mail.example>\r\n"
+                b"Content-Type: multipart/mixed; boundary=SEP\r\n\r\n"
+                b"--SEP\r\nContent-Type: text/plain\r\n\r\nSiehe Anhang.\r\n"
+                b"--SEP\r\nContent-Type: application/pdf; name=rg.pdf\r\n"
+                b"Content-Disposition: attachment; filename=rg.pdf\r\n\r\n"
+                b"%PDF-1.4 test\r\n--SEP--\r\n")
+    pmsg = message_from_bytes(pdf_mail)
+    att = mail_pdf_attachment(pmsg)
+    check("Mail: PDF-Anhang erkannt",
+          bool(att) and att[0] == "rg.pdf" and att[1].startswith(b"%PDF"), True)
+    check("Mail: kein PDF-Anhang -> None", mail_pdf_attachment(msg) is None, True)
+    check("Mail: PDF-Modus ohne Anhang -> skipped",
+          process_mail(cfg, None, None, msg, dry=True,
+                       mode="pdf").get("reason"), "no_pdf")
+    check("Mail: PDF-Modus mit Anhang -> Upload-Ankuendigung",
+          process_mail(cfg, None, None, pmsg, dry=True,
+                       mode="pdf").get("status"), "would_upload")
+
+    # Rechnungsnummer + Betragsschranke + Doppelungs-/Statistik-Abfragen
+    check("Rechnungsnummer (deutsch)",
+          extract_invoice_number("Rechnungsnummer: RG-2026-0815"), "RG-2026-0815")
+    check("Rechnungsnummer (englisch)",
+          extract_invoice_number("Invoice No. INV/2026/42"), "INV/2026/42")
+    check("Rechnungsnummer ohne Treff",
+          extract_invoice_number("Ihre Bestellung ist unterwegs"), "")
+    os.environ["MAX_BOOKING_EUR"] = "250"
+    cfg2 = Config()
+    check("Betragsschranke gelesen (EUR)", cfg2.max_booking_eur, 250.0)
+    check("Betragsschranke gelesen (Cents)", cfg2.max_booking_cents, 25000)
+    os.environ["MAX_BOOKING_EUR"] = "abc"
+    check("Betragsschranke unguelitig -> aus",
+          Config().max_booking_cents, 0)
+    os.environ.pop("MAX_BOOKING_EUR", None)
+    check("Betragsschranke Standard -> aus",
+          Config().max_booking_cents, 0)
+
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        st = State(os.path.join(td, "state.db"))
+        check("Mail-Dedup: neu ist nicht gebucht",
+              st.mail_already_booked("<test-1@mail.example>"), False)
+        st.mail_record("<test-1@mail.example>", "99", "Ihre Rechnung",
+                       "rechnung@stadtwerke-musterstadt.de", 14387, "Strom")
+        check("Mail-Dedup: verarbeitet ist gebucht",
+              st.mail_already_booked("<test-1@mail.example>"), True)
+        check("Doppelungs-Suche: Treffer",
+              st.similar_amount_recent(14387) != "", True)
+        check("Doppelungs-Suche: kein Treffer",
+              st.similar_amount_recent(99999), "")
+        s = st.stats()
+        check("Statistik: Buchungen gesamt",
+              s["bookings"] + s["mail_bookings"], 1)
+        check("Statistik: Summe", s["total_cents"], 14387)
+        check("Counter: neu ist 0", st.counter_get("errors"), 0)
+        st.counter_inc("errors")
+        st.counter_inc("errors", 2)
+        check("Counter: 3 nach Inkrementen", st.counter_get("errors"), 3)
+        st.record(4711, "100", "Stromrechnung", 2500, "Strom")
+        rec = st.recent()
+        check("Verlauf: 2 Eintraege (Mail + Dokument)", len(rec), 2)
+        check("Verlauf: beide Quellen",
+              sorted(r["source"] for r in rec), ["document", "mail"])
+        check("Verlauf: Dokument-Eintrag",
+              (r for r in rec if r["source"] == "document").__next__()["amount_cents"], 2500)
+        check("Verlauf: Absender bei Mail-Eintrag",
+              (r for r in rec if r["source"] == "mail").__next__()["sender"],
+              "rechnung@stadtwerke-musterstadt.de")
+        check("Verlauf: Limit greift", len(st.recent(1)), 1)
+        st.conn.close()
+
+    import types
+    _c1 = types.SimpleNamespace(booking_target="both")
+    check("Ziele: both (Standard)", booking_targets(_c1, {}),
+          ["ebk", "sparky"])
+    check("Ziele: Absender-Regel ueberschreibt",
+          booking_targets(_c1, {"target": "sparky"}), ["sparky"])
+    check("Ziele: ebk-Standard",
+          booking_targets(types.SimpleNamespace(booking_target="ebk"), {}),
+          ["ebk"])
+    check("Ziele: ungueltige Regel -> ebk",
+          booking_targets(types.SimpleNamespace(booking_target=None), {}),
+          ["ebk"])
+    check("TxID: Roundtrip",
+          unpack_txids(pack_txids({"ebk": "1", "sparky": "ab"})),
+          {"ebk": "1", "sparky": "ab"})
+    check("TxID: Legacy-EBK-ID", unpack_txids("12345"), {"ebk": "12345"})
+    check("TxID: Upload zaehlt beide Ziele",
+          unpack_txids("paperless-upload"),
+          {"ebk": "paperless-upload", "sparky": "paperless-upload"})
+    check("Sparky: Ausgaben negativ (Bankkonvention)",
+          SparkyBudget.expense_amount(14387), -143.87)
+    check("Sparky: kleiner Betrag", SparkyBudget.expense_amount(1), -0.01)
+    check("Sparky: Login-Seite erkannt",
+          sparky_is_login_page('<form><input name="password"></form>'),
+          True)
+    check("Sparky: Startseite nicht als Login fehlinterpretiert",
+          sparky_is_login_page('<table id="balanceTable"></table>'),
+          False)
 
     if failures:
         print("\n%d Test(s) fehlgeschlagen." % len(failures))

@@ -27,8 +27,8 @@ command.
 
 Out of scope:
 
-- Vulnerabilities in **Paperless-ngx** or **ezBookkeeping** themselves -
-  report those upstream.
+- Vulnerabilities in **Paperless-ngx**, **ezBookkeeping** or
+  **SparkyBudget** themselves - report those upstream.
 - Your infrastructure (Proxmox VE, LXC, reverse proxies, DNS, firewall
   configuration).
 - Attacks that require physical access, a compromised Proxmox host or

@@ -15,6 +15,17 @@ case "$CHANNEL" in
 esac
 BRANCH="$CHANNEL"
 ALLOW_DG="$(grep '^UPDATE_ALLOW_DOWNGRADE=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+# Auto-Update-Modus (systemd-Timer): AUTO_UPDATE=true; der Nightly-Kanal
+# nur mit zusaetzlicher Freigabe AUTO_UPDATE_NIGHTLY=true (Warnhinweis
+# auf der Einrichtungsseite).
+if [ "${1:-}" = "--auto" ]; then
+  AUTO_UPD="$(grep '^AUTO_UPDATE=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+  AUTO_NIGHT="$(grep '^AUTO_UPDATE_NIGHTLY=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+  if [ "$AUTO_UPD" != "true" ] || { [ "$CHANNEL" != "main" ] && [ "$AUTO_NIGHT" != "true" ]; }; then
+    echo "auto-update: skipped (channel=$CHANNEL, AUTO_UPDATE=$AUTO_UPD, nightly allowed=$AUTO_NIGHT)."
+    exit 0
+  fi
+fi
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -81,6 +92,29 @@ rollback() {
   systemctl restart paperledger-setup 2>/dev/null || true
 }
 
+# Versionsvergleich im Spreadsheet-Schema: 0.0.9 < 0.0.9a < ... < 0.0.9z
+# < 0.0.9aa < 0.0.9ab < ... GNU sort -V sortiert 'aa' vor 'z' und ist
+# fuer mehrbuchstabige Suffixe damit unbrauchbar; python3 steht im
+# Container ohnehin zur Verfuegung (nutzt es auch fuer die Downloads).
+ver_max() {
+  python3 - "$@" <<'VERPYEOF'
+import re, sys
+def key(v):
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)([a-z]*)$", v.strip())
+    if not m:
+        return None
+    n = 0
+    for ch in m.group(4):
+        n = n * 26 + (ord(ch) - 96)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), n)
+vals = sys.argv[1:]
+keys = [key(v) for v in vals]
+best = max(range(len(vals)),
+           key=lambda i: (keys[i] is not None, keys[i] or ()))
+print(vals[best])
+VERPYEOF
+}
+
 dl VERSION || exit 1
 REMOTE_VER="$(tr -d '\r' < "$TMP/VERSION")"
 
@@ -88,7 +122,7 @@ REMOTE_VER="$(tr -d '\r' < "$TMP/VERSION")"
 # Kanal nightly main (kein Downgrade ueber den nightly-Kanal).
 if [ "$CHANNEL" = "nightly" ] && dl VERSION "main" "$TMP/VERSION.main"; then
   MAIN_VER="$(tr -d '\r' < "$TMP/VERSION.main")"
-  NEWEST="$(printf '%s\n%s\n' "$MAIN_VER" "$REMOTE_VER" | sort -V | tail -1)"
+  NEWEST="$(ver_max "$MAIN_VER" "$REMOTE_VER")"
   if [ "$NEWEST" != "$REMOTE_VER" ]; then
     echo "  nightly ($REMOTE_VER) is behind main ($MAIN_VER) - using main."
     REMOTE_VER="$MAIN_VER"
@@ -102,12 +136,12 @@ if [ "$REMOTE_VER" = "$LOCAL_VER" ]; then
 fi
 echo "New version available: $LOCAL_VER -> $REMOTE_VER (channel $CHANNEL)"
 
-# Downgrade-Schutz: 0.0.5a sortiert bei GNU sort -V korrekt nach 0.0.5 und
-# vor 0.0.5b. Der nightly-Kanal downgraded niemals (er folgt main, sobald
-# main aktueller ist); auf main nur nach ausdruecklicher Rueckfrage
-# (bewusster Wechsel zum stabilen Release).
+# Downgrade-Schutz (Spreadsheet-Schema via ver_max, s.o.). Der nightly-
+# Kanal downgraded niemals (er folgt main, sobald main aktueller ist);
+# auf main nur nach ausdruecklicher Rueckfrage (bewusster Wechsel zum
+# stabilen Release).
 if [ "$LOCAL_VER" != "unknown" ] && \
-   [ "$REMOTE_VER" != "$(printf '%s\n%s\n' "$LOCAL_VER" "$REMOTE_VER" | sort -V | tail -1)" ]; then
+   [ "$REMOTE_VER" != "$(ver_max "$LOCAL_VER" "$REMOTE_VER")" ]; then
   if [ "$CHANNEL" = "nightly" ]; then
     echo "ERROR: channel nightly would downgrade $LOCAL_VER -> $REMOTE_VER - refusing."
     echo "Nightly never installs older versions. To switch to the stable release,"
@@ -174,6 +208,54 @@ then
       && echo "  update command refreshed."
   fi
   sed -i '/^UPDATE_ALLOW_DOWNGRADE=/d' "$ENV_FILE" 2>/dev/null || true
+  # Auto-Update-Timer mit den .env-Werten neu schreiben (Frequenz,
+  # Uhrzeit, Zeitzone). systemd bewertet OnCalendar in der Zeitzone
+  # des Ausdrucks - ohne Suffix gilt die Container-Zeitzone (Debian-LXC
+  # laufen standardmaessig auf UTC). Die Buchungs-Zeitzone
+  # (EBK_TIMEZONE) wird daher als Suffix angehaengt, wenn systemd-analyze
+  # den Ausdruck akzeptiert.
+  AU_FREQ="$(grep '^AUTO_UPDATE_FREQ=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+  AU_TIME="$(grep '^AUTO_UPDATE_TIME=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+  AU_TZ="$(grep '^EBK_TIMEZONE=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+  [ -n "$AU_TIME" ] || AU_TIME="04:30"
+  case "$AU_FREQ" in
+    weekly)  AU_CAL="Mon *-*-* $AU_TIME:00" ;;
+    monthly) AU_CAL="*-*-01 $AU_TIME:00" ;;
+    *)       AU_CAL="*-*-* $AU_TIME:00" ;;
+  esac
+  if [ -n "$AU_TZ" ] && systemd-analyze calendar "$AU_CAL $AU_TZ" >/dev/null 2>&1; then
+    AU_CAL="$AU_CAL $AU_TZ"
+  fi
+  cat > /etc/systemd/system/paperledger-autoupdate.service <<'AU_SVC_EOF'
+[Unit]
+Description=Paperledger - automatic update (guard: AUTO_UPDATE in the .env)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/update --auto
+AU_SVC_EOF
+  cat > /etc/systemd/system/paperledger-autoupdate.timer <<AU_TMR_EOF
+[Unit]
+Description=Paperledger - automatic update check
+
+[Timer]
+OnCalendar=$AU_CAL
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+AU_TMR_EOF
+  systemctl daemon-reload 2>/dev/null || true
+  systemctl enable paperledger-autoupdate.timer >/dev/null 2>&1 || true
+  systemctl restart paperledger-autoupdate.timer 2>/dev/null || true
+  echo "  auto-update timer set to: $AU_CAL (guard: AUTO_UPDATE=true, nightly additionally with AUTO_UPDATE_NIGHTLY=true)."
+  # Update-Hinweis fuer die Einrichtungsseite: Das PopUp zeigt beim
+  # naechsten Aufruf von/to/Datum und blendet den Changelog ein; das
+  # Wegklicken loescht die Datei. Das Datum in der ZEITZONE DES NUTZERS
+  # (AU_TZ aus EBK_TIMEZONE) - der Nutzer soll nie in UTC rechnen muessen.
+  printf '%s\n' "from=$LOCAL_VER" "to=$REMOTE_VER" \
+    "date=$(TZ="${AU_TZ:-UTC}" date '+%Y-%m-%d %H:%M:%S %Z')" "channel=$CHANNEL" \
+    > "$APP_DIR/update-notice" 2>/dev/null || true
   echo "Update complete: $LOCAL_VER -> $REMOTE_VER (channel $CHANNEL, health check passed)."
   echo "Backup of the previous version: $BAK"
 else

@@ -1,4 +1,4 @@
-> **STATUS: BETA (v0.0.9) — IN TESTPHASE.** Die Kernfunktionen stehen, aber
+> **STATUS: BETA (v0.1.0) — IN TESTPHASE.** Die Kernfunktionen stehen, aber
 > dieses Projekt befindet sich weiterhin in der Beta-Phase. Die Brücke kann
 > falsche, fehlende oder doppelte Buchungen erzeugen — prüfen Sie die
 > Buchungen mit dem Tag „Paperless“, bevor Sie den Monat abschließen.
@@ -10,42 +10,108 @@
 
 Ein kleiner, selbst gehosteter Dienst, der Rechnungen und Belege aus der
 Dokumentenverwaltung automatisch in die Buchhaltung verbucht — aktuell von
-Paperless-ngx nach ezBookkeeping. Er läuft vollständig lokal im eigenen
+Paperless-ngx nach ezBookkeeping oder SparkyBudget (frei wählbares
+Buchungsziel). Er läuft vollständig lokal im eigenen
 Netzwerk und benötigt weder Cloud-Dienste noch KI-Modelle.
 
 ```
-Mail-Anhang (PDF)
-      |
-      v
-Paperless-ngx (OCR, Tag/Dokumenttyp "Rechnung")
-      |  Workflow-Webhook (Document Added)
-      v
+Mail-Postfach (IMAP) ───────────┐  Rechnungsmails: Mailtext oder PDF-
+                                 |  Anhang (auch via Paperless)
+Paperless-ngx (OCR, Tag/         |
+Dokumenttyp "Rechnung")         |
+      |  Workflow-Webhook        |
+      v                          v
 Brückendienst (dieses Skript)
    |  1. Dokument + OCR-Text über die Paperless-REST-API laden
-   |  2. Betrag und Datum aus dem OCR-Text extrahieren (Regeln, kein LLM)
+   |     oder die Mail über IMAP abrufen
+   |  2. Betrag und Datum aus dem Text extrahieren (Regeln, kein LLM)
    |  3. Kategorie anhand des Absenders zuordnen
-   |  4. Buchung über die ezBookkeeping-REST-API anlegen
-   v
-ezBookkeeping (Ausgangsbuchung mit Tag "Paperless")
+   |  4. Buchung über die ezBookkeeping-REST-API und/oder SparkyBudget
+   |     anlegen — je Instanz und je Absender
+      v
+ezBookkeeping / SparkyBudget (Ausgangsbuchung mit Tag "Paperless")
 ```
 
 ## Eigenschaften
 
 - Nur Python-Standardbibliothek, keine pip-Abhängigkeiten (Python ≥ 3.9)
-- Idempotent: jede Paperless-Dokument-ID wird nur genau einmal gebucht (SQLite)
+- Zwei Quellen: der Paperless-ngx-Webhook und ein direkter Mail-Import
+  (IMAP) — entweder oder beide; PDF-Anhänge können zuerst nach
+  Paperless-ngx gehen (OCR + Webhook) oder direkt aus dem Mailtext
+  gebucht werden
+- Frei wählbares Buchungsziel je Instanz UND je Absender: ezBookkeeping,
+  SparkyBudget oder beide parallel
+- Idempotent: jedes Paperless-Dokument und jede Mail wird nur genau
+  einmal gebucht (SQLite)
 - Doppelte Absicherung: der Dokumenttyp wird serverseitig noch einmal geprüft
-- Konservativ: wird kein Betrag gefunden, wird nicht gebucht, sondern geloggt
+- Konservativ: wird kein Betrag gefunden, wird nicht gebucht, sondern
+  geloggt; ein optionaler Betrags-Limit (`MAX_BOOKING_EUR`) lehnt
+  unplausible Beträge ab
 - Alle automatisch erzeugten Buchungen erhalten ein Tag (Standard: "Paperless")
-  und einen Kommentar mit Referenz auf das Paperless-Dokument
+  und einen Kommentar mit Referenz auf Dokument oder Mail
+- Einrichtungsseite mit E-Mail-Login, optionaler 2FA (TOTP), weiteren
+  Accounts mit feinen Rechten, Backups, Auto-Updates und einem Reset
 
 ## Screenshots
 
-**Einrichtung: Kategorie je Absender mit Top-5-Vorschlägen - statt das
-CATEGORY_MAP-JSON von Hand zu schreiben**
-![Kategorie je Absender mit Vorschlägen](docs/img/booking-categories.png)
+**Login: E-Mail + Passwort (optional 2FA); der Account wird beim ersten
+Besuch angelegt**
+![Login](docs/img/login.png)
 
-**Workflow-Anleitung für Paperless-ngx (Schritt 4 der Einrichtung, mit
-kopierfertigen Platzhaltern)**
+**Ersteinrichtung: Dienste wählen, URLs und Token eintragen - alles
+wird live geprüft**
+![Ersteinrichtung](docs/img/setup-initial.png)
+
+**Hauptseite einer konfigurierten Instanz: Verbindungstest mit
+0,01-EUR-Testbuchung, Verlauf und Protokoll**
+![Hauptseite](docs/img/main-page.png)
+
+**Verbindungstest: Paperless-Lesezugriff, 0,01-EUR-Testbuchung und die
+Workflow-Anleitung**
+![Verbindungstest](docs/img/connection-test.png)
+
+**Verlauf: die letzten Buchungen der Brücke**
+![Verlauf](docs/img/history.png)
+
+**Einstellungen - Allgemein: Sprache, Erscheinungsbild, Warnfrist für
+den Token und der Reset (Signalfarbe Rot)**
+![Einstellungen: Allgemein](docs/img/settings-general.png)
+
+**Einstellungen - Reset: löscht die komplette Dienst-Konfiguration; die
+Opt-In-Häkchen entfernen zusätzlich Mail-Konto, Buchungsverlauf,
+Backups oder den Auto-Update-Timer**
+![Einstellungen: Reset](docs/img/settings-reset.png)
+
+**Einstellungen - Account: eigene E-Mail/Passwort, 2FA und weitere
+Accounts mit ihren Rechten**
+![Einstellungen: Account](docs/img/settings-account.png)
+
+**Einstellungen - Mail-Konto: SMTP zum Senden (Passwort-Reset-Mails),
+IMAP für den Rechnungs-Import, mit Sende-/Empfangstest**
+![Einstellungen: Mail](docs/img/settings-mail.png)
+
+**Einstellungen - Mail-Import: Prüfintervall, Blacklist,
+Betreff-Keywords und eine Analyse ohne Buchung**
+![Einstellungen: Mail-Import](docs/img/settings-mailimport.png)
+
+**Einstellungen - Paperless-ngx: optional, ohne Verlust der
+gespeicherten Daten ein-/ausschaltbar**
+![Einstellungen: Paperless-ngx](docs/img/settings-paperless.png)
+
+**Einstellungen - Buchhaltung: Ziel (ezBookkeeping, SparkyBudget oder
+beide), Konten, Standardkategorien und die Regeln je Absender**
+![Einstellungen: Buchhaltung](docs/img/settings-booking.png)
+
+**Einstellungen - Backups: anlegen, wiederherstellen, umbenennen und
+löschen**
+![Einstellungen: Backups](docs/img/settings-backups.png)
+
+**Einstellungen - Updates: Kanal, Update-Knopf, Auto-Updates mit
+Häufigkeit und Uhrzeit**
+![Einstellungen: Updates](docs/img/settings-updates.png)
+
+**Workflow-Anleitung für den Paperless-ngx-Webhook (mit kopierfertigen
+Platzhaltern)**
 ![Workflow-Anleitung für Paperless-ngx](docs/img/workflow-instructions.png)
 
 **Aktivitätsprotokoll: empfangene Webhooks, verarbeitete Dokumente,
@@ -60,11 +126,19 @@ fragt nur die Proxmox-Daten ab (CT-ID, Storage, Netzwerk). Alle URLs,
 API-Tokens und Buchungsoptionen werden danach auf der Einrichtungsseite
 (`http(s)://<LXC-IP>:8081`, durch ein E-Mail- und Passwort-Login geschützt)
 eingetragen — jeder Wert wird dort live gegen Ihre Dienste geprüft, und
-Hinweise zeigen, wo er zu finden ist. Die drei Abschnitte unten sind die
+Hinweise zeigen, wo er zu finden ist. Die Abschnitte unten sind die
 Referenz für diese Phase — die Schritte sind erst nötig, wenn die
-Einrichtungsseite die Werte abfragt.
+Einrichtungsseite die Werte abfragt. Welche davon gelten, hängt davon ab,
+was Sie auf der ersten Seite gewählt haben: **ezBookkeeping** nur als
+Buchungsziel (Abschnitt 1), **Paperless-ngx** für den Dokument-Weg
+(Abschnitte 2–3), **SparkyBudget** braucht gar keine Vorbereitung — es
+hat keine API-Tokens; die Einrichtungsseite meldet sich mit den
+Web-Zugangsdaten an und liest Konten und Unterkategorien aus der
+Weboberfläche. Das **Mail-Konto** (SMTP zum Senden, IMAP für den
+Mail-Import) wird auf der Einstellungsseite eingerichtet — auch dafür
+ist keine Vorbereitung nötig.
 
-### 1. ezBookkeeping: API-Token aktivieren und erzeugen
+### 1. ezBookkeeping (nur wenn es eines Ihrer Buchungsziele ist): API-Token aktivieren und erzeugen
 
 Der API-Token wird manuell erzeugt; die Einrichtungsseite fragt ihn später
 als `EBK_TOKEN` ab:
@@ -147,38 +221,68 @@ Kopieren Sie `.env.example` zu `.env` und tragen Sie Ihre Werte ein:
 | Variable | Pflicht | Bedeutung |
 | --- | --- | --- |
 | `WEBHOOK_TOKEN` | ja | Geheimnis für den Webhook (Header `X-Webhook-Token`) |
-| `PAPERLESS_URL` | ja | Basis-URL der Paperless-ngx-Instanz |
-| `PAPERLESS_TOKEN` | ja | Paperless-API-Token |
-| `EBK_URL` | ja | Basis-URL der ezBookkeeping-Instanz |
-| `EBK_TOKEN` | ja | ezBookkeeping-API-Token (Bearer) |
+| `BOOKING_TARGET` | nein | `ebk` (Standard), `sparky` oder `both`: wohin gebucht wird — auch je Absender wählbar |
+| `PAPERLESS_ENABLED` | nein | `false`: reiner Mail-Import ohne Paperless-ngx (der Webhook bleibt inaktiv) |
+| `PAPERLESS_URL` | ja\*\* | Basis-URL der Paperless-ngx-Instanz |
+| `PAPERLESS_TOKEN` | ja\*\* | Paperless-API-Token |
+| `EBK_URL` | ja\* | Basis-URL der ezBookkeeping-Instanz |
+| `EBK_TOKEN` | ja\* | ezBookkeeping-API-Token (Bearer) |
 | `EBK_TOKEN_EXPIRY` | nein | Ablaufdatum (JJJJ-MM-TT) des EBK-Tokens; die Einrichtungsseite zeigt einen Countdown und warnt rechtzeitig |
-| `EBK_ACCOUNT_ID` | ja | ID des Buchungskontos für Ausgaben |
+| `EBK_ACCOUNT_ID` | ja\* | ID des Buchungskontos für Ausgaben |
 | `EBK_DEFAULT_CATEGORY` | nein | Kategorie für nicht zugeordnete Absender |
-| `CATEGORY_MAP` | nein | JSON: Absender-Schlüsselwörter → Kategoriename; wird von der Einrichtungsseite aus der Absender-Zuordnung erzeugt (siehe unten) |
+| `SPARKY_URL` | ja\* | Basis-URL der SparkyBudget-Instanz |
+| `SPARKY_USER` / `SPARKY_PASS` | ja\* | SparkyBudget-Web-Login (SparkyBudget hat keine API-Tokens) |
+| `SPARKY_ACCOUNT_ID` | ja\* | SparkyBudget-Konto (AccountID), auf das gebucht wird |
+| `SPARKY_ACCOUNT_NAME` | nein | Anzeigename des Kontos (wird automatisch gefüllt) |
+| `SPARKY_DEFAULT_CATEGORY` | nein | SparkyBudget-Unterkategorie für nicht zugeordnete Absender |
+| `CATEGORY_MAP` | nein | JSON: Absender-Regeln mit Kategorie (und bei Bedarf Konto, Ziel und Sparky-Kategorie); wird von der Einrichtungsseite aus der Absender-Zuordnung erzeugt (siehe unten) |
 | `EBK_TAG_NAME` | nein | Tag für Auto-Buchungen (Standard: `Paperless`; wird bei Bedarf angelegt) |
 | `EBK_TIMEZONE` | nein | Zeitzone (Standard: `Europe/Berlin`) |
 | `REQUIRED_DOCUMENT_TYPE` | nein | Zusätzliche Prüfung des Dokumenttyps aufseiten der Brücke |
+| `MAX_BOOKING_EUR` | nein | Obergrenze je Buchung (Standard `0` = aus); größere Beträge werden nur geloggt |
+| `MAILIMPORT_ENABLED` | nein | `true`: Rechnungsmails direkt aus dem Postfach (IMAP) buchen |
+| `MAILIMPORT_INTERVAL` | nein | Prüfintervall in Sekunden (Standard `300`, mindestens 60) |
+| `MAILIMPORT_MODE` | nein | `auto` (Standard: PDF-Anhang nach Paperless-ngx, sonst aus dem Mailtext buchen), `text` (nur Mailtext) oder `pdf` (nur PDF-Anhänge) |
+| `MAILIMPORT_SINCE_DAYS` | nein | Wie viele Tage zurück das Postfach gescannt wird (Standard `7`) |
+| `MAILIMPORT_UNSEEN_ONLY` | nein | `true` (Standard): nur ungelesene Mails berücksichtigen |
+| `MAILIMPORT_BLOCKED` | nein | Blacklist: Komma-getrennte Absender/Domains, die nie gebucht werden (leer = alle erlaubt) |
+| `MAILIMPORT_SUBJECTS` | nein | Komma-getrennte Betreff-Keywords; leer = Standardbegriffe (Rechnung, Invoice, ...) |
 | `STATE_DB` | nein | Pfad der SQLite-Idempotenz-Datenbank (Standard: `state.db`) |
 | `BRIDGE_HOST` / `BRIDGE_PORT` | nein | Listen-Adresse (Standard: `0.0.0.0:8080`) |
 | `DRY_RUN` | nein | `true`: nur loggen, nicht buchen (zum Testen) |
 | `AMOUNT_STRICT` | nein | `true` (Standard): nur Stichwort-gebundene Beträge; `false`: Rückfall auf größten Währungsbetrag |
 | `UPDATE_CHANNEL` | nein | Branch für den `update`-Befehl: `main` (Standard) oder `nightly` — auf der Einrichtungsseite einstellbar |
+| `AUTO_UPDATE` | nein | `true`: ein systemd-Timer installiert neue Versionen automatisch (Backup + Rollback wie beim manuellen Update) |
+| `AUTO_UPDATE_FREQ` | nein | `daily` (Standard), `weekly` (montags) oder `monthly` (jeweils am 1.) |
+| `AUTO_UPDATE_TIME` | nein | Update-Uhrzeit in der lokalen Zeitzone (Standard `04:30`) |
+| `AUTO_UPDATE_NIGHTLY` | nein | `true`: der Timer installiert auch Nightly-Builds (standardmäßig aus) |
+
+\* nur für das gewählte Buchungsziel erforderlich; die Zugangsdaten des
+anderen Ziels bleiben gespeichert, damit sich ohne Datenverlust
+hin- und herwechseln lässt.
+
+\*\* nur erforderlich, solange Paperless-ngx aktiviert ist.
 
 Beispiel für `CATEGORY_MAP`:
 
 ```json
 [{"category": "Strom", "match": ["Stadtwerke", "Energie"]},
- {"category": "Internet", "match": ["Vodafone", "Telekom"]}]
+ {"category": "Internet", "match": ["Vodafone", "Telekom"]},
+ {"category": "SAV1", "target": "sparky", "sparky_category": "SAV1",
+  "match": ["Streamingdienst"]}]
 ```
 
 Die Schlüsselwörter werden gegen Absendername und Dokumenttitel geprüft
 (Groß-/Kleinschreibung ist egal). Die Kategorienamen müssen in ezBookkeeping
-existieren (Unterkategorien werden einbezogen).
+existieren (Unterkategorien werden einbezogen); eine Regel mit
+`"target": "sparky"` bucht stattdessen nach SparkyBudget mit eigener
+Kategorie.
 
 Dieses JSON müssen Sie nicht selbst schreiben: Die Einrichtungsseite
-(Schritt 2, „Absender aus Paperless-ngx laden“) listet jeden Absender mit
+(„Absender aus Paperless-ngx laden“) listet jeden Absender mit
 Kategorie-Auswahl — automatisch anhand des Namens vorbelegt — und erzeugt
-genau diese Zuordnung aus der Auswahl.
+genau diese Zuordnung aus der Auswahl (inklusive Ziel und Kategorie je
+Absender).
 
 ## Betrieb
 
@@ -221,13 +325,24 @@ alles vollständig automatisch:
     automatischer `/etc/hosts`-Eintrag — keine Code-Änderung am Dienst)
   - schreibt die .env, startet den Dienst und prüft `/healthz`
   - Verbindungstest mit einer 0,01-EUR-Testbuchung (automatisch entfernbar)
-  - Kategorie-Zuordnung je Absender: Die Absender werden aus Paperless-ngx
-    geladen, die Kategorie wird anhand des Namens vorbelegt und ist je
-    Absender umstellbar — die CATEGORY_MAP wird daraus erzeugt
-  - Optionen: installierte Version mit Update-Prüfung, Update-Kanal
-    (Main/Nightly) und „Zur letzten Main-Version wechseln“ mit
-    Bestätigungsdialog (einmalige Downgrade-Freigabe für den nächsten
-    `update`-Lauf)
+  - Regeln je Absender: Die Absender werden aus Paperless-ngx oder dem
+    Postfach geladen, die Kategorie wird anhand des Namens vorbelegt und
+    ist je Absender umstellbar — inklusive Buchungsziel (ezBookkeeping,
+    SparkyBudget oder beide) je Absender; die CATEGORY_MAP wird daraus
+    erzeugt
+  - Mail-Import: IMAP-Zugang, Blacklist, Betreff-Keywords, Prüfintervall
+    und eine Analyse ohne Buchung
+  - Updates: installierte Version mit Update-Prüfung, Update-Kanal
+    (Main/Nightly), Update-Knopf, „Zur letzten Main-Version wechseln“ mit
+    Bestätigungsdialog und Auto-Updates (systemd-Timer mit Häufigkeit
+    und Uhrzeit)
+  - Backups: Anwendungsdaten anlegen, wiederherstellen, umbenennen und
+    löschen
+  - Accounts: weitere Logins mit feinen Rechten, optionale 2FA (TOTP) mit
+    Backup-Codes, Passwort-Reset per Mail
+  - Reset: komplette Dienst-Konfiguration löschen und zur Ersteinrichtung
+    zurückkehren (Accounts bleiben; Opt-Ins für Mail-Konto,
+    Buchungsverlauf, Backups und Auto-Update-Timer)
   - Protokoll: das eigene Journal des Brückendienstes (journalctl) —
     empfangene Webhooks, verarbeitete oder übersprungene Dokumente,
     Buchungen bzw. Dry-Run-Notizen und Fehler; es werden keine Daten aus
@@ -448,9 +563,9 @@ unterscheidet die Instanzen nicht.
   auswerten, was die Extraktion fehlerfrei machen würde; die dazu passenden
   Daten lassen sich über benutzerdefinierte Felder aus einem
   E-Rechnungs-Plugin in Paperless-ngx in den Workflow bringen.
-- Gelöschte Paperless-Dokumente werden in ezBookkeeping nicht automatisch
-  mitgelöscht; die Buchung trägt jedoch die Referenz für einen manuellen
-  Abgleich.
+- Gelöschte Paperless-Dokumente werden im Buchungsziel bzw. den
+  Buchungszielen nicht automatisch mitgelöscht; die Buchung trägt jedoch
+  die Referenz für einen manuellen Abgleich.
 
 ## Lizenz & Hinweise
 
