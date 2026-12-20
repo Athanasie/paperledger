@@ -10,6 +10,14 @@ and this project adheres to
 
 ### Added
 
+- Backups: new settings sub-page. "Create backup" writes a compressed
+  archive of the application data (.env, setup.ini, setup.auth,
+  state.db) into the container (backups/, file mode 0600 - it
+  contains secrets). "Restore last backup" plus a list of the 10 most
+  recent backups with icons for restore, rename and delete. A restore
+  stops the bridge service while state.db is replaced and creates a
+  safety backup of the current state automatically - so a restore can
+  itself be undone.
 - Paperless-ngx as a loss-free on/off switch: on the settings
   sub-page the switch, the status hint and the save button now sit
   ABOVE the collapsible configuration. Unchecking only sets
@@ -119,6 +127,10 @@ and this project adheres to
 
 ### Fixed
 
+- German UI: 14 texts added in recent nightly builds showed literal
+  sequences like "\u00e4" instead of umlauts (double-escaped Unicode
+  escapes in the embedded page) - e.g. in the auto-update frequency
+  ("T\u00e4glich") and the log export hint. All normalized.
 - Data loss: saving the services configuration (Paperless-ngx /
   ezBookkeeping settings pages or the wizard) rewrote the whole .env
   and thereby DROPPED all mail import rules (MAILIMPORT_*). env_write

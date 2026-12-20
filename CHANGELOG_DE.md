@@ -12,6 +12,15 @@ und dieses Projekt folgt
 
 ### Hinzugefügt
 
+- Backups: neue Einstellungs-Unterseite. „Backup anlegen" schreibt ein
+  komprimiertes Archiv der Anwendungsdaten (.env, setup.ini,
+  setup.auth, state.db) in den Container (backups/, Dateirechte 0600 -
+  enthält Geheimnisse). Dazu „Letztes Backup wiederherstellen" und
+  eine Liste der 10 letzten Backups mit Icons zum Wiederherstellen,
+  Umbenennen und Löschen. Eine Wiederherstellung stoppt den
+  Brückendienst, während state.db ersetzt wird, und legt vorher
+  automatisch ein Sicherheits-Backup des aktuellen Zustands an - ein
+  Restore ist damit selbst wieder rückgängig zu machen.
 - Paperless-ngx als verlustfreier Ein-/Aus-Schalter: Auf der
   Einstellungs-Unterseite liegen Schalter, Status-Hinweis und
   Speichern-Button jetzt OBERHALB der einklappbaren Konfiguration.
@@ -130,6 +139,11 @@ und dieses Projekt folgt
 
 ### Behoben
 
+- Deutsche Oberfläche: 14 in jüngsten Nightly-Builds ergänzte Texte
+  zeigten Literal-Sequenzen wie „\u00e4" statt Umlaute (doppelt
+  escapte Unicode-Escapes in der eingebetteten Seite) - u. a. bei der
+  Auto-Update-Häufigkeit („T\u00e4glich") und im Export-Hinweis des
+  Protokolls. Alle normalisiert.
 - Datenverlust: Das Speichern der Dienste-Konfiguration (Paperless-
   ngx-/ezBookkeeping-Einstellungsseiten oder Assistent) schrieb die
   .env komplett neu und LOESCHTE dabei alle Mail-Import-Regeln

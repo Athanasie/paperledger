@@ -1509,6 +1509,149 @@ def do_stats():
             "max_booking_eur": (env_read("MAX_BOOKING_EUR") or "0").strip() or "0"}
 
 
+BACKUP_DIR = os.path.join(APP_DIR, "backups")
+# Dateien, die ein Backup enthaelt (alles, was keine Anwendungsdaten
+# sind - Code/VERSION sichert der update-Befehl selbst)
+BACKUP_FILES = (".env", "setup.ini", "setup.auth", "state.db")
+
+
+def _backup_safe_name(name):
+    """Nur einfache Dateinamen ohne Pfadbestandteile zulassen."""
+    name = str(name or "").strip()
+    if not name or name in (".", "..") or not re.match(r"^[A-Za-z0-9._-]+$", name):
+        return ""
+    return name
+
+
+def _backup_create():
+    """Legt ein tar.gz-Backup der Anwendungsdaten an; Rueckgabe: Dateiname."""
+    import tarfile
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    try:
+        os.chmod(BACKUP_DIR, 0o700)
+    except OSError:
+        pass
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    fname = "backup-%s.tar.gz" % stamp
+    n = 0
+    while os.path.exists(os.path.join(BACKUP_DIR, fname)):
+        n += 1
+        fname = "backup-%s-%d.tar.gz" % (stamp, n)
+    path = os.path.join(BACKUP_DIR, fname)
+    with tarfile.open(path, "w:gz") as tar:
+        for fn in BACKUP_FILES:
+            p = os.path.join(APP_DIR, fn)
+            if os.path.exists(p):
+                tar.add(p, arcname=fn)
+    os.chmod(path, 0o600)
+    LOG("Backup angelegt: %s" % fname)
+    return fname
+
+
+def _backup_list(limit=10):
+    """Die letzten Backups, neueste zuerst (Sortierung nach Aenderungszeit,
+    damit umbenannte Backups ihre Position behalten)."""
+    out = []
+    try:
+        names = [n for n in os.listdir(BACKUP_DIR) if n.endswith(".tar.gz")]
+    except OSError:
+        return out
+    entries = []
+    for n in names:
+        try:
+            st = os.stat(os.path.join(BACKUP_DIR, n))
+            entries.append((st.st_mtime, n, st.st_size))
+        except OSError:
+            continue
+    entries.sort(reverse=True)
+    for mt, n, sz in entries[:max(1, limit)]:
+        out.append({"name": n,
+                    "created": time.strftime("%Y-%m-%d %H:%M", time.localtime(mt)),
+                    "size": sz})
+    return out
+
+
+def do_backup(payload):
+    """
+    Backup-Verwaltung der Anwendungsdaten (.env, setup.ini, setup.auth,
+    state.db) als tar.gz im Container. Aktionen: create, restore,
+    rename, delete. Vor jeder Wiederherstellung wird automatisch ein
+    Sicherheits-Backup des aktuellen Zustands angelegt; die Dateien
+    enthaelten Geheimnisse (Token, Passwort-Hashes, Mail-Zugang) und
+    bleiben daher mit 0600 im Container.
+    """
+    action = str(payload.get("action") or "").strip().lower()
+    if action == "create":
+        fname = _backup_create()
+        return {"ok": True, "created": fname, "backups": _backup_list()}
+    if action == "restore":
+        fname = _backup_safe_name(payload.get("name"))
+        if not fname:
+            return {"ok": False, "error": "invalid backup name"}
+        path = os.path.join(BACKUP_DIR, fname)
+        if not os.path.isfile(path):
+            return {"ok": False, "error": "backup not found"}
+        import tarfile
+        # Sicherheits-Backup des IST-Zustands, damit die Wiederherstellung
+        # selbst rueckgaengig gemacht werden kann
+        safety = _backup_create()
+        # state.db ist von der laufenden Bruecke geoeffnet - erst stoppen,
+        # dann entpacken, dann wieder starten
+        systemctl("stop", BRIDGE_SERVICE)
+        restored = []
+        try:
+            with tarfile.open(path, "r:gz") as tar:
+                for member in tar.getmembers():
+                    if member.name not in BACKUP_FILES:
+                        continue
+                    src = tar.extractfile(member)
+                    if src is None:
+                        continue
+                    with open(os.path.join(APP_DIR, member.name), "wb") as fh:
+                        shutil.copyfileobj(src, fh)
+                    restored.append(member.name)
+            for fn in (".env", "setup.ini", "setup.auth"):
+                p = os.path.join(APP_DIR, fn)
+                if os.path.exists(p):
+                    try:
+                        os.chmod(p, 0o600)
+                    except OSError:
+                        pass
+        finally:
+            systemctl("start", BRIDGE_SERVICE)
+        LOG("Backup wiederhergestellt: %s (Sicherheits-Backup: %s)"
+            % (fname, safety))
+        return {"ok": True, "restored": fname, "safety": safety,
+                "files": restored, "backups": _backup_list()}
+    if action == "rename":
+        fname = _backup_safe_name(payload.get("name"))
+        new_name = _backup_safe_name(payload.get("new_name"))
+        if not fname or not new_name:
+            return {"ok": False, "error": "invalid backup name"}
+        if not new_name.endswith(".tar.gz"):
+            new_name += ".tar.gz"
+        src = os.path.join(BACKUP_DIR, fname)
+        dst = os.path.join(BACKUP_DIR, new_name)
+        if not os.path.isfile(src):
+            return {"ok": False, "error": "backup not found"}
+        if os.path.exists(dst):
+            return {"ok": False, "error": "a backup with that name already exists"}
+        os.rename(src, dst)
+        LOG("Backup umbenannt: %s -> %s" % (fname, new_name))
+        return {"ok": True, "renamed": new_name, "backups": _backup_list()}
+    if action == "delete":
+        fname = _backup_safe_name(payload.get("name"))
+        if not fname:
+            return {"ok": False, "error": "invalid backup name"}
+        path = os.path.join(BACKUP_DIR, fname)
+        if not os.path.isfile(path):
+            return {"ok": False, "error": "backup not found"}
+        os.remove(path)
+        LOG("Backup geloescht: %s" % fname)
+        return {"ok": True, "deleted": fname, "backups": _backup_list()}
+    return {"ok": False, "error": "unknown action"}
+
+
 def do_history(limit=50):
     """Verlauf: die letzten eigenen Buchungen (Dokumente + Mails) aus der
     state.db - ausschliesslich PaperLedger-Vorgaenge, keine Daten aus
@@ -2574,6 +2717,7 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     <div><button class="sec" id="navMailImport"></button></div>
     <div><button class="sec" id="navPaperless"></button></div>
     <div><button class="sec" id="navEbk"></button></div>
+    <div><button class="sec" id="navBackup"></button></div>
     <div><button class="sec" id="navUpdates"></button></div>
   </div>
   <div id="pageGeneral">
@@ -2681,6 +2825,15 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
   </div>
   <div class="hidden" id="pagePaperless"><div id="ppPageBody"></div></div>
   <div class="hidden" id="pageEbk"><div id="ebkPageBody"></div></div>
+  <div class="hidden" id="pageBackup">
+    <div class="hint" id="buHint" style="margin-top:0"></div>
+    <div class="row" style="margin-top:10px">
+      <div><button class="sec" id="buCreate"></button></div>
+      <div><button class="sec" id="buRestoreLast"></button></div>
+    </div>
+    <div class="status" id="buStatus"></div>
+    <div id="buList" class="status"></div>
+  </div>
   <div class="hidden" id="pageAccounts">
     <h3 id="lblAcctSelf"></h3>
     <div class="row">
@@ -2774,16 +2927,16 @@ de: {
   chan_nightly: "Nightly (Test-Versionen)",
   chan_hint: "Bestimmt, aus welchem Branch der Befehl 'update' im Container die neue Version l\u00e4dt.",
   au_lbl: "Auto-Update aktivieren",
-  au_hint: "Installiert automatisch neue Versionen im Container (systemd-Timer, mit Backup + Rollback wie ein normales Update). H\\u00e4ufigkeit und Uhrzeit stellst du unten ein; der Timer pr\\u00fcft Kanal und Schalter selbst.",
-  au_freq: "H\\u00e4ufigkeit",
-  au_daily: "T\\u00e4glich",
-  au_weekly: "W\\u00f6chentlich (montags)",
+  au_hint: "Installiert automatisch neue Versionen im Container (systemd-Timer, mit Backup + Rollback wie ein normales Update). H\u00e4ufigkeit und Uhrzeit stellst du unten ein; der Timer pr\u00fcft Kanal und Schalter selbst.",
+  au_freq: "H\u00e4ufigkeit",
+  au_daily: "T\u00e4glich",
+  au_weekly: "W\u00f6chentlich (montags)",
   au_monthly: "Monatlich (jeweils am 1.)",
   au_time: "Uhrzeit (HH:MM)",
   au_nightly_lbl: "Auto-Updates auch im Nightly-Kanal",
-  au_nightly_hint: "Achtung: Nightly-Builds sind weniger getestet. Mit diesem Schalter installiert der Timer automatisch neue Nightly-Versionen - pr\\u00fcfe danach deine Buchungen (Tag 'Paperless'). Ohne den Schalter passiert auf dem Nightly-Kanal nichts.",
+  au_nightly_hint: "Achtung: Nightly-Builds sind weniger getestet. Mit diesem Schalter installiert der Timer automatisch neue Nightly-Versionen - pr\u00fcfe danach deine Buchungen (Tag 'Paperless'). Ohne den Schalter passiert auf dem Nightly-Kanal nichts.",
   au_saved: "Gespeichert - der systemd-Timer wurde angepasst.",
-  au_timer_fail: "Hinweis: der Timer konnte im Container nicht neu geschrieben werden - beim n\\u00e4chsten 'update'-Lauf wird er nachinstalliert.",
+  au_timer_fail: "Hinweis: der Timer konnte im Container nicht neu geschrieben werden - beim n\u00e4chsten 'update'-Lauf wird er nachinstalliert.",
   ver_label: "Version",
   ver_check: "Nach Updates suchen",
   ver_latest: "Letzte \u00c4nderungen",
@@ -2795,7 +2948,7 @@ de: {
   dg_text: "Der Update-Kanal wird auf Main gestellt und der n\u00e4chste 'update'-Lauf im Container installiert die letzte stabile Version - auch wenn sie \u00e4lter ist als die installierte Nightly (Downgrade). Funktionen j\u00fcngerer Nightly-Versionen k\u00f6nnen danach fehlen oder sich anders verhalten. Es wird automatisch ein Backup angelegt und bei einem Fehler zur\u00fcckgerollt; Buchungen in ezBookkeeping werden nicht ver\u00e4ndert. Der Wechsel wird nicht automatisch ausgef\u00fchrt: Starte danach das Update \u00fcber 'Update durchf\u00fchren' auf dieser Seite (oder 'update' in der Container-Konsole).",
   dg_chk: "Ich m\u00f6chte bewusst zur stabilen Version zur\u00fcckkehren (Downgrade durchf\u00fchren)",
   dg_cancel: "Abbrechen",
-  dg_go: "Wechsel durchf\\u00fchren",
+  dg_go: "Wechsel durchf\u00fchren",
   dg_done: "Kanal auf Main gestellt, Downgrade einmalig freigegeben - das Update wird jetzt direkt ausgef\u00fchrt (siehe Dialog).",
   upd_run: "Update durchf\u00fchren",
   upd_title: "Update durchf\u00fchren",
@@ -2824,10 +2977,10 @@ de: {
   logout: "Abmelden",
   steps: ["Dienste", "Buchung", "Speichern", "Test &amp; Arbeitsablauf"],
   use_title: "Welche Dienste soll PaperLedger nutzen?",
-  use_pp_lbl: "Paperless-ngx einrichten (Dokumente &#8594; Buchungen \\u00fcber den Webhook)",
+  use_pp_lbl: "Paperless-ngx einrichten (Dokumente &#8594; Buchungen \u00fcber den Webhook)",
   use_pp_toggle: "Paperless-ngx nutzen",
   use_mi_lbl: "Mail-Import einrichten (Rechnungen aus dem Postfach buchen)",
-  use_ebk_note: "ezBookkeeping wird immer ben\\u00f6tigt - dort landen die Buchungen.",
+  use_ebk_note: "ezBookkeeping wird immer ben\u00f6tigt - dort landen die Buchungen.",
   use_mi_note: "Mail-Konto und Import-Regeln richtest du nach dem Speichern ein: Einstellungen &#8594; Mail (Postfach) und Einstellungen &#8594; Mail-Import (Regeln). Der Haken aktiviert den Import bereits; Absender/Keywords bleiben dabei als Ein-/Aus-Schalter ohne Datenverlust umstellbar.",
   nav_pp: "Paperless-ngx",
   nav_ebk: "ezBookkeeping",
@@ -2836,13 +2989,30 @@ de: {
   hist_title: "Verlauf",
   hist_btn: "Verlauf anzeigen",
   hist_refresh: "Aktualisieren",
-  hist_none: "Noch keine Buchungen \\u00fcber PaperLedger.",
+  hist_none: "Noch keine Buchungen \u00fcber PaperLedger.",
   hist_cols: ["Zeit", "Quelle", "Betreff / Absender", "Betrag", "Kategorie"],
   hist_doc: "Dokument",
   hist_mail: "Mail",
   pp_off: "Deaktiviert - der Webhook bleibt inaktiv. Zugangsdaten und Einstellungen bleiben gespeichert; jederzeit wieder einschaltbar.",
   sv_save: "Speichern &amp; Dienst neu starten",
-  ctest_btn_mail: "Verbindungstest ausf\\u00fchren (0,01-EUR-Testbuchung in ezBookkeeping)",
+  ctest_btn_mail: "Verbindungstest ausf\u00fchren (0,01-EUR-Testbuchung in ezBookkeeping)",
+  bu_nav: "Backups",
+  bu_hint: "Ein Backup enth\u00e4lt .env (Dienste + Token), setup.ini (Mail-Konto), setup.auth (Accounts) und state.db (Verlauf) als komprimierte Datei im Container - inklusive Geheimnisse, also nicht aus dem Container kopieren oder weitergeben. Vor jeder Wiederherstellung wird automatisch ein Sicherheits-Backup des aktuellen Zustands angelegt; die Br\u00fccke wird daf\u00fcr kurz neu gestartet.",
+  bu_create: "Backup anlegen",
+  bu_restore_last: "Letztes Backup wiederherstellen",
+  bu_restore_arm: "Nochmal klicken, um das letzte Backup wirklich wiederherzustellen - der aktuelle Zustand wird \u00fcberschrieben.",
+  bu_restore_arm1: "Nochmal klicken, um '{n}' wirklich wiederherzustellen - der aktuelle Zustand wird \u00fcberschrieben.",
+  bu_created: "Backup angelegt: {n}",
+  bu_restored: "Wiederhergestellt: {n}. Der Br\u00fcckendienst wurde neu gestartet; die Seite \u00fcbernimmt die Konfiguration beim n\u00e4chsten Laden.",
+  bu_renamed: "Umbenannt zu '{n}'.",
+  bu_deleted: "Backup '{n}' gel\u00f6scht.",
+  bu_none: "Noch keine Backups vorhanden - lege eines an, bevor du an der Konfiguration experimentierst.",
+  bu_cols: ["Name", "Erstellt", "Gr\u00f6\u00dfe", ""],
+  bu_rename_prompt: "Neuer Name f\u00fcr das Backup (ohne Endung):",
+  bu_del_arm: "Nochmal klicken, um '{n}' zu l\u00f6schen.",
+  bu_restore_title: "Wiederherstellen",
+  bu_rename_title: "Umbenennen",
+  bu_delete_title: "L\u00f6schen",
   scan_btn: "Netzwerk durchsuchen (optional)",
   scanning: "Durchsuche das lokale /24-Netzwerk ...",
   scan_pick: "Ergebnis anklicken zum \u00dcbernehmen:",
@@ -2924,7 +3094,7 @@ de: {
   log_btn: "Protokoll anzeigen",
   log_refresh: "Aktualisieren",
   log_export: "Exportieren (anonymisiert)",
-  log_export_hint: "L\\u00e4dt das Protokoll als Textdatei herunter - IP-Adressen, Domains und E-Mail-Adressen werden automatisch anonymisiert ([IP-n], [Host-n], [E-Mail-n]).",
+  log_export_hint: "L\u00e4dt das Protokoll als Textdatei herunter - IP-Adressen, Domains und E-Mail-Adressen werden automatisch anonymisiert ([IP-n], [Host-n], [E-Mail-n]).",
   log_none: "Noch keine Eintr\u00e4ge - der Dienst hat bisher keine Vorg\u00e4nge protokolliert.",
   log_dry: "Achtung: Der Dienst l\u00e4uft im Dry-Run - es werden keine Buchungen erzeugt.",
   log_cols: ["Zeit", "Vorgang"],
@@ -2973,7 +3143,7 @@ de: {
   mail_test: "Testmail senden + IMAP pr\u00fcfen",
   mail_saved: "Gespeichert.",
   mail_err: "Fehler beim Speichern des Mail-Kontos",
-  mail_to: "Die Testmail geht an die Login-Adresse des PaperLedger-Kontos. SMTP legt bewusst keine Kopie im Ordner \\u201eGesendet\\u201c ab - pr\\u00fcfe den Posteingang der Login-Adresse (und dort im Zweifel den Spam-Ordner). Ist ein Postfach (IMAP) konfiguriert, sucht der Test die Mail dort selbst.",
+  mail_to: "Die Testmail geht an die Login-Adresse des PaperLedger-Kontos. SMTP legt bewusst keine Kopie im Ordner \\u201eGesendet\\u201c ab - pr\u00fcfe den Posteingang der Login-Adresse (und dort im Zweifel den Spam-Ordner). Ist ein Postfach (IMAP) konfiguriert, sucht der Test die Mail dort selbst.",
   pw_forgot: "Passwort vergessen?",
   pw_reset_title: "Passwort zur\u00fccksetzen",
   pw_reset_btn: "Reset-Link senden",
@@ -3127,6 +3297,23 @@ en: {
   pp_off: "Disabled - the webhook stays inactive. Credentials and settings stay stored and it can be switched back on at any time.",
   sv_save: "Save &amp; restart the service",
   ctest_btn_mail: "Run connection test (0.01 EUR test booking in ezBookkeeping)",
+  bu_nav: "Backups",
+  bu_hint: "A backup contains .env (services + tokens), setup.ini (mail account), setup.auth (accounts) and state.db (history) as a compressed file inside the container - including secrets, so do not copy it out or share it. Before every restore a safety backup of the current state is created automatically; the bridge service restarts briefly for that.",
+  bu_create: "Create backup",
+  bu_restore_last: "Restore last backup",
+  bu_restore_arm: "Click again to really restore the last backup - the current state will be overwritten.",
+  bu_restore_arm1: "Click again to really restore '{n}' - the current state will be overwritten.",
+  bu_created: "Backup created: {n}",
+  bu_restored: "Restored: {n}. The bridge service was restarted; the page picks up the configuration on the next load.",
+  bu_renamed: "Renamed to '{n}'.",
+  bu_deleted: "Backup '{n}' deleted.",
+  bu_none: "No backups yet - create one before experimenting with the configuration.",
+  bu_cols: ["Name", "Created", "Size", ""],
+  bu_rename_prompt: "New name for the backup (without extension):",
+  bu_del_arm: "Click again to delete '{n}'.",
+  bu_restore_title: "Restore",
+  bu_rename_title: "Rename",
+  bu_delete_title: "Delete",
   scan_btn: "Scan network (optional)",
   scanning: "Scanning the local /24 network ...",
   scan_pick: "Click a result to use it:",
@@ -3441,6 +3628,10 @@ function applyI18n(){
   document.getElementById("navMailImport").textContent = t("mi_nav");
   document.getElementById("navPaperless").textContent = t("nav_pp");
   document.getElementById("navEbk").textContent = t("nav_ebk");
+  document.getElementById("navBackup").textContent = t("bu_nav");
+  document.getElementById("buHint").textContent = t("bu_hint");
+  document.getElementById("buCreate").textContent = t("bu_create");
+  document.getElementById("buRestoreLast").textContent = t("bu_restore_last");
   document.getElementById("miHint").innerHTML = t("mi_hint");
   document.getElementById("miEnabledLbl").textContent = t("mi_enabled");
   document.getElementById("miIntervalLbl").textContent = t("mi_interval");
@@ -3799,6 +3990,9 @@ function updNavVis(){
   document.getElementById("navMailImport").classList.toggle("hidden", !perm("mailimport"));
   document.getElementById("navPaperless").classList.toggle("hidden", hideSv);
   document.getElementById("navEbk").classList.toggle("hidden", hideSv);
+  // Backups enthalten die Dienste-Konfiguration -> Recht 'services';
+  // vor der Ersteinrichtung gibt es aber auch schon was zu sichern.
+  document.getElementById("navBackup").classList.toggle("hidden", !perm("services"));
   document.getElementById("navUpdates").classList.toggle("hidden", !perm("updates"));
 }
 
@@ -3809,6 +4003,7 @@ function showSetPage(p){
   document.getElementById("pageMailImport").classList.toggle("hidden", p !== "mailimport");
   document.getElementById("pagePaperless").classList.toggle("hidden", p !== "paperless");
   document.getElementById("pageEbk").classList.toggle("hidden", p !== "ebk");
+  document.getElementById("pageBackup").classList.toggle("hidden", p !== "backup");
   document.getElementById("pageAccounts").classList.toggle("hidden", p !== "accounts");
   document.getElementById("navGeneral").classList.toggle("on", p === "general");
   document.getElementById("navUpdates").classList.toggle("on", p === "updates");
@@ -3816,9 +4011,11 @@ function showSetPage(p){
   document.getElementById("navMailImport").classList.toggle("on", p === "mailimport");
   document.getElementById("navPaperless").classList.toggle("on", p === "paperless");
   document.getElementById("navEbk").classList.toggle("on", p === "ebk");
+  document.getElementById("navBackup").classList.toggle("on", p === "backup");
   document.getElementById("navAccounts").classList.toggle("on", p === "accounts");
   if (p === "mail" && data.logged) loadMail(false);
   if (p === "mailimport") loadMailImport();
+  if (p === "backup") loadBackups();
   if (p === "accounts"){
     totpLoad();
     document.getElementById("selfEmail").value = (data.state || {}).email || "";
@@ -3841,6 +4038,7 @@ document.getElementById("navMail").onclick = () => showSetPage("mail");
 document.getElementById("navMailImport").onclick = () => showSetPage("mailimport");
 document.getElementById("navPaperless").onclick = () => showSetPage("paperless");
 document.getElementById("navEbk").onclick = () => showSetPage("ebk");
+document.getElementById("navBackup").onclick = () => showSetPage("backup");
 document.getElementById("navAccounts").onclick = () => showSetPage("accounts");
 document.getElementById("selfSave").onclick = saveSelf;
 document.getElementById("acctCreate").onclick = createAccount;
@@ -4895,6 +5093,128 @@ async function exportLog(){
   }
 }
 
+// ---- Backups (Anwendungsdaten im Container als tar.gz) ----
+let buArm = null;        // Zwei-Klick-Bestaetigung: Name der aangeforderten Aktion
+let buArmLast = false;   // dito fuer "Letztes Backup wiederherstellen"
+
+function buRender(r){
+  const list = document.getElementById("buList");
+  const items = r.backups || [];
+  if (!items.length){
+    list.className = "status";
+    list.textContent = t("bu_none");
+    return;
+  }
+  let html = '<table class="log"><tr>' +
+    t("bu_cols").map(c => "<th>" + c + "</th>").join("") + "</tr>";
+  items.forEach(b => {
+    html += "<tr><td class='mono' style='font-size:12px'>" + esc(b.name) + "</td>" +
+      "<td>" + esc(b.created) + "</td>" +
+      "<td>" + esc(Math.max(1, Math.round((b.size || 0) / 1024)) + " KB") + "</td>" +
+      "<td style='white-space:nowrap'>" +
+      "<button class='sec' style='margin:0;padding:2px 8px' title='" + esc(t("bu_restore_title")) +
+      "' onclick='buRestore(\"" + esc(b.name) + "\")'>&#8635;</button> " +
+      "<button class='sec' style='margin:0;padding:2px 8px' title='" + esc(t("bu_rename_title")) +
+      "' onclick='buRename(\"" + esc(b.name) + "\")'>&#9998;</button> " +
+      "<button class='sec' style='margin:0;padding:2px 8px' title='" + esc(t("bu_delete_title")) +
+      "' onclick='buDelete(\"" + esc(b.name) + "\")'>&#10005;</button>" +
+      "</td></tr>";
+  });
+  html += "</table>";
+  list.className = "status";
+  list.innerHTML = html;
+}
+
+async function loadBackups(){
+  const st = document.getElementById("buStatus");
+  try {
+    const r = await api("/api/backup", null);
+    if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
+    buRender(r);
+  } catch (e) { st.className = "status err"; st.textContent = String(e); }
+}
+
+async function buAction(payload){
+  const st = document.getElementById("buStatus");
+  const r = await api("/api/backup", payload);
+  if (r.error){ st.className = "status err"; st.textContent = r.error; return null; }
+  if (r.backups) buRender(r);
+  return r;
+}
+
+async function buCreate(){
+  const st = document.getElementById("buStatus");
+  st.className = "status"; st.textContent = t("saving");
+  const r = await buAction({action: "create"});
+  if (r){ st.className = "status ok"; st.textContent = tf("bu_created", {n: r.created}); }
+}
+
+window.buRestore = async (name) => {
+  const st = document.getElementById("buStatus");
+  if (buArm !== name){
+    buArm = name;
+    st.className = "status warn";
+    st.textContent = tf("bu_restore_arm1", {n: name});
+    setTimeout(() => { buArm = null; }, 8000);
+    return;
+  }
+  buArm = null;
+  st.className = "status"; st.textContent = t("saving");
+  const r = await buAction({action: "restore", name: name});
+  if (r){
+    st.className = "status ok";
+    st.textContent = tf("bu_restored", {n: r.restored});
+    await refreshState();
+  }
+};
+
+async function buRestoreLast(){
+  const st = document.getElementById("buStatus");
+  if (!buArmLast){
+    buArmLast = true;
+    st.className = "status warn"; st.textContent = t("bu_restore_arm");
+    setTimeout(() => { buArmLast = false; }, 8000);
+    return;
+  }
+  buArmLast = false;
+  let items = [];
+  try { items = ((await api("/api/backup", null)) || {}).backups || []; }
+  catch (e) { st.className = "status err"; st.textContent = String(e); return; }
+  if (!items.length){ st.className = "status err"; st.textContent = t("bu_none"); return; }
+  st.className = "status"; st.textContent = t("saving");
+  const r = await buAction({action: "restore", name: items[0].name});
+  if (r){
+    st.className = "status ok";
+    st.textContent = tf("bu_restored", {n: r.restored});
+    await refreshState();
+  }
+}
+
+window.buRename = async (name) => {
+  const nn = prompt(t("bu_rename_prompt"), name.replace(/\.tar\.gz$/, ""));
+  if (!nn) return;
+  const st = document.getElementById("buStatus");
+  const r = await buAction({action: "rename", name: name, new_name: nn});
+  if (r){ st.className = "status ok"; st.textContent = tf("bu_renamed", {n: r.renamed}); }
+};
+
+window.buDelete = async (name) => {
+  const st = document.getElementById("buStatus");
+  if (buArm !== "del:" + name){
+    buArm = "del:" + name;
+    st.className = "status warn";
+    st.textContent = tf("bu_del_arm", {n: name});
+    setTimeout(() => { buArm = null; }, 8000);
+    return;
+  }
+  buArm = null;
+  const r = await buAction({action: "delete", name: name});
+  if (r){ st.className = "status ok"; st.textContent = tf("bu_deleted", {n: r.deleted}); }
+};
+
+document.getElementById("buCreate").onclick = buCreate;
+document.getElementById("buRestoreLast").onclick = buRestoreLast;
+
 async function loadStats(){
   const out = document.getElementById("statLine");
   if (!out) return;
@@ -5275,6 +5595,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(403, {"error": "no permission for the log"})
                 return
             self._json(200, do_history())
+        elif self.path == "/api/backup":
+            if not self._authed():
+                self._json(401, {"error": "not logged in"})
+                return
+            if not self._perm("services"):
+                self._json(403, {"error": "no permission for the service configuration"})
+                return
+            self._json(200, {"backups": _backup_list()})
         elif self.path == "/api/totpstate":
             if not self._authed():
                 self._json(401, {"error": "not logged in"})
@@ -5752,6 +6080,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(403, {"error": "no permission for the log"})
                 return
             self._json(200, do_logexport())
+        elif self.path == "/api/backup":
+            # Backup anlegen / wiederherstellen / umbenennen / loeschen
+            if not self._perm("services"):
+                self._json(403, {"error": "no permission for the service configuration"})
+                return
+            self._json(200, do_backup(payload))
         else:
             self._json(404, {"error": "not found"})
 
