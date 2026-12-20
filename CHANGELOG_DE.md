@@ -12,6 +12,11 @@ und dieses Projekt folgt
 
 ### Hinzugefügt
 
+- Update-PopUp: Jedes abgeschlossene Update (manuell oder automatisch)
+  schreibt einen Marker; beim nächsten Seitenaufruf blendet ein
+  deutliches PopUp den Versionssprung ein (von → nach, Datum, Kanal)
+  samt Changelog. Wegklicken entfernt den Marker - automatische
+  Nightly-Installationen sind damit nicht mehr still.
 - Backups: neue Einstellungs-Unterseite. „Backup anlegen" schreibt ein
   komprimiertes Archiv der Anwendungsdaten (.env, setup.ini,
   setup.auth, state.db) in den Container (backups/, Dateirechte 0600 -
@@ -139,6 +144,26 @@ und dieses Projekt folgt
 
 ### Behoben
 
+- Die Einrichtungsseite wird jetzt mit Cache-Control: no-store
+  ausgeliefert - der Browser kann nach einem Update keine alte Seite
+  mehr vorhalten. Genau diese Stale-Seite war der Grund, warum das
+  Banner oben eine alte Version zeigte (z. B. v0.0.9i), während das
+  Version-Badge bereits aktuell war, und warum längst behobene Texte
+  (Umlaute) weiter zu sehen waren. Darüber hinaus heilt sich die
+  Seite jetzt selbst: Sie kennt die Version, mit der sie ausgeliefert
+  wurde, und lädt sich genau einmal neu, wenn die installierte Version
+  abweicht - selbst eine bereits gecachte Alt-Seite verschwindet nach
+  dem nächsten Update also automatisch.
+- Der Mail-Analyse-Test stürzte mit „'Config' object has no attribute
+  'max_booking_cents'" ab: Der rein fuer den Test aufgebaute
+  Config-Schim trug die Betragsschranken-Attribute nicht. Der Schim
+  entsteht jetzt an einer Stelle, und der Smoke-Test laeuft
+  process_mail dagegen - so kann der Analyse-Pfad nicht mehr von der
+  echten Config abweichen.
+- Deutsche Oberfläche (fortgesetzt): Der Mail-Hinweis enthielt noch
+  doppelt escapte Anführungszeichen („\u201eGesendet\u201c" wurde
+  literal angezeigt); alle doppelten Unicode-Escapes sind entfernt
+  und ein Check verbietet sie ab jetzt.
 - Zeitzone des Auto-Update-Timers: systemd bewertet OnCalendar in der
   eigenen Zeitzone des Containers - Debian-LXC laufen standardmäßig
   auf UTC, ein eingestelltes „14:10" feuerte also um 14:10 UTC

@@ -10,6 +10,11 @@ and this project adheres to
 
 ### Added
 
+- Update notice popup: every completed update (manual or automatic)
+  now writes a marker; on the next page load a prominent popup shows
+  the version jump (from -> to, date, channel) and the changelog.
+  Dismissing it removes the marker, so automatic nightly installs are
+  no longer silent.
 - Backups: new settings sub-page. "Create backup" writes a compressed
   archive of the application data (.env, setup.ini, setup.auth,
   state.db) into the container (backups/, file mode 0600 - it
@@ -127,6 +132,24 @@ and this project adheres to
 
 ### Fixed
 
+- The setup page is now served with Cache-Control: no-store - the
+  browser can no longer keep a stale page after an update. That
+  stale page was why the top banner showed an old version (e.g.
+  v0.0.9i) while the version badge was already current, and why
+  long-fixed texts (umlauts) kept showing. On top of that the page
+  now self-heals: it knows the version it was served with and
+  reloads itself exactly once if the installed version differs -
+  even an already-cached old page disappears automatically after
+  the next update.
+- Mail analysis test crashed with "'Config' object has no attribute
+  'max_booking_cents'": the test-only Config shim did not carry the
+  booking limit attributes. The shim is now built in one place and
+  the smoke test runs process_mail against it, so the analysis path
+  cannot drift from the real Config again.
+- German UI (continued): the mail settings hint still contained
+  double-escaped quotes (the \u201eGesendet\u201c rendered literally);
+  all double-escaped Unicode sequences are gone and a check forbids
+  them from now on.
 - Auto-update timer timezone: systemd evaluates OnCalendar in the
   container's own timezone - Debian LXC containers run on UTC by
   default, so a configured "14:10" fired at 14:10 UTC (15:10 German

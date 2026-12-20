@@ -1465,6 +1465,29 @@ def do_mailimport_save(cfg):
     return {"ok": True}
 
 
+def _mailimport_cfg():
+    """Config-Objekt der Bruecke OHNE os.environ-Zauber: die Mail-Regeln
+    und Buchungs-Attribute kommen aus der .env. Wird vom Analyse-Test
+    verwendet; muss alle Attribute tragen, die process_mail anfasst
+    (frueher fehlte max_booking_cents -> AttributeError im Test)."""
+    import paperledger as pl
+    cfg = pl.Config.__new__(pl.Config)      # ohne Pflicht-ENV aufbauen
+    cfg.strict_amount = (env_read("AMOUNT_STRICT") or "true").lower() != "false"
+    cfg.ebk_timezone = env_read("EBK_TIMEZONE") or "Europe/Berlin"
+    cfg.ebk_account_id = env_read("EBK_ACCOUNT_ID") or ""
+    cfg.default_category = (env_read("EBK_DEFAULT_CATEGORY") or "").strip()
+    cfg.tag_name = (env_read("EBK_TAG_NAME") or "Paperless").strip() or "Paperless"
+    cfg.category_map = pl.Config._parse_category_map(env_read("CATEGORY_MAP") or "[]")
+    cfg.dry_run = True
+    try:
+        cfg.max_booking_eur = float(
+            (env_read("MAX_BOOKING_EUR") or "0").strip().replace(",", "."))
+    except ValueError:
+        cfg.max_booking_eur = 0.0
+    cfg.max_booking_cents = int(round(cfg.max_booking_eur * 100))
+    return cfg
+
+
 def do_mailimport_test(limit=10):
     """Analysiert die letzten Mails OHNE zu buchen, ohne Seen-Flags
     zu setzen (readonly). Nutzt die Bruecken-Logik aus paperledger.py;
@@ -1473,14 +1496,7 @@ def do_mailimport_test(limit=10):
         import paperledger as pl
     except ImportError:
         return {"error": "paperledger.py not found next to setup_server.py"}
-    cfg = pl.Config.__new__(pl.Config)      # ohne os.environ-Zauber aufbauen
-    cfg.strict_amount = (env_read("AMOUNT_STRICT") or "true").lower() != "false"
-    cfg.ebk_timezone = env_read("EBK_TIMEZONE") or "Europe/Berlin"
-    cfg.ebk_account_id = env_read("EBK_ACCOUNT_ID") or ""
-    cfg.default_category = (env_read("EBK_DEFAULT_CATEGORY") or "").strip()
-    cfg.tag_name = (env_read("EBK_TAG_NAME") or "Paperless").strip() or "Paperless"
-    cfg.category_map = pl.Config._parse_category_map(env_read("CATEGORY_MAP") or "[]")
-    cfg.dry_run = True
+    cfg = _mailimport_cfg()
     try:
         return pl.mail_run_once(cfg, None, None, mark_seen=False, dry=True,
                                 readonly=True, limit=limit)
@@ -2914,6 +2930,15 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     </div>
   </div>
   <div class="modal hidden" id="updModal">
+  <div class="modal hidden" id="noteModal">
+    <div class="mcard">
+      <h2 id="noteTitle"></h2>
+      <div class="hint" id="noteText"></div>
+      <div class="chgtitle" id="noteChgTitle"></div>
+      <pre class="chg" id="noteChg"></pre>
+      <button class="sec" id="noteClose"></button>
+    </div>
+  </div>
     <div class="mcard">
       <h2 id="updTitle"></h2>
       <div class="hint" id="updText"></div>
@@ -2932,6 +2957,10 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
 "use strict";
 const app = document.getElementById("app");
 let data = {accounts: [], categories: [], pp: {}, ebk: {}, state: {}, logged: false};
+// Version der AUSGELIEFERTEN Seite (ersetzt der Server beim Abruf).
+// Weicht sie von der installierten Version aus /api/state ab, haelt der
+// Browser eine veraltete Seite vor - init() laedt dann genau einmal neu.
+const PAGE_VERSION = "__PL_VERSION__";
 
 const I18N = {
 de: {
@@ -3036,6 +3065,9 @@ de: {
   bu_restore_title: "Wiederherstellen",
   bu_rename_title: "Umbenennen",
   bu_delete_title: "L\u00f6schen",
+  note_title: "Update durchgef\u00fchrt",
+  note_text: "Version {f} wurde am {d} automatisch auf {t} aktualisiert (Kanal {c}). \u00dcberpr\u00fcfe im Zweifel deine Buchungen (Tag 'Paperless').",
+  note_chg: "Changelog (seit der letzten Version):",
   scan_btn: "Netzwerk durchsuchen (optional)",
   scanning: "Durchsuche das lokale /24-Netzwerk ...",
   scan_pick: "Ergebnis anklicken zum \u00dcbernehmen:",
@@ -3166,7 +3198,7 @@ de: {
   mail_test: "Testmail senden + IMAP pr\u00fcfen",
   mail_saved: "Gespeichert.",
   mail_err: "Fehler beim Speichern des Mail-Kontos",
-  mail_to: "Die Testmail geht an die Login-Adresse des PaperLedger-Kontos. SMTP legt bewusst keine Kopie im Ordner \\u201eGesendet\\u201c ab - pr\u00fcfe den Posteingang der Login-Adresse (und dort im Zweifel den Spam-Ordner). Ist ein Postfach (IMAP) konfiguriert, sucht der Test die Mail dort selbst.",
+  mail_to: "Die Testmail geht an die Login-Adresse des PaperLedger-Kontos. SMTP legt bewusst keine Kopie im Ordner \u201eGesendet\u201c ab - pr\u00fcfe den Posteingang der Login-Adresse (und dort im Zweifel den Spam-Ordner). Ist ein Postfach (IMAP) konfiguriert, sucht der Test die Mail dort selbst.",
   pw_forgot: "Passwort vergessen?",
   pw_reset_title: "Passwort zur\u00fccksetzen",
   pw_reset_btn: "Reset-Link senden",
@@ -3339,6 +3371,9 @@ en: {
   bu_restore_title: "Restore",
   bu_rename_title: "Rename",
   bu_delete_title: "Delete",
+  note_title: "Update completed",
+  note_text: "Version {f} was updated to {t} on {d} (channel {c}). If in doubt, review your bookings (tag 'Paperless').",
+  note_chg: "Changelog (since the last version):",
   scan_btn: "Scan network (optional)",
   scanning: "Scanning the local /24 network ...",
   scan_pick: "Click a result to use it:",
@@ -3656,6 +3691,9 @@ function applyI18n(){
   document.getElementById("navBackup").textContent = t("bu_nav");
   document.getElementById("buHint").textContent = t("bu_hint");
   document.getElementById("buCreate").textContent = t("bu_create");
+  document.getElementById("noteTitle").textContent = t("note_title");
+  document.getElementById("noteChgTitle").textContent = t("note_chg");
+  document.getElementById("noteClose").textContent = "OK";
   document.getElementById("buRestoreLast").textContent = t("bu_restore_last");
   document.getElementById("miHint").innerHTML = t("mi_hint");
   document.getElementById("miEnabledLbl").textContent = t("mi_enabled");
@@ -5121,6 +5159,22 @@ async function exportLog(){
   }
 }
 
+async function showUpdateNotice(n){
+  // Deutliches PopUp nach einem (Auto-)Update: Versionssprung + Changelog
+  document.getElementById("noteText").textContent =
+    tf("note_text", {f: n.from || "?", t: n.to || "?", d: n.date || "?",
+                     c: n.channel || "?"});
+  const chg = document.getElementById("noteChg");
+  chg.textContent = t("upd_nochg");
+  document.getElementById("noteModal").classList.remove("hidden");
+  if (perm("updates")){
+    try {
+      const r = await api("/api/updatecheck", {lang: LANG});
+      if (r.ok && r.latest) chg.textContent = r.latest;
+    } catch (e) { /* Changelog-Hinweis bleibt stehen */ }
+  }
+}
+
 // ---- Backups (Anwendungsdaten im Container als tar.gz) ----
 let buArm = null;        // Zwei-Klick-Bestaetigung: Name der aangeforderten Aktion
 let buArmLast = false;   // dito fuer "Letztes Backup wiederherstellen"
@@ -5242,6 +5296,10 @@ window.buDelete = async (name) => {
 
 document.getElementById("buCreate").onclick = buCreate;
 document.getElementById("buRestoreLast").onclick = buRestoreLast;
+document.getElementById("noteClose").onclick = async function(){
+  document.getElementById("noteModal").classList.add("hidden");
+  try { await api("/api/updatenotice", {dismiss: true}); } catch (e) {}
+};
 
 async function loadStats(){
   const out = document.getElementById("statLine");
@@ -5299,9 +5357,23 @@ async function init(){
   try {
     data.state = await api("/api/state");
     data.logged = true;
+    // Cache-Selbstheilung nach Updates: Seite aelter als die installierte
+    // Version -> genau EINMAL neu laden (der Server liefert jetzt
+    // no-store; das Flag verhindert Schleifen, falls etwas schiefaeuft).
+    if (data.state.version && PAGE_VERSION !== data.state.version){
+      if (!sessionStorage.getItem("pl_reloaded_for_version")){
+        sessionStorage.setItem("pl_reloaded_for_version", "1");
+        location.reload();
+        return;
+      }
+    } else {
+      sessionStorage.removeItem("pl_reloaded_for_version");
+    }
     document.getElementById("logoutBtn").classList.remove("hidden");
     render();
     prefillForm();
+    const un = (data.state || {}).update_notice;
+    if (un && un.to) showUpdateNotice(un);
   } catch (e) { showLogin(""); }
 }
 
@@ -5522,6 +5594,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            # no-store: der Browser darf die Seite NIEMALS cachen - nach
+            # einem Update zeigt er sonst die alte Version mit alten
+            # Texten/Fehlern, bis ein hartes Neuladen erfolgt.
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
         elif self.path.startswith("/reset"):
@@ -5554,6 +5630,21 @@ class Handler(BaseHTTPRequestHandler):
                 return
             me = self._session_account() or {}
             configured = os.path.exists(ENV_PATH)
+            # Update-Hinweis: der update-Befehl schreibt nach jedem
+            # erfolgreichen Lauf eine Marker-Datei; die Seite zeigt
+            # daraus ein PopUp mit Changelog und loescht sie beim Wegklicken.
+            update_notice = None
+            try:
+                with open(os.path.join(APP_DIR, "update-notice"),
+                          "r", encoding="utf-8") as fh:
+                    vals = dict(line.split("=", 1)
+                                for line in fh.read().splitlines() if "=" in line)
+                update_notice = {"from": vals.get("from", ""),
+                                 "to": vals.get("to", ""),
+                                 "date": vals.get("date", ""),
+                                 "channel": vals.get("channel", "")}
+            except OSError:
+                pass
             config = None
             if configured and (me.get("perms") or {}).get("services"):
                 # Non-secret values for re-filling the form after a page
@@ -5589,6 +5680,7 @@ class Handler(BaseHTTPRequestHandler):
                              "config": config,
                              "email": me.get("email", ""),
                              "perms": me.get("perms") or {},
+                             "update_notice": update_notice,
                              "webhook_url": "http://%s:%d/webhook/paperless"
                                             % (container_ip(), BRIDGE_PORT)})
         elif self.path == "/api/mailconfig":
@@ -6129,6 +6221,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(403, {"error": "no permission for the service configuration"})
                 return
             self._json(200, do_backup(payload))
+        elif self.path == "/api/updatenotice":
+            # Update-PopUp weggeklickt -> Marker-Datei loeschen
+            try:
+                os.remove(os.path.join(APP_DIR, "update-notice"))
+                LOG("Update notice dismissed")
+            except OSError:
+                pass
+            self._json(200, {"ok": True})
         else:
             self._json(404, {"error": "not found"})
 
