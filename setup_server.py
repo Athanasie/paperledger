@@ -1972,6 +1972,36 @@ def autoupdate_oncalendar(freq, hhmm, tz=""):
     return cal
 
 
+def autoupdate_next_run(freq, hhmm, tz=""):
+    """
+    Naechster geplanter Lauf des Auto-Update-Timers, selbst berechnet
+    und in der ZIEL-Zeitzone formatiert. systemctl formatiert
+    NextElapse naemlich in der Container-Zone (oft UTC) - der Nutzer
+    muesste sonst selbst umrechnen, obwohl der Kalenderausdruck mit
+    Zeitzonen-Suffix bereits korrekt in seiner lokalen Zeit feuert.
+    Rueckgabe 'YYYY-MM-DD HH:MM [Zone]' oder None."""
+    try:
+        from zoneinfo import ZoneInfo
+        from datetime import datetime, timedelta
+        zone = ZoneInfo(tz) if tz else None
+        now = datetime.now(zone) if zone else datetime.now()
+        hh, mm = int(hhmm[:2]), int(hhmm[3:])
+        for day in range(0, 400):
+            d = (now + timedelta(days=day)).date()
+            if freq == "monthly" and d.day != 1:
+                continue
+            if freq == "weekly" and d.weekday() != 0:   # Montag
+                continue
+            cand = datetime(d.year, d.month, d.day, hh, mm,
+                            tzinfo=zone) if zone else \
+                   datetime(d.year, d.month, d.day, hh, mm)
+            if cand > now:
+                return cand.strftime("%Y-%m-%d %H:%M") + ((" " + tz) if tz else "")
+    except Exception:
+        return None
+    return None
+
+
 def ensure_autoupdate_timer(freq, hhmm):
     """Schreibt den systemd-Timer des Auto-Updates mit der gewuenschten
     Frequenz/Uhrzeit neu und laedt ihn (daemon-reload + restart). Der
@@ -2987,7 +3017,6 @@ de: {
   au_nightly_hint: "Achtung: Nightly-Builds sind weniger getestet. Mit diesem Schalter installiert der Timer automatisch neue Nightly-Versionen - pr\u00fcfe danach deine Buchungen (Tag 'Paperless'). Ohne den Schalter passiert auf dem Nightly-Kanal nichts.",
   au_saved: "Gespeichert - der systemd-Timer wurde angepasst.",
   au_timer_fail: "Hinweis: der Timer konnte im Container nicht neu geschrieben werden - beim n\u00e4chsten 'update'-Lauf wird er nachinstalliert.",
-  au_server_now: "Containerzeit: {t} (dort gilt der Timer, nicht die Uhr deines Browsers).",
   au_next: "Geplanter n\u00e4chster Lauf: {t}.",
   ver_label: "Version",
   ver_check: "Nach Updates suchen",
@@ -3293,7 +3322,6 @@ en: {
   au_nightly_hint: "Warning: nightly builds are less tested. With this switch the timer installs new nightly versions automatically - review your bookings afterwards (tag 'Paperless'). Without the switch nothing happens on the nightly channel.",
   au_saved: "Saved - the systemd timer was adjusted.",
   au_timer_fail: "Note: the timer could not be rewritten in the container - the next 'update' run installs it.",
-  au_server_now: "Container time: {t} (the timer follows that clock, not your browser).",
   au_next: "Scheduled next run: {t}.",
   ver_label: "Version",
   ver_check: "Check for updates",
@@ -4144,8 +4172,8 @@ async function auSave(){
     document.getElementById("auNightly").checked = !!r.nightly;
     if (st){
       st.className = "status " + (r.timer_ok === false ? "warn" : "ok");
+      // Zeiten sind durchgehend lokal - keine Zeitzonen-Hinweise mehr
       let msg = t("au_saved") + (r.timer_ok === false ? " " + t("au_timer_fail") : "");
-      if (r.server_now) msg += " " + tf("au_server_now", {t: r.server_now});
       if (r.enabled && r.next_run) msg += " " + tf("au_next", {t: r.next_run});
       st.textContent = msg;
     }
@@ -5972,22 +6000,22 @@ class Handler(BaseHTTPRequestHandler):
             LOG("Auto-update %s (freq=%s, time=%s, nightly=%s)"
                 % ("enabled" if enabled else "disabled", freq, au_time, nightly))
             timer_ok = ensure_autoupdate_timer(freq, au_time) if enabled else None
-            # Transparenz: Containerzeit + geplanter naechster Lauf -
-            # der Timer bewertet OnCalendar in der Zeitzone des Ausdrucks,
-            # nicht unbedingt der lokalen Uhr des Browsers
-            next_run = None
-            if enabled and timer_ok:
+            # Anzeige in der Zeitzone des Nutzers: der Timer feuert dank
+            # Zeitzonen-Suffix korrekt lokal - die fruehere UTC-Anzeige
+            # (systemctl-Formatierung) war nur verwirrend
+            au_zone = (env_read("EBK_TIMEZONE") or "").strip()
+            if au_zone:
                 try:
-                    r = subprocess.run(
-                        ["systemctl", "show", "paperledger-autoupdate.timer",
-                         "--property=NextElapseUSecRealtime", "--value"],
-                        capture_output=True, text=True, timeout=10)
-                    next_run = (r.stdout or "").strip().splitlines()[0] or None
+                    from zoneinfo import ZoneInfo
+                    ZoneInfo(au_zone)
                 except Exception:
-                    next_run = None
+                    au_zone = ""
+            next_run = autoupdate_next_run(freq, au_time, au_zone) \
+                if enabled else None
             self._json(200, {"ok": True, "enabled": enabled, "freq": freq,
                              "time": au_time, "nightly": nightly,
                              "timer_ok": timer_ok, "next_run": next_run,
+                             "zone": au_zone or None,
                              "server_now": time.strftime("%Y-%m-%d %H:%M:%S"),
                              "server_tz": (time.tzname or [""])[0]})
         elif self.path == "/api/updatecheck":

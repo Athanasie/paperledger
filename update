@@ -228,9 +228,10 @@ AU_TMR_EOF
   echo "  auto-update timer set to: $AU_CAL (guard: AUTO_UPDATE=true, nightly additionally with AUTO_UPDATE_NIGHTLY=true)."
   # Update-Hinweis fuer die Einrichtungsseite: Das PopUp zeigt beim
   # naechsten Aufruf von/to/Datum und blendet den Changelog ein; das
-  # Wegklicken loescht die Datei.
+  # Wegklicken loescht die Datei. Das Datum in der ZEITZONE DES NUTZERS
+  # (AU_TZ aus EBK_TIMEZONE) - der Nutzer soll nie in UTC rechnen muessen.
   printf '%s\n' "from=$LOCAL_VER" "to=$REMOTE_VER" \
-    "date=$(date '+%Y-%m-%d %H:%M:%S %Z')" "channel=$CHANNEL" \
+    "date=$(TZ="${AU_TZ:-UTC}" date '+%Y-%m-%d %H:%M:%S %Z')" "channel=$CHANNEL" \
     > "$APP_DIR/update-notice" 2>/dev/null || true
   echo "Update complete: $LOCAL_VER -> $REMOTE_VER (channel $CHANNEL, health check passed)."
   echo "Backup of the previous version: $BAK"

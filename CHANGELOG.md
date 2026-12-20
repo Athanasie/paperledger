@@ -132,6 +132,15 @@ and this project adheres to
 
 ### Fixed
 
+- Auto-update times are now completely local: the entered time applies
+  in your timezone and the conversion stays invisible. The scheduled
+  next run is computed by the app itself and displayed in your
+  timezone (e.g. "2026-12-21 14:35 Europe/Berlin") - previously
+  systemd formatted it in the container's zone (UTC), which looked
+  like a one-hour error although the timer actually fired correctly.
+  The update popup's date is written in your timezone as well, and
+  the status line after saving shows just the confirmation and the
+  next run - no timezone hints, no mental math anywhere.
 - The setup page is now served with Cache-Control: no-store - the
   browser can no longer keep a stale page after an update. That
   stale page was why the top banner showed an old version (e.g.

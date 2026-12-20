@@ -144,6 +144,16 @@ und dieses Projekt folgt
 
 ### Behoben
 
+- Auto-Update-Zeiten sind jetzt durchgehend lokal: Die eingegebene
+  Uhrzeit gilt in deiner Zeitzone, die Umrechnung bleibt vollkommen
+  unsichtbar. Der geplante nächste Lauf wird von der Anwendung selbst
+  berechnet und in deiner Zeitzone angezeigt (z. B.
+  „2026-12-21 14:35 Europe/Berlin") - bisher formatierte ihn systemd
+  in der Container-Zone (UTC), was wie eine Stunde Versatz aussah,
+  obwohl der Timer korrekt feuerte. Auch das Datum im Update-PopUp
+  wird in deiner Zeitzone geschrieben, und die Statuszeile nach dem
+  Speichern zeigt nur die Bestätigung und den nächsten Lauf - keine
+  Zeitzonen-Hinweise, kein Kopfrechnen.
 - Die Einrichtungsseite wird jetzt mit Cache-Control: no-store
   ausgeliefert - der Browser kann nach einem Update keine alte Seite
   mehr vorhalten. Genau diese Stale-Seite war der Grund, warum das
