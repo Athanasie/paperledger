@@ -10,6 +10,16 @@ and this project adheres to
 
 ### Fixed
 
+- Plain-text mails that put label and value on separate lines
+  ("Rechnungsbetrag:" then "24,90 EUR" - typical for the text/plain
+  part that many HTML mails carry, e.g. o2) were skipped with "no
+  amount found": the amount search required keyword and amount in
+  the SAME line. A second pass now reads the amount from the next
+  non-empty line below a keyword line. Discount labels on their own
+  line stay ignored; same-line matches keep priority. Self-tested
+  with a quoted-printable/Windows-1252 o2 mail as received in the
+  wild.
+
 - The update popup never showed: the notice modal was accidentally
   nested INSIDE the update modal in the page markup. It opened as
   designed, but stayed invisible inside its hidden parent element -

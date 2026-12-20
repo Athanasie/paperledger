@@ -659,6 +659,9 @@ def extract_amount_cents(text: str, strict: bool = True):
     Ermittelt den Rechnungsbetrag in Cent.
     Strategie: Zeilen mit Stichworten (Rechnungsbetrag, Gesamtbetrag, ...)
     in Prioritaetsreihenfolge; dort zaehlt der letzte Betrag der Zeile.
+    Danach (Prioritaet 2): Label und Wert auf GETRENNNTEN Zeilen - der
+    text/plain-Teil vieler HTML-Mails (o2 & Co.) stellt 'Rechnungsbetrag:'
+    und '24,90 EUR' auf zwei aufeinanderfolgende Zeilen.
     Im Nicht-Strict-Modus faellt die Suche auf die groesste Summe in
     waehrungsmarkierten Zeilen zurueck.
     """
@@ -673,6 +676,25 @@ def extract_amount_cents(text: str, strict: bool = True):
                 amounts = _amounts_in_line(line)
                 if amounts:
                     return amounts[-1]
+    # Prioritaet 2: Label-Zeile OHNE Betrag, Wert in der naechsten
+    # nicht-leeren Zeile ('Rechnungsbetrag:' / '24,90 EUR')
+    for keyword in AMOUNT_KEYWORDS:
+        for i, line in enumerate(lines):
+            low = line.lower()
+            if keyword not in low:
+                continue
+            if any(m in low for m in DISCOUNT_MARKERS):
+                continue
+            if _amounts_in_line(line):
+                continue  # gleiche Zeile: schon in Prioritaet 1 geprueft
+            if i + 1 >= len(lines):
+                continue
+            nxt_low = lines[i + 1].lower()
+            if any(m in nxt_low for m in DISCOUNT_MARKERS):
+                continue
+            amounts = _amounts_in_line(lines[i + 1])
+            if amounts:
+                return amounts[-1]
     if strict:
         return None
     candidates = []
@@ -1927,6 +1949,47 @@ def selftest() -> int:
           "rgba" in o2text, False)
     check("HTML-Mail: O2-Karte liefert 24,90 EUR (strict)",
           extract_amount_cents(o2text, strict=True), 2490)
+
+    # O2-Mail wie real empfangen: multipart mit text/plain (quoted-
+    # printable, Windows-1252). Label und Wert stehen dort auf
+    # GETRENNNTEN Zeilen ('Rechnungsbetrag:' / '24,90 EUR') - Prioritaet 2
+    # (Label-Zeile, Wert in der Folgezeile) muss sie finden. Der
+    # 'zu zahlender Betrag'-Absatz enthaelt nur Datum + IBAN (kein Betrag).
+    o2_qp_mail = (
+        b"From: o2 <no-reply@rechnung.o2online.de>\r\n"
+        b"Subject: Ihre Online-Rechnung von o2\r\n"
+        b"Message-ID: <o2-2@mail.example>\r\n"
+        b"MIME-Version: 1.0\r\n"
+        b"Content-Type: multipart/alternative; boundary=\"O2SEP\"\r\n\r\n"
+        b"--O2SEP\r\n"
+        b"Content-Type: text/plain;\r\n"
+        b"\tcharset=\"Windows-1252\"\r\n"
+        b"Content-Transfer-Encoding: quoted-printable\r\n\r\n"
+        b"Ihre aktuelle Rechnung\r\n"
+        b"Guten Tag,=0A=\r\n"
+        b"Der zu zahlende Betrag wird am 24.12.2026 von dem Konto IBAN DEXX XXXX =\r\n"
+        b"XXXX XXXX XX29 98 eingezogen. <br/>Bitte leiten Sie die Information an =\r\n"
+        b"die kontoinhabende Person weiter.\r\n"
+        b"Kundennummer:\r\n"
+        b"000000000\r\n"
+        b"Rechnungsbetrag:\r\n"
+        b"24,90 EUR\r\n"
+        b"Abrechnungszeitraum:\r\n"
+        b"15.11.2026 - 14.12.2026\r\n"
+        b"Freundliche Gr=C3=BC=C3=9Fe\r\n"
+        b"--O2SEP--\r\n")
+    o2qp = message_from_bytes(o2_qp_mail)
+    o2qp_text = mail_body_text(o2qp)
+    check("QP-Mail: Rechnungsbetrag-Zeile und Wert sind getrennt",
+          ("Rechnungsbetrag:" in o2qp_text and
+           "Rechnungsbetrag: 24,90" not in o2qp_text.replace("\n", " ")), True)
+    check("QP-Mail: Label/Wert auf zwei Zeilen liefert 24,90 EUR (strict)",
+          extract_amount_cents(o2qp_text, strict=True), 2490)
+    check("Label-Zeile + Wert-Zeile direkt (plain)",
+          extract_amount_cents("Rechnungsbetrag:\n24,90 EUR", strict=True), 2490)
+    check("Rabatt-Label auf eigener Zeile wird ignoriert",
+          extract_amount_cents("Rabatt:\n35,64 EUR\nRechnungsbetrag:\n13,44 EUR",
+                                strict=True), 1344)
 
     # Mail-Import Phase 2: PDF-Anhang -> Paperless
     pdf_mail = (b"From: Rechnung <rechnung@stadtwerke-musterstadt.de>\r\n"

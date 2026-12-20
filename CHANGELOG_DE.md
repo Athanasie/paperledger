@@ -12,6 +12,17 @@ und dieses Projekt folgt
 
 ### Behoben
 
+- Plain-Text-Mails, die Label und Wert auf getrennte Zeilen setzen
+  ('Rechnungsbetrag:' und darunter '24,90 EUR' - typisch fuer den
+  text/plain-Teil, den viele HTML-Mails mitfuehren, z.B. o2), wurden
+  mit 'kein Betrag gefunden' uebersprungen: Die Betragssuche
+  verlangte Stichwort und Betrag in derselben Zeile. Ein zweiter
+  Durchlauf liest den Betrag jetzt aus der naechsten nicht-leeren
+  Zeile unter einer Stichwort-Zeile. Rabatt-Labels auf eigener Zeile
+  bleiben ignoriert; Treffer in derselben Zeile haben Vorrang. Per
+  Selftest mit einer quoted-printable/Windows-1252-o2-Mail getestet,
+  wie sie real ankommt.
+
 - Das Update-PopUp erschien nie: Das Hinweis-Modal war im Seiten-Markup
   versehentlich INNERHALB des Update-Modals verschachtelt. Es öffnete
   sich planmäßig, blieb aber im unsichtbaren Elternelement verborgen -
