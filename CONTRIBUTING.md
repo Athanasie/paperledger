@@ -49,7 +49,9 @@ project is structured and what a good contribution looks like.
 1. Fork, branch off `nightly`, make your change.
 2. Keep the diff small and focused; match the existing style
    (2-space indent in bash, standard PEP 8 in Python).
-3. Update `CHANGELOG.md` under `[Unreleased]`.
+3. Update `CHANGELOG.md` under `[Unreleased]` - and add an equivalent
+   entry to `CHANGELOG_DE.md` (the German translation; the English file
+   stays canonical).
 4. Sanity-check your change: `bash -n` for shell files,
    `python3 -m py_compile` for Python files.
 5. Describe what changed and why; if it fixes an issue, link it

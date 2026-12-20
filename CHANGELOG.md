@@ -10,6 +10,11 @@ and this project adheres to
 
 ### Added
 
+- Changelog: German translation `CHANGELOG_DE.md` (the English
+  `CHANGELOG.md` stays canonical). The setup page now shows the latest
+  changes directly after the update check - in the language selected
+  on the page, without opening a file on GitHub - and the update
+  dialog's changelog excerpt uses the page language as well.
 - Setup page: the "Switch to the latest Main release" dialog no longer
   just prepares the downgrade - after the mandatory confirmation it now
   starts the update directly and follows it in the same progress dialog

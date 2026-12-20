@@ -454,12 +454,14 @@ def version_key(v):
     return (int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4))
 
 
-def do_updatecheck():
+def do_updatecheck(lang="en"):
     """
     Update check (read-only): installed version vs. the VERSION file of
     the configured update channel on GitHub. On nightly, main is checked
     as well and the newer one wins - exactly like the update command.
-    Nothing is installed here.
+    Nothing is installed here. The changelog excerpt comes in the page
+    language: CHANGELOG_DE.md for German, CHANGELOG.md (the canonical
+    file) otherwise.
     """
     out = {"ok": False, "installed": app_version(),
            "channel": env_read("UPDATE_CHANNEL") or "main",
@@ -526,24 +528,30 @@ def do_updatecheck():
         out["update_available"] = kr > ki
     else:
         out["update_available"] = out["remote"] not in ("", out["installed"])
-    # Changelog-Auszug: alle Abschnitte NEUER als die installierte Version
-    # (bis zum Abschnitt-Header der installierten Basisversion). Nur bei
-    # verfuegbarem Update - der Check bleibt sonst schlank.
+    # Changelog in der Seitensprache: "changelog" enthaelt alle Abschnitte
+    # NEUER als die installierte Version (das, was das Update mitbringt -
+    # nur bei verfuegbarem Update gefuellt), "latest" ist der Datei-Kopf
+    # bis zum zweiten Abschnitt-Header (die letzten Aenderungen, immer).
+    fname = "CHANGELOG_DE.md" if lang == "de" else "CHANGELOG.md"
     out["changelog"] = ""
-    if out["update_available"]:
-        try:
-            cl = fetch(out["remote_channel"], "CHANGELOG.md").splitlines()
-            base = out["installed"].rstrip("abcdefghijklmnopqrstuvwxyz")
-            cut = None
-            for i, ln in enumerate(cl):
-                if ln.startswith("## [") and ln.find("]") > 4:
-                    if ln[4:ln.index("]")].strip() == base:
-                        cut = i
-                        break
+    out["latest"] = ""
+    try:
+        cl = fetch(out["remote_channel"], fname).splitlines()
+        base = out["installed"].rstrip("abcdefghijklmnopqrstuvwxyz")
+        cut = None
+        for i, ln in enumerate(cl):
+            if ln.startswith("## [") and ln.find("]") > 4:
+                if ln[4:ln.index("]")].strip() == base:
+                    cut = i
+                    break
+        if out["update_available"]:
             excerpt = cl[:cut] if cut is not None else cl[:150]
             out["changelog"] = "\n".join(excerpt).strip()
-        except Exception:
-            out["changelog"] = ""
+        heads = [i for i, ln in enumerate(cl) if ln.startswith("## [")]
+        end = heads[1] if len(heads) > 1 else min(len(cl), 80)
+        out["latest"] = "\n".join(cl[:end]).strip()
+    except Exception:
+        pass
     out["ok"] = True
     return out
 
@@ -1224,6 +1232,8 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <button class="sec hidden" id="updRunBtn"></button></div>
   </div>
   <div class="hint" id="verRes"></div>
+  <div class="chgtitle hidden" id="verChgTitle"></div>
+  <pre class="chg hidden" id="verChg"></pre>
   <div class="modal hidden" id="dgModal">
     <div class="mcard">
       <h2 id="dgTitle"></h2>
@@ -1269,6 +1279,7 @@ de: {
   chan_hint: "Bestimmt, aus welchem Branch der Befehl 'update' im Container die neue Version l\u00e4dt.",
   ver_label: "Version",
   ver_check: "Nach Updates suchen",
+  ver_latest: "Letzte \u00c4nderungen",
   ver_checking: "Pr\u00fcfe GitHub ...",
   ver_current: "Kein Update verf\u00fcgbar: {i} ist aktuell (Kanal {c}).",
   ver_available: "Neue Version verf\u00fcgbar: {i} -> {r}. Mit 'Update durchf\u00fchren' direkt hier installieren (oder 'update' in der Container-Konsole).",
@@ -1398,6 +1409,7 @@ en: {
   chan_hint: "Chooses the branch the in-container 'update' command pulls new versions from.",
   ver_label: "Version",
   ver_check: "Check for updates",
+  ver_latest: "Latest changes",
   ver_checking: "Checking GitHub ...",
   ver_current: "No update available: {i} is up to date (channel {c}).",
   ver_available: "New version available: {i} -> {r}. Install it directly here with 'Perform update' (or run 'update' in the container console).",
@@ -1569,6 +1581,7 @@ function applyI18n(){
   document.getElementById("updChkLbl").textContent = t("upd_night");
   document.getElementById("updClose").textContent = t("upd_close");
   document.getElementById("updGo").textContent = t("upd_start");
+  document.getElementById("verChgTitle").textContent = t("ver_latest");
 }
 
 document.getElementById("settingsBtn").onclick = () => {
@@ -1600,13 +1613,17 @@ document.getElementById("verBtn").onclick = async function(){
   btn.disabled = true;
   res.textContent = t("ver_checking");
   try {
-    const r = await api("/api/updatecheck", {});
+    const r = await api("/api/updatecheck", {lang: LANG});
     if (!r.ok){ res.textContent = r.error || ""; return; }
     let msg = r.update_available
       ? tf("ver_available", {i: r.installed, r: r.remote})
       : tf("ver_current", {i: r.installed, c: r.channel});
     if (r.note) msg += " " + r.note;
     res.textContent = msg;
+    document.getElementById("verChgTitle").classList.remove("hidden");
+    const chgEl = document.getElementById("verChg");
+    chgEl.classList.remove("hidden");
+    chgEl.textContent = r.latest || t("upd_nochg");
     data.upd = r.update_available ? r : null;
     document.getElementById("updRunBtn").classList.toggle("hidden", !r.update_available);
   } catch (e) { res.textContent = String(e); }
@@ -2543,7 +2560,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._json(500, {"error": "could not write the .env"})
         elif self.path == "/api/updatecheck":
-            self._json(200, do_updatecheck())
+            # lang waehlt die Changelog-Sprache (CHANGELOG_DE.md / CHANGELOG.md)
+            self._json(200, do_updatecheck(payload.get("lang", "en")))
         elif self.path == "/api/updatestart":
             # Update als transiente Unit starten (siehe do_updatestart)
             self._json(200, do_updatestart(bool(payload.get("nightly"))))

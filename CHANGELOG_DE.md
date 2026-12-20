@@ -1,0 +1,399 @@
+# Changelog (deutsche Übersetzung)
+
+Alle nennenswerten Änderungen an diesem Projekt werden in dieser Datei
+dokumentiert. Dies ist die deutsche Übersetzung - die englische
+Originaldatei `CHANGELOG.md` ist maßgeblich und wird zuerst gepflegt.
+
+Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.1.0/),
+und dieses Projekt folgt
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Hinzugefügt
+
+- Changelog: deutsche Übersetzung `CHANGELOG_DE.md` (die englische
+  `CHANGELOG.md` bleibt maßgeblich). Die Einrichtungsseite zeigt die
+  letzten Änderungen jetzt direkt nach der Update-Prüfung an - in der
+  auf der Seite gewählten Sprache, ohne eine Datei auf GitHub öffnen zu
+  müssen - und auch der Changelog-Auszug im Update-Dialog folgt der
+  Seitensprache.
+- Einrichtungsseite: der Dialog „Zur letzten Main-Version wechseln" bereitet
+  das Downgrade nicht mehr nur vor - nach der Pflicht-Bestätigung startet er
+  das Update jetzt direkt und verfolgt es im selben Fortschritts-Dialog
+  (Kanalwechsel + einmalige Downgrade-Freigabe, danach der Update-Lauf).
+  Der update-Befehl verbraucht die Freigabe und entfernt sie nach dem
+  Lauf, wie bisher.
+- Community-Dateien: `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1),
+  `CONTRIBUTING.md` (Branch-Modell, Code-Regeln, PR-Checkliste),
+  `SECURITY.md` (unterstützte Versionen, private Meldung von
+  Sicherheitslücken, Trust-Modell) sowie Issue-Vorlagen (Formulare für
+  Fehlerberichte und Feature-Wünsche, Link zu GitHub Discussions).
+  Die Community-Standards-Checkliste von GitHub ist damit vollständig.
+- Einrichtungsseite: Updates lassen sich jetzt direkt aus der Seite
+  starten. „Nach Updates suchen" zeigt bei einer neueren Version den
+  Button „Update durchführen"; ein Dialog zeigt das Changelog der neuen
+  Abschnitte und verlangt auf dem Nightly-Kanal ein Pflicht-Häkchen.
+  Das Update läuft als transiente systemd-Unit (paperledger-update,
+  gestartet über systemd-run) und übersteht so die Dienst-Neustarts,
+  die es selbst durchführt; die Seite verfolgt seine Journal-Ausgabe
+  und lädt am Ende neu (eine erneute Anmeldung kann nötig sein, da
+  der Neustart die Sessions verwirft). /api/updatestatus ist dafür
+  bewusst öffentlich und liefert nur Update-Protokollzeilen, den
+  Laufzustand und die installierte Version. Der Konsolen-Befehl
+  `update` funktioniert weiterhin als Alternative.
+- Changelog: diese deutsche Übersetzung (`CHANGELOG_DE.md`). Die
+  Einrichtungsseite zeigt die letzten Änderungen direkt an - in der
+  Sprachauswahl der Seite (Englisch oder Deutsch), ohne die Datei auf
+  GitHub öffnen zu müssen.
+
+### Geändert
+
+- Einrichtungsseite: die Kategorie-Dropdowns pro Absender zeigen jetzt die
+  Top 5 der namensbasierten Vorschläge in einer eigenen Gruppe
+  „Vorschläge" am Anfang (der beste Treffer bleibt vorausgewählt),
+  gefolgt von allen Kategorien. Die Vorschlags-Heuristik bewertet jetzt
+  Substring-Treffer, Wortüberlappungen und Präfix-Treffer, statt nur zu
+  prüfen, ob der Kategoriename im Absendernamen enthalten ist. Kein LLM
+  beteiligt - reine Namensähnlichkeit. Gespeicherte CATEGORY_MAP-Regeln
+  haben weiterhin Vorrang.
+
+### Behoben
+
+- Einrichtungsseite: der Button „Absender aus Paperless-ngx laden"
+  funktioniert jetzt auch, bevor die Konfiguration gespeichert und der
+  Brückendienst gestartet wurde. `/api/correspondents` las URL und Token
+  ausschließlich aus der gespeicherten .env (die vor der ersten
+  Speicherung nicht existiert), der Button meldete also immer „not
+  configured yet". Der Endpunkt nimmt URL und Token jetzt aus dem
+  Request (die Werte aus dem Formular) und greift nur noch darauf
+  zurück, wenn sie fehlen - dasselbe Muster wie bei den
+  Verbindungsprüfungen.
+- Installer: die Autologin-Overrides für die Konsole wurden nie
+  hochgeladen. Der Autologin-Block läuft direkt nach der
+  Container-Erstellung (vor dem Schritt „Staging files") und schrieb
+  nach `$TMP/stage/`, bevor dieses Verzeichnis existierte - das Heredoc
+  scheiterte, die Datei fehlte und die drei `pct push`-Uploads schlugen
+  fehl (im Proxmox-Task-Log sichtbar). Das Stage-Verzeichnis wird jetzt
+  zusammen mit dem Temp-Verzeichnis angelegt, und eine Prüfung der
+  gestaggten Datei lässt den Installer laut abbrechen, falls das Schreiben
+  eines Overrides je wieder fehlschlägt (`pct push` gibt auch bei
+  fehlgeschlagenem Upload 0 zurück). Nur Installationen ohne
+  Root-Passwort sind betroffen.
+
+### Geändert
+
+- README (EN/DE): der Installationsabschnitt führt jetzt den
+  kopierfertigen Einzeiler mit Prozess-Substitution vor
+  (`bash <(curl ...)`, mit der konkreten URL). Die klassische Form
+  `bash -c "$(curl ...)"` wird mit Begründung als nicht funktionierend
+  erklärt (128-KB-Grenze für ein einzelnes Argument); der PAT-Hinweis
+  für private Kopien ist ein eigener Absatz.
+- Zuschreibung in README (EN/DE), NOTICE und dem GitHub-Release
+  geschärft: der gesamte Code und die gesamte Dokumentation wurden von
+  Mistral Vibe (einem KI-Coding-Agenten von Mistral AI) geschrieben;
+  der Repository-Inhaber hat die Ideen, Anforderungen und die Tests in
+  der echten Umgebung beigetragen - keinen Code.
+
+## [0.0.7] - 2026-12-20
+
+### Geändert
+
+- Projektstatus von **Alpha** auf **Beta** angehoben: das Installer-Banner,
+  die Einrichtungsseite und die READMEs nennen jetzt „BETA (v0.0.7)" und
+  beschreiben den Prüf-Workflow (Buchungen mit dem Tag „Paperless"
+  kontrollieren, bevor der Monat abgeschlossen wird) statt eines
+  pauschalen „nicht verwenden".
+- README (EN/DE) auf den aktuellen Funktionsumfang gebracht:
+  Kategorie-Zuordnung pro Absender (statt das CATEGORY_MAP-JSON von Hand
+  zu schreiben), das eigene Journal der Brücke als Aktivitätsprotokoll,
+  Update-Kanäle (Main/Nightly) inklusive des Dialogs „Zur letzten
+  Main-Version wechseln", die Download-Daueranzeige des update-Befehls
+  und Downloads über die Contents-API, `UPDATE_CHANNEL` in der
+  Konfigurationstabelle sowie der korrigierte Paperless-ngx-Token-Hinweis
+  (das Profil-Token bleibt dauerhaft sichtbar; Neuerstellen macht das
+  alte ungültig).
+
+## [0.0.6] - 2026-12-19
+
+### Hinzugefügt
+
+- Einrichtungsseite / Optionen: während der Nightly-Kanal ausgewählt ist,
+  erscheint neben der Update-Prüfung ein Button „Zur letzten Main-Version
+  wechseln". Er öffnet einen Dialog, der die Folgen des Downgrades
+  erklärt (fehlende/geänderte Nightly-Funktionen, automatisches Backup
+  und Rollback, Buchungen unberührt). Der Wechsel muss mit einem Häkchen
+  bestätigt werden. Bei Bestätigung wird der Kanal auf Main gestellt und
+  eine einmalige Downgrade-Freigabe (UPDATE_ALLOW_DOWNGRADE) in der .env
+  gespeichert - der nächste 'update'-Lauf installiert die ältere stabile
+  Version ohne erneute Rückfrage und entfernt die Freigabe danach.
+- Einrichtungsseite / Optionen: die installierte Version wird angezeigt,
+  und ein Button „Nach Updates suchen" vergleicht sie mit dem
+  konfigurierten Update-Kanal (nur lesend, es wird nichts installiert).
+  Auf dem Nightly-Kanal wird zusätzlich main geprüft, die neuere Version
+  gewinnt - exakt wie der update-Befehl. Die Prüfung nutzt das optionale
+  read-only GitHub-Token aus /root/.paperledger_github_token, solange
+  das Repository privat ist.
+
+### Geändert
+
+- update-Befehl: jeder Download zeigt jetzt seine Dauer („VERSION ok
+  (3.2s)"). Langsame DNS-Auflösung, filternde Proxys oder nicht
+  erreichbare IPv6-Routen werden so in der Ausgabe sichtbar, statt sich
+  als stille Pausen zu verstecken - der erste Schritt zu ihrer
+  Diagnose.
+- Einrichtungsseite: das CATEGORY_MAP-JSON-Textfeld ist verschwunden.
+  Stattdessen lädt die Seite alle Absender aus Paperless-ngx (neuer
+  Endpunkt /api/correspondents), listet sie in einer Tabelle und bietet
+  pro Absender ein Kategorie-Dropdown. Kategorien werden automatisch
+  vorgeschlagen, indem der Kategoriename im Absendernamen gesucht wird;
+  bestehende manuelle Regeln aus der gespeicherten Map werden beim Laden
+  automatisch angewendet. Die CATEGORY_MAP wird beim Speichern aus der
+  Auswahl erzeugt - Absender ohne Auswahl erhalten die
+  Standardkategorie. Wer die Tabelle nie lädt, behält seine gespeicherte
+  Map unverändert.
+- Einrichtungsseite / Aktivitätsprotokoll: das Protokoll listet keine
+  Buchungen mehr, die aus ezBookkeeping gelesen wurden (getaggte
+  Transaktionen). Es zeigt jetzt das eigene Journal des
+  Brückendienstes (journalctl -u paperledger): empfangene Webhooks,
+  verarbeitete oder übersprungene Dokumente, Buchungen bzw.
+  Dry-Run-Notizen, Fehler - neueste zuerst, bis 200 Einträge,
+  farbcodiert nach Schweregrad. Für das Protokoll werden keine Daten
+  aus Paperless-ngx oder ezBookkeeping gelesen.
+
+### Behoben
+
+- Einrichtungsseite: die Eingabetaste nach der Passworteingabe sendet
+  den Login (und die Konto-Erstellung beim Erstaufruf) jetzt direkt -
+  die Felder waren kein echtes Formular, die Taste tat nichts. Die
+  Buttons wurden type="button", um Doppel-Submits zu vermeiden.
+- update-Befehl / Update-Prüfung: Downloads laufen nicht mehr über
+  raw.githubusercontent.com, das DNS-basierte Adblock- und
+  Privacy-Filter häufig drosseln oder blocken (hier gemessen: 80
+  Sekunden gegenüber 0,3 Sekunden für github.com). Beide nutzen jetzt
+  die GitHub-Contents-API (api.github.com, „Accept:
+  application/vnd.github.raw") mit demselben Fine-grained-Token -
+  derselbe Weg, den andere Container-Update-Tools verwenden.
+- update-Befehl / Update-Prüfung: DNS- oder Proxy-Caches zwischen
+  Container und GitHub konnten eine veraltete VERSION-Datei
+  ausliefern, sodass ein Update auf dem Nightly-Kanal „Already up to
+  date" meldete, obwohl ein neuerer Nightly-Build existierte. Alle
+  Downloads und die Versionsprüfung tragen jetzt einen
+  Cache-Busting-Parameter, den keine Cache-Schicht ignoriert.
+- Das Banner der Einrichtungsseite zeigte auf Nightly-Builds „0.0.0":
+  die Versionsprüfung lehnte den Buchstaben-Suffix ab (0.0.5a,
+  0.0.5b, ...) und fiel auf den Platzhalter zurück. Buchstaben-Versionen
+  werden jetzt überall korrekt angezeigt.
+- update-Befehl / Kanal nightly: nightly bietet oder installiert nie
+  mehr eine ältere Version an. Ist der main-Branch neuer als nightly
+  (z. B. weil ein Release nur nach main gepusht wurde), folgt der
+  Nightly-Kanal jetzt main und installiert diese Version („nightly is
+  behind main - using main"). Ein Downgrade ist nur auf dem Kanal
+  'Main' möglich - der bewusste Wechsel zur stabilen Version - und nur
+  nach ausdrücklicher Bestätigung.
+
+## [0.0.5] - 2026-12-19
+
+### Geändert
+
+- Versionsanpassung: Nightly-Builds zählen jetzt vom aktuellen
+  main-Release hoch - main liefert zuerst 0.0.5, die folgenden
+  Nightly-Builds heißen 0.0.5a, 0.0.5b, ... Der Buchstaben-Suffix zeigt
+  jederzeit, dass ein Container einen Nightly-Build ausführt. Keine
+  funktionalen Änderungen in diesem Release.
+
+## [0.0.4] - 2026-12-19
+
+### Hinzugefügt
+
+- Update-Kanal-Einstellung auf der Einrichtungsseite (Optionen-Karte):
+  Main (stabile Releases) oder Nightly (Test-Builds). Gespeichert als
+  `UPDATE_CHANNEL` in der .env, zusammen mit der Hauptkonfiguration
+  geschrieben und jederzeit über das Dropdown umstellbar. Er bestimmt
+  den Branch, aus dem der `update`-Befehl im Container lädt - ein
+  Nightly-Container bleibt also auf nightly.
+- Nightly-Versionierung: Nightly-Builds tragen einen
+  Buchstaben-Suffix (0.0.4a, 0.0.4b, ...), ein Buchstabe pro Push auf
+  nightly. Ein Release lässt den Buchstaben fallen (0.0.4). Das
+  Versions-Banner, die Einrichtungsseite und die Versionsprüfung des
+  `update`-Befehls verstehen beide Formate.
+- `update` aktualisiert jetzt sich selbst: es lädt zuerst das
+  aktuelle `update`-Skript aus dem Repository, prüft die Syntax und
+  installiert es erst, nachdem das Update selbst erfolgreich lief
+  (einschließlich Health-Check). Vorher erreichte ein aktualisiertes
+  `update`-Skript den Container nur über eine komplette
+  Neuinstallation.
+
+### Behoben
+
+- Der `update`-Befehl konnte über eine Minute lang ohne jede Ausgabe
+  hängen: GitHub wurde zuerst über IPv6 aufgelöst und kontaktiert, was
+  in manchen LXC-Netzwerken still ins Leere läuft. Downloads bevorzugen
+  jetzt IPv4-Adressen und nutzen 15-Sekunden-Timeouts; jeder Download
+  druckt eine Fortschrittszeile statt einer stillen Pause.
+- `update` auf einem Nightly-Container bot das alte main-Release als
+  „Upgrade" an (0.0.4 -> 0.0.3), weil die Versionsprüfung immer gegen
+  den main-Branch verglich. Die Prüfung liest jetzt den konfigurierten
+  Update-Kanal, und eine ältere Version als die installierte wird nur
+  nach ausdrücklicher Bestätigung in der Container-Konsole installiert
+  (oder ohne Terminal verweigert).
+- Die in den Container gestaggte `VERSION`-Datei enthielt ein
+  literales `\n` (das printf beim Staging maskierte den Zeilenumbruch
+  doppelt). Der zusätzliche Backslash war in der Konsole unsichtbar,
+  brach aber jeden Versionsvergleich - `update` erkannte die
+  installierte Version nie als aktuell. Die Datei enthält jetzt die
+  schlichte Version und einen echten Zeilenumbruch.
+- Buchungen ohne CATEGORY_MAP-Treffer scheiterten mit 422: die
+  Einrichtungsseite speicherte den vollen Pfad der Kategorie
+  („Verschiedenes > Andere Ausgaben") als Standardkategorie, aber die
+  Brücke vergleicht schlichte Unterkategorienamen („Andere
+  Ausgaben"). Die Seite speichert jetzt den schlichten Namen (das
+  Dropdown zeigt weiterhin den vollen Pfad, um Dubletten zu
+  unterscheiden).
+- Konsolen-Logins im LXC brauchten ~20-25 Sekunden, bevor die Shell
+  nutzbar war: pam_systemd wartet auf eine systemd-logind-Session, was
+  in unprivilegierten Containern fehlschlägt. Der Installer deaktiviert
+  pam_systemd jetzt in /etc/pam.d/common-session (mit erklärendem
+  Kommentar) - der Bridge-Container nutzt keine systemd-Sessions.
+- Installer: ein leeres Root-Passwort sperrte das Root-Konto (pct
+  create ohne --password behält das gesperrte Template-Konto), der
+  versprochene Konsolen-Login funktionierte also gar nicht. Ohne
+  Passwort öffnet die Konsole jetzt direkt eine Root-Shell - kein
+  Nutzername, kein Passwort. (systemd-getty-Autologin für getty@tty1,
+  console-getty und serial-getty@; ein im Wizard gesetztes Root-Passwort
+  fragt auf der Konsole weiterhin wie gewohnt ab.)
+- Einrichtungsseite / Speichern: die Zertifikat-/URL-Normalisierung
+  läuft jetzt auch beim Speichern, nicht nur beim Verbindungstest. Eine
+  gespeicherte Adresse, die das Zertifikat nicht abdeckt (z. B. eine IP
+  mit Hostnamen-Zertifikat), wird auf den Namen des Zertifikats
+  umgeschrieben, bevor die .env geschrieben wird - die Brücke kann
+  also nicht mehr mit einer URL enden, deren TLS-Verifikation
+  fehlschlägt. Die gespeicherten (ggf. umgeschriebenen) URLs werden
+  nach dem Speichern im Formular angezeigt.
+- Einrichtungsseite / Verbindungstest: wenn die eingegebene Adresse
+  (z. B. eine IP) nicht vom Serverzertifikat abgedeckt war, wurde die
+  URL still auf den DNS-Namen des Zertifikats umgeschrieben. Löst dieser
+  Name im Container bereits zu einer anderen Adresse auf (mehrere
+  Instanzen teilen sich ein Zertifikat), konnte die Einrichtung still
+  mit der falschen Instanz sprechen. Die Umschreibung passiert jetzt
+  nur, wenn der Name tatsächlich zur eingegebenen Adresse zurücklöst;
+  andernfalls wird die Adresse exakt wie eingegeben verwendet und eine
+  ausdrückliche Warnung mit Abhilfe angezeigt.
+
+### Geändert
+
+- Einrichtungsseite: ein Seiten-Reload leert das Formular nicht mehr.
+  Die gespeicherte Konfiguration (URLs, Konto, Standardkategorie,
+  Kategorie-Zuordnung, Tag, Dokumenttyp, Zeitzone, Dry-Run, Amount
+  Strict) wird zurückgelesen und das Formular vorausgefüllt; Konto- und
+  Kategorie-Dropdowns werden still aus ezBookkeeping neu befüllt.
+  Token-Felder bleiben bewusst leer - ihr Platzhalter weist darauf hin,
+  dass Leerlassen den gespeicherten Wert behält.
+- Einrichtungsseite: das Konto-Dropdown wählt jetzt das
+  Standardkonto aus dem ezBookkeeping-Nutzerprofil vor, und die
+  Standardkategorie wählt „Verschiedenes > Andere Ausgaben" vor, wenn
+  es diesen Knoten im Kategorienbaum gibt.
+- Installer-Wizard: der Root-Passwort-Dialog folgt der
+  Community-Script-Formulierung („Set Root Password (needed for
+  console login) / Leave blank for automatic login (no password)").
+- Die Zertifikat-/URL-Umschreibung wird im Ergebnis des
+  Verbindungstests ausführlich erklärt, und Test-Hinweise werden auch
+  bei fehlgeschlagenem Test angezeigt (vorher nur bei Erfolg sichtbar).
+- Die Einrichtungsseite zeigt keine hartkodierte Version mehr: sie
+  wird zur Anfragezeit aus der `VERSION`-Datei gelesen und in die Seite
+  injiziert und stimmt so immer mit der installierten Version überein
+  (der `update`-Befehl aktualisiert beide zusammen).
+
+## [0.0.3] - 2026-12-19
+
+### Geändert
+
+- Ja/Nein-Fragen im Installer-Wizard (Containertyp, Verbose-Modus) sind
+  jetzt Radiolisten mit **Next**- und **Back**-Buttons, passend zu den
+  übrigen Wizard-Schritten. Ein schlichter Whiptail-Yes/No-Dialog bietet
+  nur feste Ja/Nein-Buttons, diese beiden Schritte waren also nicht
+  rückwärts navigierbar.
+
+## [0.0.2] - 2026-12-19
+
+### Hinzugefügt
+
+- `update`-Befehl im LXC (`/usr/local/bin/update`): lädt die aktuelle
+  `paperledger.py`, `setup_server.py` und `VERSION` von GitHub, prüft
+  deren Syntax, sichert die vorherige Version nach
+  `/opt/paperledger/backup/`, startet die Dienste neu und rollt bei einem
+  Fehlschlag des Health-Checks automatisch zurück. Solange das Repository
+  privat ist, kann ein optionales read-only Fine-grained-Token
+  („Contents: Read") unter `/root/.paperledger_github_token` im
+  Container abgelegt werden.
+- `VERSION`-Datei im Repository; der Installer leitet seine
+  Banner-Version daraus ab, und der Build verweigert den Fortlauf,
+  wenn beide auseinanderdriften.
+- Verbose-Modus als Wizard-Schritt im Installer: zeigt die volle
+  Ausgabe der Container-Erstellung und Paket-Installation (Warnungen
+  und Fehler erscheinen immer, einschließlich der `pct create`-Task-
+  Warnungen).
+- Webeinrichtung: Gültigkeit des ezBookkeeping-Tokens als Tage-Eingabe
+  (1-365, derselbe Wert wie in ezBookkeeping) mit Live-Vorschau des
+  berechneten Ablaufdatums.
+
+### Geändert
+
+- Die Webhook-Anleitungen verwenden jetzt durchgängig die
+  Paperless-ngx-3.x-Platzhalter `{{ doc_id }}` und `{{ doc_title }}`
+  (Einrichtungsseite, README EN/DE, Installer-Zusammenfassung). Unbekannte
+  Platzhalter wie `{{ id }}` lassen Paperless die gesamte
+  Webhook-Payload verwerfen.
+- Der Netzwerk-Scan erkennt Paperless-ngx über `/api/schema/` und
+  `/api/` (funktioniert mit 3.6.2, wo `/api/documents/` ohne
+  `WWW-Authenticate`-Header mit 401 antwortet). TCP-Vorprüfung pro Port:
+  grob 10 Sekunden für ein /24 statt etlicher Minuten, und keine
+  Fehlalarme mehr durch Basic-Auth-Dienste.
+- Kürzere Beschriftungen im TLS-Menü des Installers, damit nichts
+  abgeschnitten wird.
+- Token-Hinweise korrigiert: das Paperless-ngx-Profil-Token bleibt
+  dauerhaft sichtbar und kann jederzeit kopiert werden; Neuerstellen
+  macht das alte Token ungültig. Separate Tokens gibt es nicht mehr.
+- Das Paperless-URL-Feld zeigt neben der IP-Form ein Beispiel mit
+  Hostnamen.
+
+### Behoben
+
+- Die Zusammenfassung des Headless-Modus (`--env-file`) im Installer
+  druckte die falschen Webhook-Platzhalter (`{{ id }}`/`{{ title }}`).
+- Die Einrichtungsseite zeigte „kein Ablaufdatum hinterlegt", obwohl ein
+  Datum eingegeben war, weil die Vorschau nur den gespeicherten Zustand
+  reflektierte.
+
+## [0.0.1] - 2026-12-19
+
+### Hinzugefügt
+
+- Erstes Alpha-Release.
+- Brückendienst `paperledger.py` (nur Python-Standardbibliothek, keine
+  Abhängigkeiten): verarbeitet Paperless-ngx-Webhooks, extrahiert Datum
+  und Betrag aus dem Dokument, erzeugt Ausgaben-Buchungen in
+  ezBookkeeping, idempotent über `state.db`, Dry-Run-Modus, Selbsttest.
+- End-to-End-Tests `test_paperledger.py` gegen simulierte APIs (offline).
+- Proxmox-VE-LXC-Installer im Community-Script-Stil: Einstiegsmenü
+  (Default / Advanced / User Defaults), 14-Schritte-Wizard mit
+  Next/Back, Storage- und Bridge-Erkennung über `pvesh`, IPv4 (DHCP/
+  statisch, freie-IP-Suche) und IPv6, optionales Root-Passwort,
+  TLS-Optionen für die Einrichtungsseite (selbstsigniert, Proxmox-Host-
+  Zertifikat, plain HTTP).
+- Webbasierte Einrichtungsseite mit Login (PBKDF2-Hash, Session-Cookie,
+  Sperre nach 5 fehlgeschlagenen Versuchen), Konto-Erstellung beim
+  Erstaufruf, Netzwerk-Scan, Verbindungstest inklusive 0,01-EUR-
+  Testbuchung, Aktivitätsprotokoll der verarbeiteten Buchungen,
+  EN/DE mit automatischer Browser-Spracherkennung, Design
+  hell/dunkel/System.
+- README (EN/DE), `env.example`, LICENSE, NOTICE, Alpha-Disclaimer.
+
+[Unreleased]: https://github.com/Athanasie/paperledger/compare/v0.0.7...HEAD
+[0.0.7]: https://github.com/Athanasie/paperledger/compare/v0.0.6...v0.0.7
+[0.0.6]: https://github.com/Athanasie/paperledger/compare/v0.0.5...v0.0.6
+[0.0.5]: https://github.com/Athanasie/paperledger/compare/v0.0.4...v0.0.5
+[0.0.4]: https://github.com/Athanasie/paperledger/compare/v0.0.3...v0.0.4
+[0.0.3]: https://github.com/Athanasie/paperledger/compare/v0.0.2...v0.0.3
+[0.0.2]: https://github.com/Athanasie/paperledger/compare/v0.0.1...v0.0.2
+[0.0.1]: https://github.com/Athanasie/paperledger/releases/tag/v0.0.1
