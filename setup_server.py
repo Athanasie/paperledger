@@ -137,6 +137,40 @@ LOCKOUT_SECONDS = 900
 
 SESSIONS = {}
 SESSIONS_LOCK = threading.Lock()
+SESSIONS_PATH = os.path.join(APP_DIR, "sessions.json")
+
+
+def sessions_load():
+    """Laedt die Sessions von Platte (ein Update-Neustart des Setup-Servers
+    soll niemanden ausloggen - der offene Tab laedt sich danach selbst neu
+    und bleibt angemeldet). Abgelaufene Eintraege fallen weg."""
+    try:
+        with open(SESSIONS_PATH, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        return
+    now = time.time()
+    with SESSIONS_LOCK:
+        for tok, rec in (raw or {}).items():
+            if (isinstance(rec, list) and len(rec) == 2 and
+                    isinstance(rec[0], str) and isinstance(rec[1], (int, float)) and
+                    rec[1] > now):
+                SESSIONS[tok] = [norm_email(rec[0]), rec[1]]
+
+
+def sessions_save_locked():
+    """Schreibt die Sessions weg - nur mit gehaltenem SESSIONS_LOCK aufrufen."""
+    try:
+        tmp = SESSIONS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(SESSIONS, fh)
+        os.replace(tmp, SESSIONS_PATH)
+        try:
+            os.chmod(SESSIONS_PATH, 0o600)
+        except OSError:
+            pass
+    except OSError as exc:
+        LOG("Could not persist the sessions (%s)." % exc)
 FAILED = {}
 FAILED_LOCK = threading.Lock()
 TLS_ON = False
@@ -697,6 +731,7 @@ def create_session(email):
         for k in [k for k, v in SESSIONS.items() if v[1] < now]:
             del SESSIONS[k]
         SESSIONS[tok] = [norm_email(email), now + SESSION_TTL]
+        sessions_save_locked()
     return tok
 
 
@@ -713,6 +748,7 @@ def session_valid(tok):
 def drop_session(tok):
     with SESSIONS_LOCK:
         SESSIONS.pop(tok, None)
+        sessions_save_locked()
 
 
 def drop_sessions_of(email, keep=None):
@@ -721,6 +757,7 @@ def drop_sessions_of(email, keep=None):
     with SESSIONS_LOCK:
         for k in [k for k, v in SESSIONS.items() if v[0] == e and k != keep]:
             del SESSIONS[k]
+        sessions_save_locked()
 
 
 def sessions_rename(old_email, new_email):
@@ -731,6 +768,7 @@ def sessions_rename(old_email, new_email):
         for v in SESSIONS.values():
             if v[0] == oe:
                 v[0] = ne
+        sessions_save_locked()
 
 
 def fail_lockout_left(ip):
@@ -1562,7 +1600,7 @@ def do_stats():
 BACKUP_DIR = os.path.join(APP_DIR, "backups")
 # Dateien, die ein Backup enthaelt (alles, was keine Anwendungsdaten
 # sind - Code/VERSION sichert der update-Befehl selbst)
-BACKUP_FILES = (".env", "setup.ini", "setup.auth", "state.db")
+BACKUP_FILES = (".env", "setup.ini", "setup.auth", "state.db", "sessions.json")
 
 
 def _backup_safe_name(name):
@@ -1860,6 +1898,7 @@ def do_updatecheck(lang="en"):
 
 
 UPDATE_UNIT = "paperledger-update"
+AUTOUPDATE_UNIT = "paperledger-autoupdate"
 UPDATE_CMD = "/usr/local/bin/update"
 
 
@@ -2816,6 +2855,7 @@ def do_log():
     try:
         r = subprocess.run(
             ["journalctl", "-u", BRIDGE_SERVICE, "-u", UPDATE_UNIT,
+             "-u", AUTOUPDATE_UNIT,
              "--no-pager", "-n", "300",
              "-o", "json", "--output-fields",
              "__REALTIME_TIMESTAMP,PRIORITY,MESSAGE"],
@@ -5693,13 +5733,20 @@ async function exportLog(){
 }
 
 async function showUpdateNotice(n){
-  // Deutliches PopUp nach einem (Auto-)Update: Versionssprung + Changelog
-  document.getElementById("noteText").textContent =
-    tf("note_text", {f: n.from || "?", t: n.to || "?",
-                     d: fmtDateLocal(n.date || "?"), c: n.channel || "?"});
+  // Deutliches PopUp nach einem (Auto-)Update: Versionssprung + Changelog.
+  // Das Modal oeffnet zuerst - ein Fehler beim Text (Datumsformat,
+  // Uebersetzung) kann das PopUp dann nicht mehr verhindern.
+  document.getElementById("noteModal").classList.remove("hidden");
+  try {
+    document.getElementById("noteText").textContent =
+      tf("note_text", {f: n.from || "?", t: n.to || "?",
+                       d: fmtDateLocal(n.date || "?"), c: n.channel || "?"});
+  } catch (e) {
+    document.getElementById("noteText").textContent =
+      (n.from || "?") + " -> " + (n.to || "?") + " (" + (n.date || "?") + ")";
+  }
   const chg = document.getElementById("noteChg");
   chg.textContent = t("upd_nochg");
-  document.getElementById("noteModal").classList.remove("hidden");
   if (perm("updates")){
     try {
       const r = await api("/api/updatecheck", {lang: LANG});
@@ -6034,33 +6081,52 @@ async function loadEbkLists(c){
 // nicht (Neustart waehrend eines Updates), wird alle 3 s nachgeprueft
 // - der Reload und das PopUp kommen damit direkt nach dem Neustart.
 // Bewusst ohne api()-Helfer: bei abgelaufener Session soll der Poll
-// nicht ins Login springen und laufende Eingaben zerstoeren.
+// nicht ins Login springen und laufende Eingaben zerstoeren. Die
+// Versionspruefung laeuft notfalls ueber den oeffentlichen Status-
+// Endpunkt - auch ohne gueltige Session (Update-Neustart, TTL) bemerkt
+// der Tab so den Versionswechsel und laedt sich genau einmal neu.
 async function plBgPoll(){
   setTimeout(plBgPoll, await plBgPollOnce());
 }
 async function plBgPollOnce(){
-  if (!data.logged) return 15000;
-  try {
-    const res = await fetch("/api/state");
-    if (res.status !== 200) return 15000;
-    const st = await res.json();
-    const un = st.update_notice;
-    if (un && un.to &&
-        document.getElementById("noteModal").classList.contains("hidden")){
-      showUpdateNotice(un);
-    }
-    if (st.version && PAGE_VERSION !== st.version &&
-        !sessionStorage.getItem("pl_reloaded_for_version")){
-      sessionStorage.setItem("pl_reloaded_for_version", "1");
-      location.reload();
-      return 3000;
-    }
-    return 15000;
-  } catch (e) {
-    // Server nicht erreichbar: vermutlich laeuft gerade ein Update
-    // (Dienste starten neu) -> schnell nachpruefen.
-    return 3000;
+  let alive = false;
+  if (data.logged){
+    try {
+      const res = await fetch("/api/state");
+      if (res.status === 200){
+        alive = true;
+        const st = await res.json();
+        const un = st.update_notice;
+        if (un && un.to &&
+            document.getElementById("noteModal").classList.contains("hidden")){
+          try { showUpdateNotice(un); } catch (e) { /* nie den Poll werfen */ }
+        }
+        if (st.version && PAGE_VERSION === st.version) return 15000;
+        if (st.version && PAGE_VERSION !== st.version &&
+            !sessionStorage.getItem("pl_reloaded_for_version")){
+          sessionStorage.setItem("pl_reloaded_for_version", "1");
+          location.reload();
+          return 3000;
+        }
+      }
+    } catch (e) { /* Server nicht erreichbar: evtl. laeuft ein Update */ }
   }
+  try {
+    const res2 = await fetch("/api/updatestatus");
+    if (res2.status === 200){
+      alive = true;
+      const r2 = await res2.json();
+      if (r2.version && PAGE_VERSION !== r2.version &&
+          !sessionStorage.getItem("pl_reloaded_for_version")){
+        sessionStorage.setItem("pl_reloaded_for_version", "1");
+        location.reload();
+        return 3000;
+      }
+      if (r2.version && PAGE_VERSION === r2.version)
+        sessionStorage.removeItem("pl_reloaded_for_version");
+    }
+  } catch (e) { /* Server startet gerade neu */ }
+  return alive ? 15000 : 3000;
 }
 plBgPoll();
 init();
@@ -6937,6 +7003,7 @@ def main():
     global TLS_ON
     global RESOLVED_PORT
     RESOLVED_PORT = None
+    sessions_load()
     if not load_accounts():
         LOG("No login account yet (%s missing)." % AUTH_PATH)
         LOG("The setup page will offer to create the account on first visit.")

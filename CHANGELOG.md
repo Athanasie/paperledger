@@ -10,6 +10,25 @@ and this project adheres to
 
 ### Added
 
+- Sessions survive update restarts: the setup server now persists its
+  login sessions to `sessions.json` in the container (0600, included in
+  backups). An automatic update used to kill every session with the
+  server restart - the open tab was thrown to the login page and never
+  reloaded itself. Sessions now survive, and the page's background check
+  notices the version change and reloads once, directly after the
+  update - while staying logged in, so the update popup with the
+  changelog appears without any interaction.
+- Blind-tab fix for the version check: the background poll now also
+  asks the public update status when the session is gone (expired or
+  killed by an update restart). An open tab therefore always notices a
+  new version and reloads exactly once - even from the login view.
+- Update popup hardened: the modal opens first and the text is
+  assigned afterwards (with a plain-text fallback), so no formatting
+  or translation error can suppress the popup anymore.
+- The activity log now also shows automatic update runs: the auto
+  update timer runs under its own unit (`paperledger-autoupdate`),
+  which was missing from the journal filter - automatic updates were
+  therefore invisible in the activity log and the log export.
 - Parallel booking into BOTH services: the booking target is now
   ezBookkeeping, SparkyBudget or both. The wizard and the 'Booking'
   tab ask for the account and default category of each active target;

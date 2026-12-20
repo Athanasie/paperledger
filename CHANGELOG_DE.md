@@ -12,6 +12,27 @@ und dieses Projekt folgt
 
 ### Hinzugefügt
 
+- Sessions überleben Update-Neustarts: Der Setup-Server speichert seine
+  Logins jetzt in `sessions.json` im Container (0600, Teil der
+  Backups). Ein automatisches Update hat bisher jede Session mit dem
+  Server-Neustart gekillt - der offene Tab wurde auf die Login-Seite
+  geworfen und lud sich nie selbst neu. Sessions bleiben jetzt
+  erhalten, und die Hintergrund-Prüfung der Seite bemerkt den
+  Versionswechsel und lädt genau einmal neu - direkt nach dem Update,
+  noch angemeldet. Das Update-PopUp mit dem Changelog erscheint damit
+  ohne jede Interaktion.
+- Blind-Tab-Fix der Versionsprüfung: Der Hintergrund-Poll fragt jetzt
+  auch den öffentlichen Update-Status ab, wenn die Session weg ist
+  (abgelaufen oder durch einen Update-Neustart beendet). Ein offener
+  Tab bemerkt so in jedem Fall die neue Version und lädt sich genau
+  einmal neu - auch aus der Login-Ansicht heraus.
+- Update-PopUp robuster: Das Modal öffnet zuerst, der Text wird
+  danach zugewiesen (mit Klartext-Fallback) - kein Formatierungs- oder
+  Übersetzungsfehler kann das PopUp mehr verhindern.
+- Das Aktivitätsprotokoll zeigt jetzt auch die Läufe des Auto-Update-
+  Timers: Dessen Unit heisst `paperledger-autoupdate` - bisher fehlte
+  sie im Journal-Filter, deshalb waren automatische Updates im
+  Protokoll (und im Log-Export) nicht sichtbar.
 - Parallele Buchung in BEIDE Systeme: Das Buchungsziel ist jetzt
   ezBookkeeping, SparkyBudget oder beide. Assistent und Reiter
   'Buchhaltung' fragen Konto und Standard-Kategorie jedes aktiven
