@@ -11,7 +11,11 @@ The page requires a login (e-mail + password). On the first visit (no
 credentials yet) the page offers to create the account; afterwards it is
 stored only as a PBKDF2 hash in setup.auth. It can be replaced with
   python3 setup_server.py --set-login
-A successful login creates a server-side session (HttpOnly cookie).
+or removed entirely (the page then shows the account creation again):
+  python3 setup_server.py --reset-login
+Server and mail account settings live in setup.ini next to this script
+(hand-editable; the settings page manages the mail part). A successful
+login creates a server-side session (HttpOnly cookie).
 Failed attempts are rate limited (5 tries, then 15 minutes lockout).
 
 Endpoints (JSON, session cookie unless noted):
@@ -34,24 +38,55 @@ Endpoints (JSON, session cookie unless noted):
   POST /api/log            the bridge's own service journal
                            (journalctl -u paperledger)
   POST /api/channel        set the update channel (main|nightly)
+  GET  /api/mailconfig     mail account settings ([mail] in setup.ini;
+                           passwords are never returned, only "set" flags)
+  POST /api/mailconfig    save the [mail] section (empty password fields
+                           keep the stored passwords)
+  POST /api/mailtest       send a test mail to the login address and,
+                           if configured, check the IMAP login/folder
+  GET  /reset              public: password reset page (token via query)
+  POST /api/pwreset-request  public: request a reset link by mail
+                           (always answers ok - no account enumeration)
+  POST /api/pwreset        public: set a new password with a valid token
+                           (single-use, 30 min, invalidates all sessions)
+  POST /api/totpstate      is 2FA enabled? + backup codes left (GET;
+                           self-service)
+  POST /api/totpstart      generate a secret (not yet active) + otpauth URI
+  POST /api/totpverify     check the code and activate 2FA (or disable);
+                           activation returns 10 one-time backup codes
+                           (shown once, stored as hashes) - a backup code
+                           works in place of the authenticator code at
+                           login and for disabling 2FA (single-use)
+  POST /api/accountself    change own e-mail and/or password (needs the
+                           current password)
+  GET  /api/accounts       list accounts (needs the 'accounts' right)
+  POST /api/accounts       create an account with permissions
+  POST /api/accountmod     change the permissions of an account
+  POST /api/accountdel     delete an account (never your own, never
+                           the last one)
   POST /api/updatecheck    installed vs. remote version (read-only)
   POST /api/switchmain     set channel to main + allow one downgrade
   POST /api/finish         completes the setup; the server keeps running
 """
 
+import base64
+import configparser
 import hashlib
 import hmac
 import json
 import os
 import re
 import secrets
+import smtplib
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import email.utils
 import urllib.parse
 import urllib.request
 import urllib.error
@@ -60,6 +95,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 APP_DIR = os.environ.get("BRIDGE_APP_DIR", "/opt/paperledger")
 ENV_PATH = os.path.join(APP_DIR, ".env")
 AUTH_PATH = os.path.join(APP_DIR, "setup.auth")
+INI_PATH = os.path.join(APP_DIR, "setup.ini")
 BUNDLE_PATH = os.path.join(APP_DIR, "server-certs.pem")
 SETUP_SERVICE = "paperledger-setup"
 BRIDGE_SERVICE = "paperledger"
@@ -90,6 +126,18 @@ FAILED = {}
 FAILED_LOCK = threading.Lock()
 TLS_ON = False
 
+# Password reset by mail: single-use tokens (30 min) plus a simple
+# per-IP request throttle. The tokens live in memory only - a service
+# restart invalidates them, which is acceptable for a reset link.
+RESET_TOKENS = {}
+RESET_TOKENS_LOCK = threading.Lock()
+RESET_TTL = 1800
+RESET_MAX = 5
+RESET_WINDOW = 900
+RESET_REQ = {}
+RESET_REQ_LOCK = threading.Lock()
+RESOLVED_PORT = None
+
 
 def norm_email(email):
     return (email or "").strip().lower()
@@ -100,50 +148,564 @@ def hash_password(password, salt_hex, iterations=PBKDF2_ITERATIONS):
                                bytes.fromhex(salt_hex), iterations).hex()
 
 
-def load_auth():
+# ---- Accounts (multi-user, fine-grained permissions) ----
+# setup.auth: {"accounts": [{email, salt, hash, iterations, totp_secret?,
+#                            backup_codes? (SHA-256-Hashes der Einmal-Codes),
+#                            perms: {services, mail, updates, accounts, log}}]}
+# The legacy single-account format ({"email": ...}) is migrated on load
+# with ALL permissions granted.
+
+PERM_AREAS = ("services", "mail", "updates", "accounts", "log")
+
+
+def all_perms():
+    return {p: True for p in PERM_AREAS}
+
+
+def load_accounts():
     try:
         with open(AUTH_PATH, "r", encoding="utf-8") as fh:
-            a = json.load(fh)
-        if a.get("email") and a.get("salt") and a.get("hash"):
-            return a
+            d = json.load(fh)
     except (OSError, ValueError):
-        pass
+        return []
+    if isinstance(d, dict) and isinstance(d.get("accounts"), list):
+        return [a for a in d["accounts"]
+                if isinstance(a, dict) and a.get("email")
+                and a.get("salt") and a.get("hash")]
+    if isinstance(d, dict) and d.get("email") and d.get("salt") and d.get("hash"):
+        acct = {"email": d["email"], "salt": d["salt"], "hash": d["hash"],
+                "perms": all_perms()}
+        if d.get("iterations"):
+            acct["iterations"] = d["iterations"]
+        if d.get("totp_secret"):
+            acct["totp_secret"] = d["totp_secret"]
+        return [acct]
+    return []
+
+
+def find_account(email):
+    e = norm_email(email)
+    for a in load_accounts():
+        if a.get("email") == e:
+            return a
     return None
 
 
-def check_login(email, password):
-    """Constant-time check; always runs the hash to avoid timing leaks."""
-    a = load_auth()
+def save_accounts(accounts):
+    with open(AUTH_PATH, "w", encoding="utf-8") as fh:
+        json.dump({"accounts": accounts}, fh)
+    os.chmod(AUTH_PATH, 0o600)
+
+
+def account_save(a):
+    """Inserts or replaces an account (matched by e-mail)."""
+    accounts = load_accounts()
+    out, found = [], False
+    for x in accounts:
+        if x.get("email") == a.get("email"):
+            out.append(a)
+            found = True
+        else:
+            out.append(x)
+    if not found:
+        out.append(a)
+    save_accounts(out)
+
+
+def write_auth(email, password):
+    """Sets a fresh password (fresh salt) for an account. 2FA secret and
+    permissions are kept; a NEW account (first run, console password
+    change) gets all permissions."""
+    a = find_account(email)
+    if a is None:
+        a = {"email": norm_email(email), "perms": all_perms()}
+    a["salt"] = secrets.token_hex(16)
+    a["hash"] = hash_password(password, a["salt"])
+    a["iterations"] = PBKDF2_ITERATIONS
+    account_save(a)
+
+
+def check_login(email, password, totp=""):
+    """Returns (account, backup_used) on success, (None, False) otherwise.
+    Constant-time-ish; with a stored 2FA secret the one-time code is
+    required as well - a backup code (single-use) works in its place."""
+    a = find_account(email)
     if not a:
         time.sleep(0.5)
-        return False
+        return None, False
     calc = hash_password(password, a["salt"], int(a.get("iterations") or PBKDF2_ITERATIONS))
-    return (hmac.compare_digest(norm_email(email), a["email"])
-            and hmac.compare_digest(calc, a["hash"]))
+    ok = hmac.compare_digest(calc, a["hash"])
+    backup_used = False
+    if ok and a.get("totp_secret"):
+        ok = totp_ok(a["totp_secret"], totp)
+        if not ok:
+            backup_used = backup_code_use(a, totp)
+            ok = backup_used
+    if not ok:
+        time.sleep(0.2)
+        return None, False
+    return a, backup_used
 
 
-def create_session():
+# ---- 2FA (TOTP, RFC 6238) - stdlib only, no third-party code ----
+
+TOTP_PENDING = {}           # session token -> [secret, expires]
+TOTP_PENDING_LOCK = threading.Lock()
+TOTP_PENDING_TTL = 600      # a started activation expires after 10 min
+
+
+def totp_generate_secret():
+    return base64.b32encode(secrets.token_bytes(20)).decode("ascii")
+
+
+def totp_code(secret_b32, offset=0):
+    """RFC 6238: HMAC-SHA1, 6 digits, 30-second step."""
+    key = base64.b32decode(secret_b32, casefold=True)
+    counter = int(time.time() // 30) + offset
+    digest = hmac.new(key, counter.to_bytes(8, "big"), hashlib.sha1).digest()
+    o = digest[-1] & 0x0F
+    return "%06d" % ((struct.unpack(">I", digest[o:o + 4])[0] & 0x7FFFFFFF) % 1000000)
+
+
+def totp_ok(secret_b32, code):
+    """Checks the code for the current step and +/- 1 step of drift."""
+    if not secret_b32 or not re.match(r"^[0-9]{6}$", code or ""):
+        return False
+    for off in (-1, 0, 1):
+        if hmac.compare_digest(totp_code(secret_b32, off), code):
+            return True
+    return False
+
+
+def totp_uri(secret_b32, email):
+    return ("otpauth://totp/PaperLedger:%s?secret=%s&issuer=PaperLedger"
+            "&algorithm=SHA1&digits=6&period=30"
+            % (urllib.parse.quote(email), secret_b32))
+
+
+# ---- 2FA-Backup-Codes (Einmal-Codes fuer den Verlust des Geraets) ----
+
+BACKUP_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # ohne I, O, 0, 1
+
+
+def backup_code_norm(code):
+    """Eingabe normalisieren: Grossbuchstaben, Trenner/Leerzeichen raus."""
+    return re.sub(r"[^A-Z2-9]", "", str(code or "").upper())
+
+
+def backup_code_hash(code):
+    return hashlib.sha256(code.encode("utf-8")).hexdigest()
+
+
+def backup_codes_generate(count=10):
+    """Einmal-Codes im Format XXXXX-XXXXX (nur sicher abtippbare Zeichen)."""
+    out = []
+    for _ in range(count):
+        raw = "".join(secrets.choice(BACKUP_ALPHABET) for _ in range(10))
+        out.append(raw[:5] + "-" + raw[5:])
+    return out
+
+
+def backup_code_check(a, code):
+    """True, wenn die Eingabe einem gespeicherten Code entspricht
+    (Vergleich gegen den Hash). Verbraucht ihn NICHT."""
+    norm = backup_code_norm(code)
+    if len(norm) < 8:
+        return False
+    for h in a.get("backup_codes") or []:
+        if hmac.compare_digest(h, backup_code_hash(norm)):
+            return True
+    return False
+
+
+def backup_code_use(a, code):
+    """Prueft die Eingabe, entfernt den Treffer (einmalige Nutzung) und
+    speichert den Account. Liefert True bei Treffer."""
+    norm = backup_code_norm(code)
+    if len(norm) < 8:
+        return False
+    codes = a.get("backup_codes") or []
+    for i, h in enumerate(codes):
+        if hmac.compare_digest(h, backup_code_hash(norm)):
+            codes.pop(i)
+            account_save(a)
+            LOG("2FA backup code used (%s, %d left)"
+                % (a["email"], len(codes)))
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# QR code (byte mode, ECC M, versions 1-10) - pure stdlib encoder.
+# Structure follows ISO/IEC 18004; verified module-by-module against
+# the reference implementation (pip package "qrcode") - the reference
+# is a local verification tool only, NOT part of the product.
+# ---------------------------------------------------------------------------
+
+QR_BLOCKS = {
+    # version: [(anzahl_bloecke, datencodeworte, ecc_laenge), ...]
+    1: [(1, 16, 10)],
+    2: [(1, 28, 16)],
+    3: [(1, 44, 26)],
+    4: [(2, 32, 18)],
+    5: [(2, 43, 24)],
+    6: [(4, 27, 16)],
+    7: [(4, 31, 18)],
+    8: [(2, 38, 22), (2, 39, 22)],
+    9: [(3, 36, 22), (2, 37, 22)],
+    10: [(4, 43, 26), (1, 44, 26)],
+}
+QR_ALIGN = {
+    1: [], 2: [6, 18], 3: [6, 22], 4: [6, 26], 5: [6, 30], 6: [6, 34],
+    7: [6, 22, 38], 8: [6, 24, 42], 9: [6, 26, 46], 10: [6, 28, 50],
+}
+
+# ---- GF(256), Generatorpolynom 0x11d (QR-Standard) ----
+GF_EXP = [0] * 512
+GF_LOG = [0] * 256
+_x = 1
+for _i in range(255):
+    GF_EXP[_i] = _x
+    GF_LOG[_x] = _i
+    _x <<= 1
+    if _x & 0x100:
+        _x ^= 0x11D
+for _i in range(255, 512):
+    GF_EXP[_i] = GF_EXP[_i - 255]
+
+
+def gf_mul(a, b):
+    if a == 0 or b == 0:
+        return 0
+    return GF_EXP[GF_LOG[a] + GF_LOG[b]]
+
+
+def rs_generator(degree):
+    """Generatorpolynom (fallende Koeffizienten, g[0] == 1)."""
+    g = [1]
+    for i in range(degree):
+        a = GF_EXP[i]
+        ng = [0] * (len(g) + 1)
+        for j in range(len(g)):
+            ng[j] ^= g[j]                 # x * g (hoehere Potenz)
+            ng[j + 1] ^= gf_mul(g[j], a)  # a^i * g
+        g = ng
+    return g
+
+
+def rs_ecc(data, degree):
+    g = rs_generator(degree)
+    res = list(data) + [0] * degree
+    for i in range(len(data)):
+        coef = res[i]
+        if coef:
+            for j in range(1, len(g)):
+                res[i + j] ^= gf_mul(g[j], coef)
+    return res[len(data):]
+
+
+def _bitstream(data, version, dcount):
+    """Modus 0100 (Byte), Laengenfeld, Daten, Terminator, Padbytes."""
+    bits = []
+    def add(val, n):
+        for k in range(n - 1, -1, -1):
+            bits.append((val >> k) & 1)
+    add(4, 4)
+    add(len(data), 8 if version <= 9 else 16)
+    for b in data:
+        add(b, 8)
+    add(0, min(4, dcount * 8 - len(bits)))
+    while len(bits) % 8:
+        bits.append(0)
+    out = bytearray()
+    for i in range(0, len(bits), 8):
+        v = 0
+        for b in bits[i:i + 8]:
+            v = (v << 1) | b
+        out.append(v)
+    pad = 0xEC
+    while len(out) < dcount:
+        out.append(pad)
+        pad = 0x11 if pad == 0xEC else 0xEC
+    return list(out)
+
+
+def _codewords(data, version):
+    blocks = []
+    pos = 0
+    for count, dlen, elen in QR_BLOCKS[version]:
+        for _ in range(count):
+            blocks.append((data[pos:pos + dlen], elen))
+            pos += dlen
+    assert pos == len(data), "Daten passen nicht in die Bloecke"
+    maxlen = max(len(b[0]) for b in blocks)
+    maxecc = max(b[1] for b in blocks)
+    out = []
+    for i in range(maxlen):
+        for data_blk, _ in blocks:
+            if i < len(data_blk):
+                out.append(data_blk[i])
+    eccs = [rs_ecc(d, e) for d, e in blocks]
+    for i in range(maxecc):
+        for e in eccs:
+            if i < len(e):
+                out.append(e[i])
+    return out
+
+
+def qr_build(text, mask=None):
+    """Liefert (matrix, version, gewaehlte_maske). matrix: 0/1-Listen."""
+    data = text.encode("utf-8")
+    version = None
+    for v in range(1, 11):
+        dcount = sum(cnt * dlen for cnt, dlen, _ in QR_BLOCKS[v])
+        need = 4 + (8 if v <= 9 else 16) + 8 * len(data)
+        if need <= dcount * 8:
+            version = v
+            break
+    if version is None:
+        raise ValueError("text too long for QR versions 1-10 (max. ~210 bytes)")
+    dcount = sum(cnt * dlen for cnt, dlen, _ in QR_BLOCKS[version])
+    stream = _bitstream(data, version, dcount)
+    codewords = _codewords(stream, version)
+    size = 17 + 4 * version
+
+    def fresh():
+        m = [[None] * size for _ in range(size)]
+        f = [[False] * size for _ in range(size)]
+        return m, f
+
+    def reserve_patterns(m, f):
+        # Finder + Separatoren
+        for (r0, c0) in ((0, 0), (0, size - 7), (size - 7, 0)):
+            for dr in range(-1, 8):
+                for dc in range(-1, 8):
+                    r, c = r0 + dr, c0 + dc
+                    if 0 <= r < size and 0 <= c < size:
+                        dark = 0 <= dr <= 6 and 0 <= dc <= 6 and (
+                            dr in (0, 6) or dc in (0, 6) or
+                            (2 <= dr <= 4 and 2 <= dc <= 4))
+                        m[r][c] = 1 if dark else 0
+                        f[r][c] = True
+        # Timing
+        for i in range(size):
+            if not f[6][i]:
+                m[6][i] = 1 if i % 2 == 0 else 0
+                f[6][i] = True
+            if not f[i][6]:
+                m[i][6] = 1 if i % 2 == 0 else 0
+                f[i][6] = True
+        # Alignment (ohne Ueberlappung mit Findern)
+        for r in QR_ALIGN[version]:
+            for c in QR_ALIGN[version]:
+                if (r <= 8 and c <= 8) or (r <= 8 and c >= size - 9) or \
+                   (r >= size - 9 and c <= 8):
+                    continue
+                for dr in range(-2, 3):
+                    for dc in range(-2, 3):
+                        m[r + dr][c + dc] = 1 if (abs(dr) == 2 or abs(dc) == 2
+                                                  or (dr == 0 and dc == 0)) else 0
+                        f[r + dr][c + dc] = True
+        # Dunkelmodul
+        m[size - 8][8] = 1
+        f[size - 8][8] = True
+        # Formatbereiche reservieren (inkl. (8,8) - dort sitzt Bit 7)
+        for i in range(9):
+            f[8][i] = True
+            f[i][8] = True
+        for i in range(8):
+            f[8][size - 1 - i] = True
+            f[size - 1 - i][8] = True
+
+    def place_data(m, f):
+        bits = []
+        for cw in codewords:
+            for k in range(7, -1, -1):
+                bits.append((cw >> k) & 1)
+        idx = 0
+        col = size - 1
+        up = True
+        while col > 0:
+            if col == 6:
+                col -= 1
+                continue
+            rows = range(size - 1, -1, -1) if up else range(size)
+            for r in rows:
+                for dc in (0, -1):
+                    c = col + dc
+                    if not f[r][c]:
+                        m[r][c] = bits[idx] if idx < len(bits) else 0
+                        idx += 1
+            col -= 2
+            up = not up
+
+    def format_bits(msk):
+        d = (0 << 3) | msk            # ECC M = 00, dann Maske
+        v = d << 10
+        for i in range(4, -1, -1):
+            if (v >> (i + 10)) & 1:
+                v ^= 0x537 << i
+        return ((d << 10) | v) ^ 0x5412
+
+    def place_format(m, f, msk):
+        fv = format_bits(msk)
+        b = [(fv >> k) & 1 for k in range(14, -1, -1)]   # b[0]=MSB
+        for i in range(6):
+            m[8][i] = b[i]
+            f[8][i] = True
+        m[8][7] = b[6]
+        m[8][8] = b[7]
+        m[7][8] = b[8]
+        for i in range(6):
+            m[5 - i][8] = b[9 + i]
+        for i in range(7):
+            m[size - 1 - i][8] = b[i]
+        for i in range(8):
+            m[8][size - 8 + i] = b[7 + i]
+
+    def place_version(m, f):
+        if version < 7:
+            return
+        d = version << 12
+        for i in range(5, -1, -1):
+            if (d >> (i + 12)) & 1:
+                d ^= 0x1F25 << i
+        v = (version << 12) | (d & 0xFFF)
+        vb = [(v >> k) & 1 for k in range(18)]   # LSB zuerst (wie die Platzierung)
+        for i in range(18):
+            r, c = i // 3, size - 11 + (i % 3)
+            m[r][c] = vb[i]
+            f[r][c] = True
+            r2, c2 = size - 11 + (i % 3), i // 3
+            m[r2][c2] = vb[i]
+            f[r2][c2] = True
+
+    MASKS = [
+        lambda i, j: (i + j) % 2 == 0,
+        lambda i, j: i % 2 == 0,
+        lambda i, j: j % 3 == 0,
+        lambda i, j: (i + j) % 3 == 0,
+        lambda i, j: (i // 2 + j // 3) % 2 == 0,
+        lambda i, j: (i * j) % 2 + (i * j) % 3 == 0,
+        lambda i, j: ((i * j) % 2 + (i * j) % 3) % 2 == 0,
+        lambda i, j: ((i * j) % 3 + (i + j) % 2) % 2 == 0,
+    ]
+
+    def penalty(m):
+        score = 0
+        cols = [[m[r][c] for r in range(size)] for c in range(size)]
+        for grid in (m, cols):
+            for row in grid:
+                run = 1
+                for i in range(1, len(row)):
+                    if row[i] == row[i - 1]:
+                        run += 1
+                    else:
+                        if run >= 5:
+                            score += 3 + (run - 5)
+                        run = 1
+                if run >= 5:
+                    score += 3 + (run - 5)
+        for r in range(size - 1):
+            for c in range(size - 1):
+                v = m[r][c]
+                if m[r][c + 1] == v and m[r + 1][c] == v and m[r + 1][c + 1] == v:
+                    score += 3
+        pat1 = [1, 0, 1, 1, 1, 0, 1, 0, 0, 0, 0]
+        pat2 = [0, 0, 0, 0, 1, 0, 1, 1, 1, 0, 1]
+        for grid in (m, cols):
+            for row in grid:
+                for i in range(len(row) - 10):
+                    seg = row[i:i + 11]
+                    if seg == pat1 or seg == pat2:
+                        score += 40
+        dark = sum(sum(r) for r in m)
+        pct = dark * 100.0 / (size * size)
+        prev = int(abs(pct - 50) / 5) * 10
+        # ISO definiert k * 10 mit k = floor(|prozent-50| / 5), aber mit
+        # Abrunden auf ganze 5%-Schritte - der Standard nutzt floor:
+        score += prev
+        return score
+
+    best = None
+    for msk in (range(8) if mask is None else [mask]):
+        m, f = fresh()
+        reserve_patterns(m, f)
+        place_version(m, f)
+        place_data(m, f)
+        place_format(m, f, msk)
+        fn = MASKS[msk]
+        for r in range(size):
+            for c in range(size):
+                if not f[r][c] and fn(r, c):
+                    m[r][c] = 1 - m[r][c]
+        if mask is not None:
+            return m, version, msk
+        p = penalty(m)
+        if best is None or p < best[0]:
+            best = (p, m, msk)
+    return best[1], version, best[2]
+
+
+def qr_svg(text, border=4):
+    """QR als SVG (weisser Rand, ein Pfad fuer die dunklen Module)."""
+    m, version, msk = qr_build(text)
+    size = len(m)
+    total = size + 2 * border
+    parts = []
+    for r in range(size):
+        for c in range(size):
+            if m[r][c]:
+                parts.append("M%d %dh1v1h-1z" % (c + border, r + border))
+    return ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" '
+            'width="%d" height="%d" shape-rendering="crispEdges">'
+            '<rect width="%d" height="%d" fill="#fff"/>'
+            '<path d="%s"/></svg>'
+            % (total, total, total * 4, total * 4, total, total, "".join(parts)))
+
+
+def create_session(email):
+    """Session token, gebunden an die Account-E-Mail."""
     tok = secrets.token_hex(32)
     now = time.time()
     with SESSIONS_LOCK:
-        for k in [k for k, v in SESSIONS.items() if v < now]:
+        for k in [k for k, v in SESSIONS.items() if v[1] < now]:
             del SESSIONS[k]
-        SESSIONS[tok] = now + SESSION_TTL
+        SESSIONS[tok] = [norm_email(email), now + SESSION_TTL]
     return tok
 
 
 def session_valid(tok):
+    """Liefert die E-Mail der Session (oder None)."""
     with SESSIONS_LOCK:
-        exp = SESSIONS.get(tok)
-        if exp is not None and exp > time.time():
-            SESSIONS[tok] = time.time() + SESSION_TTL
-            return True
-    return False
+        rec = SESSIONS.get(tok)
+        if rec is not None and rec[1] > time.time():
+            rec[1] = time.time() + SESSION_TTL
+            return rec[0]
+    return None
 
 
 def drop_session(tok):
     with SESSIONS_LOCK:
         SESSIONS.pop(tok, None)
+
+
+def drop_sessions_of(email, keep=None):
+    """Verwirft alle Sessions eines Accounts (bis auf ein Token)."""
+    e = norm_email(email)
+    with SESSIONS_LOCK:
+        for k in [k for k, v in SESSIONS.items() if v[0] == e and k != keep]:
+            del SESSIONS[k]
+
+
+def sessions_rename(old_email, new_email):
+    """Zieht die Sessions auf eine neue E-Mail um (E-Mail-Aenderung)."""
+    oe = norm_email(old_email)
+    ne = norm_email(new_email)
+    with SESSIONS_LOCK:
+        for v in SESSIONS.values():
+            if v[0] == oe:
+                v[0] = ne
 
 
 def fail_lockout_left(ip):
@@ -168,23 +730,43 @@ def fail_reset(ip):
         FAILED.pop(ip, None)
 
 
+def reset_throttled(ip):
+    """Max. RESET_MAX reset requests per IP and RESET_WINDOW seconds."""
+    with RESET_REQ_LOCK:
+        now = time.time()
+        rec = RESET_REQ.get(ip)
+        if not rec or rec[1] < now:
+            RESET_REQ[ip] = [1, now + RESET_WINDOW]
+            return False
+        rec[0] += 1
+        return rec[0] > RESET_MAX
+
+
+def pwreset_token_create(email):
+    tok = secrets.token_urlsafe(32)
+    with RESET_TOKENS_LOCK:
+        now = time.time()
+        for k in [k for k, v in RESET_TOKENS.items() if v[1] < now]:
+            del RESET_TOKENS[k]
+        RESET_TOKENS[tok] = [email, now + RESET_TTL]
+    return tok
+
+
+def pwreset_token_pop(tok):
+    """Consumes the token (single use); None if unknown or expired."""
+    with RESET_TOKENS_LOCK:
+        rec = RESET_TOKENS.pop(tok, None)
+    if rec and rec[1] > time.time():
+        return rec
+    return None
+
+
 def read_password():
     pf = os.environ.get("SETUP_PASS_FILE")
     if pf:
         with open(pf, "r", encoding="utf-8") as fh:
             return fh.read().strip("\r\n")
     return os.environ.get("SETUP_PASS") or ""
-
-
-def write_auth(email, password):
-    """Store login credentials (PBKDF2) in setup.auth."""
-    salt = secrets.token_hex(16)
-    rec = {"email": email, "salt": salt,
-           "hash": hash_password(password, salt),
-           "iterations": PBKDF2_ITERATIONS}
-    with open(AUTH_PATH, "w", encoding="utf-8") as fh:
-        json.dump(rec, fh)
-    os.chmod(AUTH_PATH, 0o600)
 
 
 def cmd_set_login():
@@ -214,6 +796,65 @@ def cmd_set_login():
         return 1
     write_auth(email, password)
     print("Login credentials written to %s" % AUTH_PATH)
+    return 0
+
+
+def cmd_reset_login():
+    """
+    Console fallback for the password reset: removes ALL login accounts
+    (passwords AND 2FA secrets live in setup.auth). The setup page shows
+    the account creation on the next visit - the e-mail addresses of
+    the removed accounts are printed here, because they have to be
+    known. Who forgot the login e-mail as well is out of luck; without
+    a mail channel there is no way to recover it.
+    """
+    accounts = load_accounts()
+    if not accounts:
+        print("No login account exists (%s missing) - nothing to do." % AUTH_PATH)
+        return 1
+    for a in accounts:
+        print("Removing the login account '%s'." % a["email"])
+    try:
+        os.remove(AUTH_PATH)
+    except OSError as exc:
+        print("Could not remove %s: %s" % (AUTH_PATH, exc))
+        return 1
+    print("The setup page shows the account creation on the next visit.")
+    print("Mail account settings and the saved configuration are kept.")
+    return 0
+
+
+def cmd_disable_2fa():
+    """
+    Console fallback for a lost authenticator: removes ONLY the 2FA
+    secret of an account. The password stays untouched - the login
+    works again without a one-time code afterwards. With multiple
+    accounts, SETUP_EMAIL picks the account; with exactly one account
+    with 2FA, that one is used.
+    """
+    accounts = [a for a in load_accounts() if a.get("totp_secret")]
+    if not accounts:
+        print("2FA is not enabled for any account - nothing to do.")
+        return 1
+    email = norm_email(os.environ.get("SETUP_EMAIL") or "")
+    if email:
+        target = find_account(email)
+        if not target or not target.get("totp_secret"):
+            print("No 2FA-enabled account '%s'." % email)
+            return 1
+    else:
+        if len(accounts) != 1:
+            print("Multiple accounts have 2FA enabled - set SETUP_EMAIL:")
+            for a in accounts:
+                print("  SETUP_EMAIL=%s python3 setup_server.py --disable-2fa"
+                      % a["email"])
+            return 1
+        target = accounts[0]
+    del target["totp_secret"]
+    target.pop("backup_codes", None)
+    account_save(target)
+    print("2FA disabled for the login account '%s'." % target["email"])
+    print("The login works with e-mail and password only again.")
     return 0
 
 
@@ -430,6 +1071,293 @@ def env_update(key, value):
         return True
     except OSError:
         return False
+
+
+def ini_read(section, key, default=""):
+    """Single value from setup.ini; missing file/section/key or an empty
+    value falls back to the default (hand-editable settings file)."""
+    try:
+        cp = configparser.ConfigParser()
+        cp.read(INI_PATH, encoding="utf-8")
+        if cp.has_section(section) and cp.has_option(section, key):
+            v = (cp.get(section, key) or "").strip()
+            if v:
+                return v
+    except (OSError, configparser.Error):
+        pass
+    return default
+
+
+def mail_config():
+    """
+    Mail account settings from setup.ini, section [mail]. SMTP is used
+    for sending (password reset mails). IMAP is configured now as well,
+    but reserved for the later option to fetch invoices directly from
+    the mailbox - nothing reads it yet. Per-protocol user/pass override
+    the shared mailbox login; empty fields fall back to the shared ones.
+    """
+    shared_user = ini_read("mail", "mail_user")
+    shared_pass = ini_read("mail", "mail_pass")
+    return {
+        "smtp_host": ini_read("mail", "smtp_host"),
+        "smtp_port": ini_read("mail", "smtp_port", "587"),
+        "smtp_tls": ini_read("mail", "smtp_tls", "starttls").lower(),
+        "smtp_user": ini_read("mail", "smtp_user", shared_user),
+        "smtp_pass": ini_read("mail", "smtp_pass", shared_pass),
+        "imap_host": ini_read("mail", "imap_host"),
+        "imap_port": ini_read("mail", "imap_port", "993"),
+        "imap_tls": ini_read("mail", "imap_tls", "ssl").lower(),
+        "imap_folder": ini_read("mail", "imap_folder", "INBOX"),
+        "imap_user": ini_read("mail", "imap_user", shared_user),
+        "imap_pass": ini_read("mail", "imap_pass", shared_pass),
+        "mail_from": ini_read("mail", "mail_from", shared_user),
+    }
+
+
+TEST_MAIL_SUBJECT = "PaperLedger test mail"
+
+
+def smtp_send(cfg, to_addr, subject, body):
+    """Send a plain-text mail via the configured SMTP account (stdlib
+    smtplib; ssl/starttls/none). Raises RuntimeError with a clear
+    message when the account is not configured."""
+    host = cfg["smtp_host"]
+    if not host:
+        raise RuntimeError("mail account not configured (smtp_host)")
+    try:
+        port = int(cfg["smtp_port"] or 587)
+    except ValueError:
+        port = 587
+    mode = cfg["smtp_tls"] or "starttls"
+    from_addr = cfg["mail_from"] or cfg["smtp_user"]
+    if not from_addr:
+        raise RuntimeError("mail account not configured (sender address)")
+    # Date und Message-ID sind Pflicht (RFC 5322) - ohne sie sortieren
+    # viele Provider die Mail still in den Spamordner oder verwerfen sie.
+    domain = from_addr.split("@")[-1] if "@" in from_addr else "paperledger.local"
+    msg = ("From: %s\r\nTo: %s\r\nSubject: %s\r\n"
+           "Date: %s\r\nMessage-ID: %s\r\n"
+           "MIME-Version: 1.0\r\n"
+           "Content-Type: text/plain; charset=utf-8\r\n\r\n%s"
+           % (from_addr, to_addr, subject,
+              email.utils.formatdate(localtime=True),
+              email.utils.make_msgid(domain=domain), body))
+    if mode == "ssl":
+        server = smtplib.SMTP_SSL(host, port, timeout=20)
+    else:
+        server = smtplib.SMTP(host, port, timeout=20)
+    try:
+        server.ehlo()
+        if mode == "starttls":
+            server.starttls()
+            server.ehlo()
+        if cfg["smtp_user"]:
+            server.login(cfg["smtp_user"], cfg["smtp_pass"])
+        server.sendmail(from_addr, [to_addr], msg.encode("utf-8"))
+    finally:
+        try:
+            server.quit()
+        except Exception:
+            pass
+
+
+MAIL_KEYS = ("smtp_host", "smtp_port", "smtp_tls", "smtp_user", "smtp_pass",
+             "imap_host", "imap_port", "imap_tls", "imap_folder",
+             "imap_user", "imap_pass", "mail_user", "mail_pass", "mail_from")
+
+
+def mail_write(updates):
+    """Writes keys into the [mail] section of setup.ini - line by line,
+    surgically, so comments and the [server] section stay untouched
+    (the file is hand-editable; the page manages only [mail])."""
+    lines = []
+    try:
+        if os.path.exists(INI_PATH):
+            with open(INI_PATH, "r", encoding="utf-8") as fh:
+                lines = fh.read().splitlines()
+    except OSError:
+        lines = []
+    start = end = None
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if s.startswith("["):
+            if s.lower() == "[mail]":
+                if start is None:
+                    start = i
+            elif start is not None and end is None:
+                end = i
+    if start is None:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.append("[mail]")
+        start = len(lines) - 1
+        end = len(lines)
+    elif end is None:
+        end = len(lines)
+    body = lines[start + 1:end]
+    for key, value in updates.items():
+        pat = re.compile(r"^\s*%s\s*=" % re.escape(key))
+        for j, line in enumerate(body):
+            if pat.match(line):
+                body[j] = "%s = %s" % (key, value)
+                break
+        else:
+            body.append("%s = %s" % (key, value))
+    lines = lines[:start + 1] + body + lines[end:]
+    try:
+        with open(INI_PATH, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        os.chmod(INI_PATH, 0o600)
+        return True
+    except OSError:
+        return False
+
+
+def do_mailconfig_get():
+    """All [mail] values for the settings form - raw ini values, not the
+    effective ones (empty user/pass visibly fall back to the shared
+    mailbox login). Passwords are never returned, only "set" flags."""
+    return {
+        "smtp_host": ini_read("mail", "smtp_host"),
+        "smtp_port": ini_read("mail", "smtp_port", "587"),
+        "smtp_tls": ini_read("mail", "smtp_tls", "starttls"),
+        "smtp_user": ini_read("mail", "smtp_user"),
+        "imap_host": ini_read("mail", "imap_host"),
+        "imap_port": ini_read("mail", "imap_port", "993"),
+        "imap_tls": ini_read("mail", "imap_tls", "ssl"),
+        "imap_folder": ini_read("mail", "imap_folder", "INBOX"),
+        "imap_user": ini_read("mail", "imap_user"),
+        "mail_user": ini_read("mail", "mail_user"),
+        "mail_from": ini_read("mail", "mail_from"),
+        "mail_pass_set": bool(ini_read("mail", "mail_pass")),
+        "smtp_pass_set": bool(ini_read("mail", "smtp_pass")),
+        "imap_pass_set": bool(ini_read("mail", "imap_pass")),
+    }
+
+
+def do_mailconfig_post(payload):
+    """Saves the [mail] section. Empty password fields keep the stored
+    passwords; every other field is written exactly as submitted (empty
+    removes the value - the ini default takes over again)."""
+    updates = {}
+    for key in MAIL_KEYS:
+        if key not in payload:
+            continue
+        value = str(payload.get(key) or "").strip()
+        if key in ("mail_pass", "smtp_pass", "imap_pass") and not value:
+            continue
+        if key.endswith("_port") and value and not (
+                value.isdigit() and 1 <= int(value) <= 65535):
+            return {"error": "invalid port for %s (1-65535)" % key}
+        if key == "smtp_tls" and value not in ("", "starttls", "ssl", "none"):
+            return {"error": "smtp_tls must be starttls, ssl or none"}
+        if key == "imap_tls" and value not in ("", "ssl", "starttls", "none"):
+            return {"error": "imap_tls must be ssl, starttls or none"}
+        updates[key] = value
+    if not mail_write(updates):
+        return {"error": "could not write setup.ini"}
+    if updates:
+        LOG("Mail account settings saved (%s)" % ", ".join(
+            sorted(k for k in updates if not k.endswith("_pass"))))
+    return do_mailconfig_get()
+
+
+def do_mailtest(recipient):
+    """Sends a test mail to the login address via SMTP and, if an IMAP
+    host is configured, checks login and folder. IMAP is reserved for
+    the later option to fetch invoices directly from the mailbox -
+    checking it now catches typos while the user is looking at it."""
+    cfg = mail_config()
+    if not cfg["smtp_host"]:
+        return {"error": "mail account not configured (smtp_host)"}
+    if not recipient:
+        return {"error": "no login account - unknown recipient"}
+    res = {"smtp": "", "imap": ""}
+    # SPF/DKIM-Hinweis: Absender-Domain ungleich SMTP-Konto-Domain ist
+    # die haeufigste Ursache dafuer, dass die Mail zuverlaessig im Spam
+    # landet (der Provider des Empfaengers sieht eine nicht passende
+    # Absender-Domain ohne eigene Signatur).
+    from_dom = (cfg["mail_from"] or "").split("@")[-1].lower()
+    acct_dom = (cfg["smtp_user"] or "").split("@")[-1].lower()
+    dom_warn = ""
+    if cfg["mail_from"] and acct_dom and from_dom != acct_dom:
+        dom_warn = (" WARNING: the sender address domain (%s) differs "
+                    "from the SMTP account domain (%s) - providers "
+                    "spam-filter or rewrite such mails (SPF/DKIM do "
+                    "not match). Use an address of the SMTP account "
+                    "itself as sender, or clear the sender field."
+                    % (from_dom or "?", acct_dom or "?"))
+    try:
+        smtp_send(cfg, recipient, TEST_MAIL_SUBJECT,
+                  "This is a test mail from your PaperLedger setup page.\n"
+                  "If you can read this, the mail account works.")
+        res["smtp"] = ("ok: test mail sent to %s "
+                       "(SMTP puts no copy in the Sent folder - check the "
+                       "recipient's inbox, if in doubt its spam folder)%s"
+                       % (recipient, dom_warn))
+        LOG("Mail test: test mail sent to %s%s" % (recipient, dom_warn))
+    except Exception as exc:
+        res["smtp"] = "failed: %s" % exc
+        LOG("Mail test failed (SMTP): %s" % exc)
+    if cfg["imap_host"]:
+        try:
+            import imaplib
+            port = int(cfg["imap_port"] or 993)
+            mode = cfg["imap_tls"] or "ssl"
+            if mode == "ssl":
+                im = imaplib.IMAP4_SSL(cfg["imap_host"], port, timeout=20)
+            else:
+                im = imaplib.IMAP4(cfg["imap_host"], port, timeout=20)
+                if mode == "starttls":
+                    im.starttls()
+            try:
+                im.login(cfg["imap_user"], cfg["imap_pass"])
+                folder = cfg["imap_folder"] or "INBOX"
+                typ, data = im.select(folder, readonly=True)
+                if typ != "OK":
+                    res["imap"] = "failed: folder '%s' not selectable" % folder
+                else:
+                    res["imap"] = "ok: login works, folder '%s' exists (%s mails)" % (
+                        folder, (data[0] or b"0").decode("ascii", "replace"))
+                    # Echter Zustelltest: die soeben versandte Testmail im
+                    # Postfach suchen (nur treffend, wenn das konfigurierte
+                    # Postfach auch der Empfaenger ist). Spamordner mit
+                    # durchsuchen - dorthin sortiert der Provider sie gern.
+                    for fold in (folder, "Junk", "Spam"):
+                        try:
+                            typ2, _ = im.select(fold, readonly=True)
+                            if typ2 != "OK":
+                                continue
+                            found = False
+                            for _ in range(2):        # Zustellung dauert oft ein paar Sekunden
+                                typ3, data3 = im.search(None, "SUBJECT",
+                                                        '"%s"' % TEST_MAIL_SUBJECT)
+                                if typ3 == "OK" and (data3[0] or b"").split():
+                                    found = True
+                                    break
+                                time.sleep(3)
+                            if found:
+                                res["imap"] += (" - test mail found in '%s' "
+                                                "(delivery works)" % fold)
+                                break
+                            if fold != folder:
+                                res["imap"] += (" - test mail NOT found "
+                                                "(yet) - if the configured "
+                                                "mailbox is the recipient, "
+                                                "check its spam folder")
+                        except imaplib.IMAP4.error:
+                            continue
+            finally:
+                try:
+                    im.logout()
+                except Exception:
+                    pass
+        except Exception as exc:
+            res["imap"] = "failed: %s" % exc
+    else:
+        res["imap"] = "skipped: no imap_host configured"
+    res["ok"] = res["smtp"].startswith("ok")
+    return res
 
 
 def app_version():
@@ -1081,8 +2009,11 @@ def do_finish():
 def do_log():
     """
     Activity log: the bridge's own service journal (journalctl -u
-    paperledger). Only what the paperledger service itself logged -
-    nothing is read from Paperless-ngx or ezBookkeeping.
+    paperledger) MERGED with the journal of the transient update unit
+    (paperledger-update) - so update runs (downloads, health check,
+    "Update complete") show up in the activity log as well. Only what
+    paperledger itself logged - nothing is read from Paperless-ngx or
+    ezBookkeeping.
     """
     out = {"ok": False, "items": [], "dry_run": None}
     out["dry_run"] = (env_read("DRY_RUN") or "true").lower() != "false"
@@ -1091,7 +2022,8 @@ def do_log():
         return out
     try:
         r = subprocess.run(
-            ["journalctl", "-u", BRIDGE_SERVICE, "--no-pager", "-n", "200",
+            ["journalctl", "-u", BRIDGE_SERVICE, "-u", UPDATE_UNIT,
+             "--no-pager", "-n", "300",
              "-o", "json", "--output-fields",
              "__REALTIME_TIMESTAMP,PRIORITY,MESSAGE"],
             capture_output=True, text=True, timeout=15)
@@ -1165,6 +2097,12 @@ textarea{min-height:70px;resize:vertical}
 button{padding:9px 16px;border:0;border-radius:8px;background:var(--acc);
 color:#fff;font:inherit;cursor:pointer;margin-top:10px}
 button.sec{background:var(--tag);color:var(--tx)}
+button.sec.on{border:1px solid var(--acc);color:var(--tx)}
+.setnav{margin-bottom:4px;display:flex;gap:8px;flex-wrap:wrap}
+.setnav>div{flex:0 1 auto;min-width:0}
+.setnav button{padding:7px 12px;margin-top:0}
+.permrow{display:flex;flex-wrap:wrap;gap:2px 18px;margin-top:6px}
+.permrow .check{margin-top:0}
 button:disabled{opacity:.5;cursor:default}
 .hint{background:var(--hintbg);border:1px solid var(--hintln);border-left:3px solid var(--acc);
 border-radius:8px;padding:10px 14px;color:var(--dim);font-size:13px;margin-top:8px}
@@ -1179,6 +2117,7 @@ border-radius:8px;padding:10px 14px;color:var(--dim);font-size:13px;margin-top:8
 .updbtns .sec{width:100%}
 .updchg{flex:1 1 320px;min-width:260px}
 .updchg .chg{max-height:17em}
+#totpQr svg{background:#fff;border-radius:6px;padding:6px;display:block;max-width:200px;height:auto}
 .tag{display:inline-block;background:var(--tag);border-radius:6px;padding:2px 8px;
 margin:2px 4px 2px 0;font-size:13px;cursor:pointer}
 .tag:hover{background:var(--acc);color:#fff}
@@ -1216,9 +2155,23 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
 <div class="alpha" id="alphaBox"></div>
 <div class="toprow">
 <h1>Paperledger <small id="subtitle"></small></h1>
+<div style="display:flex;gap:8px;flex-wrap:wrap">
 <button class="sec" id="settingsBtn" style="margin-top:0"></button>
+<button class="sec hidden" id="logoutBtn" style="margin-top:0"></button>
+</div>
 </div>
 <div class="card hidden" id="settingsCard">
+  <div class="row" style="align-items:center;justify-content:space-between">
+    <h2 id="setTitle" style="margin:0"></h2>
+    <button class="sec" id="setBack"></button>
+  </div>
+  <div class="setnav" style="margin:12px 0">
+    <div><button class="sec" id="navGeneral"></button></div>
+    <div><button class="sec" id="navAccounts"></button></div>
+    <div><button class="sec" id="navMail"></button></div>
+    <div><button class="sec" id="navUpdates"></button></div>
+  </div>
+  <div id="pageGeneral">
   <div class="row">
     <div><label id="lblLang"></label>
       <select id="selLang"><option value="de">Deutsch</option><option value="en">English</option></select></div>
@@ -1227,6 +2180,8 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     <div><label id="lblWarn"></label>
       <input type="text" id="warnDays" style="max-width:110px"></div>
   </div>
+  </div>
+  <div class="hidden" id="pageUpdates">
   <div class="row">
     <div><label id="lblChan"></label>
       <select id="selChan"><option value="main"></option><option value="nightly"></option></select></div>
@@ -1248,6 +2203,93 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <span id="verOut" class="mono"></span></div>
   </div>
   <div class="hint" id="verRes"></div>
+  </div>
+  <div class="hidden" id="pageMail">
+  <div class="hint" id="mailHint" style="margin-top:0"></div>
+    <div class="row">
+      <div><label id="lblMailUser"></label><input type="text" id="mMailUser" autocomplete="off"></div>
+      <div><label id="lblMailFrom"></label><input type="text" id="mMailFrom" autocomplete="off"></div>
+    </div>
+    <div class="row">
+      <div><label id="lblMailPass"></label><input type="password" id="mMailPass" autocomplete="new-password"></div>
+    </div>
+    <h3 id="lblSmtpHdr"></h3>
+    <div class="row">
+      <div><label id="lblSmtpHost"></label><input type="text" id="mSmtpHost" autocomplete="off"></div>
+      <div><label id="lblSmtpPort"></label><input type="text" id="mSmtpPort" style="max-width:110px"></div>
+      <div><label id="lblSmtpTls"></label><select id="mSmtpTls"><option value="starttls">STARTTLS</option><option value="ssl">SSL/TLS</option><option value="none">OFF</option></select></div>
+    </div>
+    <div class="row">
+      <div><label id="lblSmtpUser"></label><input type="text" id="mSmtpUser" autocomplete="off"></div>
+      <div><label id="lblSmtpPass"></label><input type="password" id="mSmtpPass" autocomplete="new-password"></div>
+    </div>
+    <h3 id="lblImapHdr"></h3>
+    <div class="row">
+      <div><label id="lblImapHost"></label><input type="text" id="mImapHost" autocomplete="off"></div>
+      <div><label id="lblImapPort"></label><input type="text" id="mImapPort" style="max-width:110px"></div>
+      <div><label id="lblImapTls"></label><select id="mImapTls"><option value="ssl">SSL/TLS</option><option value="starttls">STARTTLS</option><option value="none">OFF</option></select></div>
+    </div>
+    <div class="row">
+      <div><label id="lblImapFolder"></label><input type="text" id="mImapFolder" autocomplete="off"></div>
+      <div><label id="lblImapUser"></label><input type="text" id="mImapUser" autocomplete="off"></div>
+      <div><label id="lblImapPass"></label><input type="password" id="mImapPass" autocomplete="new-password"></div>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <div><button class="sec" id="mailSave"></button></div>
+      <div><button class="sec" id="mailTest"></button></div>
+    </div>
+    <div class="hint" id="mailTo"></div>
+    <div class="status" id="mailStatus"></div>
+  </div>
+  <div class="hidden" id="pageAccounts">
+    <h3 id="lblAcctSelf"></h3>
+    <div class="row">
+      <div><label id="lblAcctEmail"></label><input type="text" id="selfEmail" autocomplete="username"></div>
+    </div>
+    <div class="row">
+      <div><label id="lblAcctOldPw"></label><input type="password" id="selfOld" autocomplete="current-password"></div>
+      <div><label id="lblAcctNewPw"></label><input type="password" id="selfNew" autocomplete="new-password"></div>
+    </div>
+    <div class="hint" id="selfHint"></div>
+    <button class="sec" id="selfSave"></button>
+    <div class="status" id="selfStatus"></div>
+    <hr>
+    <h3 id="lbl2fa"></h3>
+    <div class="hint" id="totpState"></div>
+    <div class="row" style="margin-top:10px">
+      <div><button class="sec" id="totpOn"></button></div>
+      <div><button class="sec hidden" id="totpOff"></button></div>
+    </div>
+    <div class="hidden" id="totpBox">
+      <div class="hint" id="totpHint"></div>
+      <div id="totpQr" style="margin:10px 0"></div>
+      <div class="mono" id="totpSecret" style="word-break:break-all"></div>
+      <div class="row" style="margin-top:10px">
+        <div><label id="lblTotpCode"></label><input type="text" id="totpCode" inputmode="numeric" maxlength="6" style="max-width:140px"></div>
+      </div>
+      <button class="sec" id="totpGo"></button>
+      <div class="status" id="totpStatus"></div>
+    </div>
+    <div class="hidden" id="totpCodesBox">
+      <div class="hint" id="totpBackupHint"></div>
+      <pre class="mono" id="totpCodes" style="white-space:pre-wrap;word-break:break-all;margin-top:8px"></pre>
+    </div>
+    <div id="acctAdmin">
+      <hr>
+      <h3 id="lblAcctList"></h3>
+      <div id="acctList" class="status"></div>
+      <hr>
+      <h3 id="lblAcctNew"></h3>
+      <div class="row">
+        <div><label id="lblAcctNewEmail"></label><input type="text" id="newEmail" autocomplete="off"></div>
+        <div><label id="lblAcctNewPw2"></label><input type="password" id="newPass" autocomplete="new-password"></div>
+      </div>
+      <div class="hint" id="permHint"></div>
+      <div class="permrow" id="permBoxes"></div>
+      <button class="sec" id="acctCreate"></button>
+      <div class="status" id="acctStatus"></div>
+    </div>
+  </div>
   <div class="modal hidden" id="dgModal">
     <div class="mcard">
       <h2 id="dgTitle"></h2>
@@ -1357,10 +2399,13 @@ de: {
   defcat_lbl: "Standardkategorie f\u00fcr nicht zugeordnete Absender",
   cat_lbl: "Kategorie je Absender (statt CATEGORY_MAP-JSON)",
   cat_load: "Absender aus Paperless-ngx laden",
-  cat_hint2: "Die Absender werden aus Paperless-ngx geladen; die Kategorie wird anhand des Namens automatisch vorgeschlagen und kann je Absender umgestellt werden. Absender ohne Auswahl erhalten die Standardkategorie. (Bestehende manuelle Regeln aus der gespeicherten Kategorie-Zuordnung werden beim Laden automatisch angewendet.)",
+  cat_hint2: "Die Absender werden aus Paperless-ngx geladen; die Kategorie wird anhand des Namens automatisch vorgeschlagen und kann je Absender umgestellt werden. Zusätzlich kann hier je Absender ein abweichendes ezBookkeeping-Konto gewählt werden - Absender ohne Konto-Auswahl werden auf das oben gewhlte Standardkonto gebucht. (Bestehende manuelle Regeln aus der gespeicherten Kategorie-Zuordnung werden beim Laden automatisch angewendet.)",
   cat_std: "(Standardkategorie)",
   cat_col_corr: "Absender",
   cat_col_cat: "Kategorie",
+  acc_col: "Konto",
+  acc_std: "(Standardkonto)",
+  sum_acct: "Konten je Absender",
   cat_none: "Keine Absender in Paperless-ngx gefunden.",
   cat_need: "Zuerst beide Verbindungen testen (Schritt 1), dann die Absender laden.",
   cat_sugg: "Vorschläge",
@@ -1406,7 +2451,86 @@ de: {
   log_none: "Noch keine Eintr\u00e4ge - der Dienst hat bisher keine Vorg\u00e4nge protokolliert.",
   log_dry: "Achtung: Der Dienst l\u00e4uft im Dry-Run - es werden keine Buchungen erzeugt.",
   log_cols: ["Zeit", "Vorgang"],
-  log_hint: "Zeigt ausschlie\u00dflich die Meldungen des eigenen Dienstes (journalctl) - keine Daten aus Paperless-ngx oder ezBookkeeping."
+  mail_section: "Mail",
+  set_back: "Schlie\u00dfen",
+  nav_general: "Allgemein",
+  nav_updates: "Updates",
+  totp_hdr: "Zwei-Faktor-Authentifizierung (2FA)",
+  totp_label: "2FA-Code (6 Stellen)",
+  totp_on: "Aktivieren",
+  totp_off: "Deaktivieren",
+  totp_state_on: "2FA ist aktiv: die Anmeldung verlangt zus\u00e4tzlich einen 6-stelligen Einmalcode aus deiner Authenticator-App.",
+  totp_state_off: "2FA ist nicht aktiv: die Anmeldung l\u00e4uft nur mit E-Mail und Passwort.",
+  totp_hint_on: "Diesen Geheimschl\u00fcssel in eine Authenticator-App aufnehmen (z. B. Google Authenticator, Aegis, 2FAS), dann den aktuellen 6-stelligen Code eingeben und best\u00e4tigen.",
+  totp_hint_off: "Zum Deaktivieren den aktuellen 6-stelligen Code aus der Authenticator-App eingeben - oder einen Backup-Code (wird dabei verbraucht).",
+  totp_code: "6-stelliger Code",
+  totp_go_on: "Pr\u00fcfen und aktivieren",
+  totp_go_off: "Mit Code deaktivieren",
+  totp_bad: "Code falsch oder abgelaufen.",
+  totp_done: "2FA ist jetzt aktiv.",
+  totp_offdone: "2FA ist jetzt deaktiviert.",
+  totp_login_label: "2FA-Code oder Backup-Code",
+  totp_login_hint: "6-stelliger Code aus der Authenticator-App - oder, falls das Gerät verloren ist, ein einmaliger Backup-Code.",
+  totp_backup_hint: "Backup-Codes: Jeder Code ist nur EINMAL gültig und ersetzt beim Login den 6-stelligen Code - auch zum Deaktivieren von 2FA (z. B. bei verlorenem Gerät). Jetzt ausdrucken oder sicher speichern: Diese Codes werden nie wieder angezeigt.",
+  totp_backup_left: "{n} Backup-Code(s) übrig.",
+  backup_warn: "Anmeldung mit einem Backup-Code ({n} übrig). Falls das 2FA-Gerät verloren ist: 2FA hier in den Einstellungen deaktivieren und auf dem neuen Gerät neu aktivieren - dabei entstehen neue Backup-Codes.",
+  mail_hint: "SMTP versendet Mails (u. a. den sp\u00e4teren Passwort-Reset). IMAP ist f\u00fcr die sp\u00e4tere Option reserviert, Rechnungen direkt aus dem Postfach zu laden - jetzt konfigurierbar, gelesen wird es noch nicht. Alternativ l\u00e4sst sich die [mail]-Sektion der setup.ini von Hand bearbeiten.",
+  mail_user: "Postfach-Login (gemeinsam)",
+  mail_pass: "Postfach-Passwort",
+  mail_from: "Absender-Adresse (Standard: Postfach-Login)",
+  smtp_hdr: "SMTP (Senden)",
+  smtp_host: "Server",
+  smtp_port: "Port",
+  smtp_tls: "Verschl\u00fcsselung",
+  smtp_user: "Benutzer (optional, Standard: gemeinsam)",
+  smtp_pass: "Passwort (optional, Standard: gemeinsam)",
+  imap_hdr: "IMAP (Lesen - reserviert)",
+  imap_host: "Server",
+  imap_port: "Port",
+  imap_tls: "Verschl\u00fcsselung",
+  imap_folder: "Ordner",
+  imap_user: "Benutzer (optional, Standard: gemeinsam)",
+  imap_pass: "Passwort (optional, Standard: gemeinsam)",
+  mail_save: "Mail-Konto speichern",
+  mail_test: "Testmail senden + IMAP pr\u00fcfen",
+  mail_saved: "Gespeichert.",
+  mail_err: "Fehler beim Speichern des Mail-Kontos",
+  mail_to: "Die Testmail geht an die Login-Adresse des PaperLedger-Kontos. SMTP legt bewusst keine Kopie im Ordner \\u201eGesendet\\u201c ab - pr\\u00fcfe den Posteingang der Login-Adresse (und dort im Zweifel den Spam-Ordner). Ist ein Postfach (IMAP) konfiguriert, sucht der Test die Mail dort selbst.",
+  pw_forgot: "Passwort vergessen?",
+  pw_reset_title: "Passwort zur\u00fccksetzen",
+  pw_reset_btn: "Reset-Link senden",
+  pw_sending: "Wird gesendet...",
+  pw_reset_sent: "Wenn die Adresse bekannt ist und ein Mail-Konto eingerichtet wurde, hast du gerade einen Reset-Link erhalten (30 Minuten g\u00fcltig).",
+  pw_reset_hint: "Hinweis ohne Mail-Konto: in der Container-Konsole 'pct exec <CTID> -- python3 /opt/paperledger/setup_server.py --reset-login' ausf\u00fchren - die Einrichtungsseite bietet danach wieder die Kontoerstellung an.",
+  pw_back: "Zur\u00fcck zur Anmeldung",
+  nav_accounts: "Account",
+  acct_self: "Eigener Account",
+  acct_email: "E-Mail-Adresse (Login)",
+  acct_oldpw: "Aktuelles Passwort",
+  acct_newpw: "Neues Passwort (leer lassen = unver\u00e4ndert)",
+  acct_self_hint: "E-Mail und/oder Passwort \u00e4ndern - das aktuelle Passwort wird immer verlangt. Nach einer \u00c4nderung der E-Mail-Adresse gelten vorhandene Sitzungen mit der alten Adresse nicht mehr.",
+  acct_save: "Speichern",
+  acct_saved: "Gespeichert.",
+  acct_list: "Accounts",
+  acct_new: "Neuen Account anlegen",
+  acct_new_email: "E-Mail-Adresse",
+  acct_new_pw: "Passwort (min. 8 Zeichen)",
+  acct_create: "Account anlegen",
+  acct_created: "Account angelegt.",
+  acct_del: "L\u00f6schen",
+  acct_del_confirm: "Erneut klicken, um den Account wirklich zu l\u00f6schen.",
+  acct_deleted: "Account gel\u00f6scht.",
+  acct_2fa: "2FA",
+  acct_you: "(du)",
+  perm_hint: "Rechte des Accounts:",
+  perm_services: "Dienste",
+  perm_mail: "Mail",
+  perm_updates: "Updates",
+  perm_accounts: "Accounts",
+  perm_log: "Protokoll",
+  no_perm_svc: "Kein Recht f\u00fcr die Dienst-Konfiguration",
+  no_perm_svc_hint: "Dieser Account darf die Dienste-Konfiguration nicht \u00e4ndern. Ein Account mit dem Recht 'Dienste' kann die Einrichtung sehen und speichern.",
+  log_hint: "Zeigt ausschlie\u00dflich die Meldungen des eigenen Dienstes inklusive Update-L\u00e4ufen (journalctl) - keine Daten aus Paperless-ngx oder ezBookkeeping."
 },
 en: {
   alpha: "BETA SOFTWARE (v__PL_VERSION__) - IN ACTIVE TESTING.",
@@ -1487,10 +2611,13 @@ en: {
   defcat_lbl: "Default category for unmatched senders",
   cat_lbl: "Category per correspondent (instead of the CATEGORY_MAP JSON)",
   cat_load: "Load correspondents from Paperless-ngx",
-  cat_hint2: "The correspondents are loaded from Paperless-ngx; the category is suggested automatically by name and can be changed per correspondent. Correspondents without a selection get the default category. (Existing manual rules from the stored category map are applied automatically when loading.)",
+  cat_hint2: "The correspondents are loaded from Paperless-ngx; the category is suggested automatically by name and can be changed per correspondent. Additionally a different ezBookkeeping account can be selected per correspondent - correspondents without an account selection are booked to the default account chosen above. (Existing manual rules from the stored category map are applied automatically when loading.)",
   cat_std: "(default category)",
   cat_col_corr: "Correspondent",
   cat_col_cat: "Category",
+  acc_col: "Account",
+  acc_std: "(default account)",
+  sum_acct: "Accounts per correspondent",
   cat_none: "No correspondents found in Paperless-ngx.",
   cat_need: "Test both connections first (step 1), then load the correspondents.",
   cat_sugg: "Suggestions",
@@ -1536,7 +2663,86 @@ en: {
   log_none: "No entries yet - the service has not logged any activity so far.",
   log_dry: "Note: the service runs in dry-run mode - no bookings are created.",
   log_cols: ["Time", "Event"],
-  log_hint: "Shows only the messages of the paperledger service itself (journalctl) - no data from Paperless-ngx or ezBookkeeping."
+  mail_section: "Mail",
+  set_back: "Close",
+  nav_general: "General",
+  nav_updates: "Updates",
+  totp_hdr: "Two-factor authentication (2FA)",
+  totp_label: "2FA code (6 digits)",
+  totp_on: "Enable",
+  totp_off: "Disable",
+  totp_state_on: "2FA is active: the login additionally requires a 6-digit one-time code from your authenticator app.",
+  totp_state_off: "2FA is not active: the login uses e-mail and password only.",
+  totp_hint_on: "Add this secret to an authenticator app (e.g. Google Authenticator, Aegis, 2FAS), then enter the current 6-digit code and confirm.",
+  totp_hint_off: "To disable 2FA enter the current 6-digit code from your authenticator app - or a backup code (which is consumed).",
+  totp_code: "6-digit code",
+  totp_go_on: "Verify and enable",
+  totp_go_off: "Disable with code",
+  totp_bad: "Code wrong or expired.",
+  totp_done: "2FA is now active.",
+  totp_offdone: "2FA is now disabled.",
+  totp_login_label: "2FA code or backup code",
+  totp_login_hint: "6-digit code from your authenticator app - or, if the device is lost, a one-time backup code.",
+  totp_backup_hint: "Backup codes: Each code works ONCE and replaces the 6-digit code at login - also for disabling 2FA (e.g. with a lost device). Print or save them now: these codes are never shown again.",
+  totp_backup_left: "{n} backup code(s) left.",
+  backup_warn: "Login performed with a backup code ({n} left). If the 2FA device is lost: disable 2FA here in the settings and enable it again on the new device - that generates fresh backup codes.",
+  mail_hint: "SMTP sends mails (including the later password reset). IMAP is reserved for the later option to fetch invoices directly from the mailbox - configurable now, nothing reads it yet. Alternatively edit the [mail] section of setup.ini by hand.",
+  mail_user: "Mailbox login (shared)",
+  mail_pass: "Mailbox password",
+  mail_from: "Sender address (default: mailbox login)",
+  smtp_hdr: "SMTP (sending)",
+  smtp_host: "Server",
+  smtp_port: "Port",
+  smtp_tls: "Encryption",
+  smtp_user: "User (optional, default: shared)",
+  smtp_pass: "Password (optional, default: shared)",
+  imap_hdr: "IMAP (reading - reserved)",
+  imap_host: "Server",
+  imap_port: "Port",
+  imap_tls: "Encryption",
+  imap_folder: "Folder",
+  imap_user: "User (optional, default: shared)",
+  imap_pass: "Password (optional, default: shared)",
+  mail_save: "Save mail account",
+  mail_test: "Send test mail + check IMAP",
+  mail_saved: "Saved.",
+  mail_err: "Could not save the mail account",
+  mail_to: "The test mail goes to the login address of the PaperLedger account. SMTP deliberately puts no copy in the Sent folder - check the inbox of the login address (and, if in doubt, its spam folder). If a mailbox (IMAP) is configured, the test searches for the mail there itself.",
+  pw_forgot: "Forgot password?",
+  pw_reset_title: "Reset password",
+  pw_reset_btn: "Send reset link",
+  pw_sending: "Sending...",
+  pw_reset_sent: "If the address is known and a mail account is configured, you have just received a reset link (valid for 30 minutes).",
+  pw_reset_hint: "Note without a mail account: run 'pct exec <CTID> -- python3 /opt/paperledger/setup_server.py --reset-login' in the container console - the setup page will offer the account creation again afterwards.",
+  pw_back: "Back to login",
+  nav_accounts: "Account",
+  acct_self: "Own account",
+  acct_email: "E-mail address (login)",
+  acct_oldpw: "Current password",
+  acct_newpw: "New password (leave empty = unchanged)",
+  acct_self_hint: "Change the e-mail address and/or the password - the current password is always required. After an e-mail change, existing sessions with the old address are discarded.",
+  acct_save: "Save",
+  acct_saved: "Saved.",
+  acct_list: "Accounts",
+  acct_new: "Create a new account",
+  acct_new_email: "E-mail address",
+  acct_new_pw: "Password (min. 8 characters)",
+  acct_create: "Create account",
+  acct_created: "Account created.",
+  acct_del: "Delete",
+  acct_del_confirm: "Click again to really delete the account.",
+  acct_deleted: "Account deleted.",
+  acct_2fa: "2FA",
+  acct_you: "(you)",
+  perm_hint: "Permissions of the account:",
+  perm_services: "Services",
+  perm_mail: "Mail",
+  perm_updates: "Updates",
+  perm_accounts: "Accounts",
+  perm_log: "Log",
+  no_perm_svc: "No permission for the service configuration",
+  no_perm_svc_hint: "This account may not change the service configuration. An account with the 'Services' permission can see and save the setup.",
+  log_hint: "Shows only the messages of the paperledger service itself, including update runs (journalctl) - no data from Paperless-ngx or ezBookkeeping."
 }};
 
 let LANG = localStorage.getItem("pl_lang");
@@ -1569,6 +2775,7 @@ function applyI18n(){
   document.getElementById("alphaBox").innerHTML = "<b>" + t("alpha") + "</b> " + t("alpha_text");
   document.getElementById("subtitle").innerHTML = "&#183; " + t("subtitle");
   document.getElementById("settingsBtn").textContent = t("settings");
+  document.getElementById("logoutBtn").textContent = t("logout");
   document.getElementById("lblLang").textContent = t("language");
   document.getElementById("lblTheme").textContent = t("appearance");
   const th = document.getElementById("selTheme");
@@ -1596,11 +2803,332 @@ function applyI18n(){
   document.getElementById("updClose").textContent = t("upd_close");
   document.getElementById("updGo").textContent = t("upd_start");
   document.getElementById("verChgTitle").textContent = t("ver_latest");
+  document.getElementById("setTitle").textContent = t("settings");
+  document.getElementById("setBack").textContent = t("set_back");
+  document.getElementById("navGeneral").textContent = t("nav_general");
+  document.getElementById("navUpdates").textContent = t("nav_updates");
+  document.getElementById("navMail").textContent = t("mail_section");
+  document.getElementById("lbl2fa").textContent = t("totp_hdr");
+  document.getElementById("totpOn").textContent = t("totp_on");
+  document.getElementById("totpOff").textContent = t("totp_off");
+  document.getElementById("lblTotpCode").textContent = t("totp_code");
+  document.getElementById("navAccounts").textContent = t("nav_accounts");
+  document.getElementById("lblAcctSelf").textContent = t("acct_self");
+  document.getElementById("lblAcctEmail").textContent = t("acct_email");
+  document.getElementById("lblAcctOldPw").textContent = t("acct_oldpw");
+  document.getElementById("lblAcctNewPw").textContent = t("acct_newpw");
+  document.getElementById("selfHint").textContent = t("acct_self_hint");
+  document.getElementById("selfSave").textContent = t("acct_save");
+  document.getElementById("lblAcctList").textContent = t("acct_list");
+  document.getElementById("lblAcctNew").textContent = t("acct_new");
+  document.getElementById("lblAcctNewEmail").textContent = t("acct_new_email");
+  document.getElementById("lblAcctNewPw2").textContent = t("acct_new_pw");
+  document.getElementById("permHint").textContent = t("perm_hint");
+  document.getElementById("acctCreate").textContent = t("acct_create");
+  document.getElementById("mailHint").textContent = t("mail_hint");
+  document.getElementById("lblMailUser").textContent = t("mail_user");
+  document.getElementById("lblMailFrom").textContent = t("mail_from");
+  document.getElementById("lblMailPass").textContent = t("mail_pass");
+  document.getElementById("lblSmtpHdr").textContent = t("smtp_hdr");
+  document.getElementById("lblSmtpHost").textContent = t("smtp_host");
+  document.getElementById("lblSmtpPort").textContent = t("smtp_port");
+  document.getElementById("lblSmtpTls").textContent = t("smtp_tls");
+  document.getElementById("lblSmtpUser").textContent = t("smtp_user");
+  document.getElementById("lblSmtpPass").textContent = t("smtp_pass");
+  document.getElementById("lblImapHdr").textContent = t("imap_hdr");
+  document.getElementById("lblImapHost").textContent = t("imap_host");
+  document.getElementById("lblImapPort").textContent = t("imap_port");
+  document.getElementById("lblImapTls").textContent = t("imap_tls");
+  document.getElementById("lblImapFolder").textContent = t("imap_folder");
+  document.getElementById("lblImapUser").textContent = t("imap_user");
+  document.getElementById("lblImapPass").textContent = t("imap_pass");
+  document.getElementById("mailSave").textContent = t("mail_save");
+  document.getElementById("mailTest").textContent = t("mail_test");
+  document.getElementById("mailTo").textContent = t("mail_to");
 }
 
-document.getElementById("settingsBtn").onclick = () => {
-  document.getElementById("settingsCard").classList.toggle("hidden");
+let mailLoaded = false;
+function fillMail(r){
+  const set = (id, v) => { document.getElementById(id).value = v == null ? "" : v; };
+  set("mMailUser", r.mail_user); set("mMailFrom", r.mail_from);
+  set("mSmtpHost", r.smtp_host); set("mSmtpPort", r.smtp_port);
+  set("mSmtpUser", r.smtp_user);
+  set("mImapHost", r.imap_host); set("mImapPort", r.imap_port);
+  set("mImapFolder", r.imap_folder); set("mImapUser", r.imap_user);
+  document.getElementById("mSmtpTls").value = r.smtp_tls || "starttls";
+  document.getElementById("mImapTls").value = r.imap_tls || "ssl";
+  set("mMailPass", ""); set("mSmtpPass", ""); set("mImapPass", "");
+  document.getElementById("mMailPass").placeholder = r.mail_pass_set ? t("tok_kept") : "";
+  document.getElementById("mSmtpPass").placeholder = r.smtp_pass_set ? t("tok_kept") : "";
+  document.getElementById("mImapPass").placeholder = r.imap_pass_set ? t("tok_kept") : "";
+}
+async function loadMail(force){
+  if (mailLoaded && !force) return;
+  try {
+    const r = await api("/api/mailconfig");
+    if (!r.error){ fillMail(r); mailLoaded = true; }
+  } catch (e) { /* Login-Fehler zeigt api() */ }
+}
+function mailFields(){
+  return {
+    mail_user: document.getElementById("mMailUser").value.trim(),
+    mail_from: document.getElementById("mMailFrom").value.trim(),
+    mail_pass: document.getElementById("mMailPass").value,
+    smtp_host: document.getElementById("mSmtpHost").value.trim(),
+    smtp_port: document.getElementById("mSmtpPort").value.trim(),
+    smtp_tls: document.getElementById("mSmtpTls").value,
+    smtp_user: document.getElementById("mSmtpUser").value.trim(),
+    smtp_pass: document.getElementById("mSmtpPass").value,
+    imap_host: document.getElementById("mImapHost").value.trim(),
+    imap_port: document.getElementById("mImapPort").value.trim(),
+    imap_tls: document.getElementById("mImapTls").value,
+    imap_folder: document.getElementById("mImapFolder").value.trim(),
+    imap_user: document.getElementById("mImapUser").value.trim(),
+    imap_pass: document.getElementById("mImapPass").value
+  };
+}
+async function saveMail(){
+  const st = document.getElementById("mailStatus");
+  const b = document.getElementById("mailSave");
+  if (b.disabled) return;
+  b.disabled = true;
+  st.className = "status"; st.textContent = t("testing");
+  try {
+    const r = await api("/api/mailconfig", mailFields());
+    if (r.error){ st.className = "status err"; st.textContent = t("mail_err") + ": " + r.error; return; }
+    fillMail(r);
+    st.className = "status ok"; st.textContent = t("mail_saved");
+  } finally { b.disabled = false; }
+}
+async function testMail(){
+  const st = document.getElementById("mailStatus");
+  const b = document.getElementById("mailTest");
+  if (b.disabled) return;
+  b.disabled = true;
+  st.className = "status"; st.textContent = t("testing");
+  try {
+    const r = await api("/api/mailtest", {});
+    if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
+    st.className = "status " + (r.ok ? "ok" : "err");
+    st.textContent = "SMTP: " + r.smtp + (r.imap ? " | IMAP: " + r.imap : "");
+  } finally { b.disabled = false; }
+}
+
+let totpMode = "";   // "" | "enable" | "disable"
+let backupWarn = "";  // gesetzt, wenn der Login per Backup-Code lief
+async function totpLoad(){
+  let r;
+  try { r = await api("/api/totpstate"); } catch (e) { return; }
+  if (r.error) return;
+  const st = document.getElementById("totpState");
+  const on = !!r.enabled;
+  st.textContent = on
+    ? t("totp_state_on") + " " + tf("totp_backup_left", {n: r.backup_left})
+    : t("totp_state_off");
+  document.getElementById("totpOn").classList.toggle("hidden", on);
+  document.getElementById("totpOff").classList.toggle("hidden", !on);
+  const cb = document.getElementById("totpCodesBox");
+  if (cb) cb.classList.add("hidden");
+}
+async function totpStart(){
+  const st = document.getElementById("totpStatus");
+  const r = await api("/api/totpstart", {});
+  if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
+  totpMode = "enable";
+  document.getElementById("totpQr").innerHTML = r.qr || "";
+  document.getElementById("totpSecret").textContent = r.secret;
+  document.getElementById("totpHint").textContent = t("totp_hint_on");
+  document.getElementById("lblTotpCode").textContent = t("totp_code");
+  document.getElementById("totpGo").textContent = t("totp_go_on");
+  document.getElementById("totpCode").value = "";
+  st.className = "status"; st.textContent = "";
+  document.getElementById("totpBox").classList.remove("hidden");
+}
+function totpAskOff(){
+  totpMode = "disable";
+  document.getElementById("totpQr").innerHTML = "";
+  document.getElementById("totpSecret").textContent = "";
+  document.getElementById("totpHint").textContent = t("totp_hint_off");
+  document.getElementById("lblTotpCode").textContent = t("totp_code");
+  document.getElementById("totpGo").textContent = t("totp_go_off");
+  document.getElementById("totpCode").value = "";
+  const st = document.getElementById("totpStatus");
+  st.className = "status"; st.textContent = "";
+  document.getElementById("totpBox").classList.remove("hidden");
+}
+async function totpGoFn(){
+  const st = document.getElementById("totpStatus");
+  const b = document.getElementById("totpGo");
+  if (b.disabled) return;
+  b.disabled = true;
+  try {
+    const r = await api("/api/totpverify",
+      {code: document.getElementById("totpCode").value.trim(),
+       mode: totpMode === "disable" ? "disable" : "enable"});
+    if (r.error){ st.className = "status err"; st.textContent = t("totp_bad"); return; }
+    st.className = "status ok";
+    st.textContent = r.enabled ? t("totp_done") : t("totp_offdone");
+    document.getElementById("totpBox").classList.add("hidden");
+    await totpLoad();
+    if (r.enabled && (r.backup_codes || []).length){
+      document.getElementById("totpCodes").textContent =
+        (r.backup_codes || []).join("\n");
+      document.getElementById("totpBackupHint").textContent = t("totp_backup_hint");
+      document.getElementById("totpCodesBox").classList.remove("hidden");
+    }
+  } finally { b.disabled = false; }
+}
+
+const PERM_AREAS = ["services", "mail", "updates", "accounts", "log"];
+function permBoxesHtml(prefix, perms){
+  return PERM_AREAS.map(p =>
+    '<div class="check"><input type="checkbox" id="' + prefix + p + '"' +
+    (perms && perms[p] ? " checked" : "") + '><label style="margin:0" for="' + prefix + p + '">' +
+    t("perm_" + p) + "</label></div>").join("");
+}
+function readPerms(prefix){
+  const out = {};
+  PERM_AREAS.forEach(p => {
+    const el = document.getElementById(prefix + p);
+    out[p] = el ? el.checked : false;
+  });
+  return out;
+}
+function acctPre(email){ return "pa_" + String(email).replace(/[^a-z0-9]/gi, "") + "_"; }
+let delArm = null;
+async function loadAccountList(){
+  const admin = document.getElementById("acctAdmin");
+  const out = document.getElementById("acctList");
+  if (!perm("accounts")){ admin.classList.add("hidden"); out.textContent = ""; out.innerHTML = ""; return; }
+  admin.classList.remove("hidden");
+  const r = await api("/api/accounts");
+  if (r.error){ out.className = "status err"; out.textContent = r.error; return; }
+  let html = "";
+  (r.accounts || []).forEach(a => {
+    const pre = acctPre(a.email);
+    html += '<div class="hint" style="margin-top:8px"><b>' + esc(a.email) + "</b> " +
+      (a.totp ? '<span class="tag">' + t("acct_2fa") + "</span> " : "") +
+      (a.self ? '<span class="tag">' + t("acct_you") + "</span>" : "") +
+      '<div class="permrow" style="margin-top:6px">' + permBoxesHtml(pre, a.perms) + "</div>";
+    if (!a.self){
+      html += '<div style="margin-top:6px"><button class="sec" style="margin:0" onclick="acctSavePerms(\'' +
+        esc(a.email) + '\')">' + t("acct_save") + "</button> " +
+        '<button class="sec" style="margin:0" onclick="acctDel(\'' + esc(a.email) + '\')">' +
+        t("acct_del") + "</button></div>";
+    }
+    html += "</div>";
+  });
+  out.className = "status";
+  out.innerHTML = html;
+  (r.accounts || []).forEach(a => {
+    if (a.self) PERM_AREAS.forEach(p => {
+      const el = document.getElementById(acctPre(a.email) + p);
+      if (el) el.disabled = true;
+    });
+  });
+}
+window.acctSavePerms = async email => {
+  const st = document.getElementById("acctStatus");
+  const r = await api("/api/accountmod", {email: email, perms: readPerms(acctPre(email))});
+  if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
+  st.className = "status ok"; st.textContent = t("acct_saved");
+  loadAccountList();
 };
+window.acctDel = async email => {
+  const st = document.getElementById("acctStatus");
+  if (delArm !== email){
+    delArm = email;
+    st.className = "status warn";
+    st.textContent = email + ": " + t("acct_del_confirm");
+    setTimeout(() => { delArm = null; }, 5000);
+    return;
+  }
+  delArm = null;
+  const r = await api("/api/accountdel", {email: email});
+  if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
+  st.className = "status ok"; st.textContent = t("acct_deleted");
+  loadAccountList();
+};
+async function createAccount(){
+  const st = document.getElementById("acctStatus");
+  const b = document.getElementById("acctCreate");
+  if (b.disabled) return;
+  b.disabled = true;
+  try {
+    const r = await api("/api/accounts", {
+      email: document.getElementById("newEmail").value.trim(),
+      password: document.getElementById("newPass").value,
+      perms: readPerms("pb_")});
+    if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
+    st.className = "status ok"; st.textContent = t("acct_created");
+    document.getElementById("newEmail").value = "";
+    document.getElementById("newPass").value = "";
+    loadAccountList();
+  } finally { b.disabled = false; }
+}
+async function saveSelf(){
+  const st = document.getElementById("selfStatus");
+  const b = document.getElementById("selfSave");
+  if (b.disabled) return;
+  b.disabled = true;
+  try {
+    const r = await api("/api/accountself", {
+      email: document.getElementById("selfEmail").value.trim(),
+      old: document.getElementById("selfOld").value,
+      new: document.getElementById("selfNew").value});
+    if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
+    st.className = "status ok"; st.textContent = t("acct_saved");
+    document.getElementById("selfOld").value = "";
+    document.getElementById("selfNew").value = "";
+    if (r.email && r.email !== ((data.state || {}).email || "")){
+      await refreshState();
+      render();
+      showSetPage("accounts");
+      document.getElementById("selfEmail").value = r.email;
+    }
+  } finally { b.disabled = false; }
+}
+function updNavVis(){
+  document.getElementById("navMail").classList.toggle("hidden", !perm("mail"));
+  document.getElementById("navUpdates").classList.toggle("hidden", !perm("updates"));
+}
+
+function showSetPage(p){
+  document.getElementById("pageGeneral").classList.toggle("hidden", p !== "general");
+  document.getElementById("pageUpdates").classList.toggle("hidden", p !== "updates");
+  document.getElementById("pageMail").classList.toggle("hidden", p !== "mail");
+  document.getElementById("pageAccounts").classList.toggle("hidden", p !== "accounts");
+  document.getElementById("navGeneral").classList.toggle("on", p === "general");
+  document.getElementById("navUpdates").classList.toggle("on", p === "updates");
+  document.getElementById("navMail").classList.toggle("on", p === "mail");
+  document.getElementById("navAccounts").classList.toggle("on", p === "accounts");
+  if (p === "mail" && data.logged) loadMail(false);
+  if (p === "accounts"){
+    totpLoad();
+    document.getElementById("selfEmail").value = (data.state || {}).email || "";
+    document.getElementById("permBoxes").innerHTML = permBoxesHtml("pb_", {});
+    loadAccountList();
+  }
+}
+document.getElementById("settingsBtn").onclick = function(){
+  const card = document.getElementById("settingsCard");
+  const open = !card.classList.toggle("hidden");
+  if (open) showSetPage("general");
+};
+document.getElementById("setBack").onclick = function(){
+  document.getElementById("settingsCard").classList.add("hidden");
+};
+document.getElementById("navGeneral").onclick = () => showSetPage("general");
+document.getElementById("navUpdates").onclick = () => showSetPage("updates");
+document.getElementById("navMail").onclick = () => showSetPage("mail");
+document.getElementById("navAccounts").onclick = () => showSetPage("accounts");
+document.getElementById("selfSave").onclick = saveSelf;
+document.getElementById("acctCreate").onclick = createAccount;
+document.getElementById("mailSave").onclick = saveMail;
+document.getElementById("mailTest").onclick = testMail;
+document.getElementById("totpOn").onclick = totpStart;
+document.getElementById("totpOff").onclick = totpAskOff;
+document.getElementById("totpGo").onclick = totpGoFn;
 document.getElementById("selLang").onchange = function(){
   localStorage.setItem("pl_lang", this.value); LANG = this.value;
   applyI18n();
@@ -1787,8 +3315,14 @@ function showLogin(errMsg){
   '<input type="text" id="lemail" autocomplete="username">' +
   '<label>' + t("password") + '</label>' +
   '<input type="password" id="lpass" autocomplete="current-password">' +
+  (data.totp ? '<label>' + t("totp_login_label") + '</label>' +
+   '<input type="text" id="ltotp" autocomplete="one-time-code" maxlength="12">' +
+   '<div class="hint" style="margin-top:4px">' + t("totp_login_hint") + '</div>' : '') +
   '<button type="submit" id="go">' + t("login_btn") + '</button>' +
-  '<div class="hint">' + t("login_hint") + '</form></div>';
+  '<div class="hint">' + t("login_hint") + '</form>' +
+  '<div class="hint" style="margin-top:14px"><button class="sec" id="pwForgot" style="margin:0">' +
+  t("pw_forgot") + '</button></div></div>';
+  document.getElementById("pwForgot").onclick = () => showPwReset("");
   document.getElementById("lform").onsubmit = async function(ev){
     ev.preventDefault();
     const b = document.getElementById("go");
@@ -1799,15 +3333,56 @@ function showLogin(errMsg){
         method: "POST",
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({email: document.getElementById("lemail").value.trim(),
-                              password: document.getElementById("lpass").value})
+                              password: document.getElementById("lpass").value,
+                              totp: (document.getElementById("ltotp") || {}).value || ""})
       });
-      if (res.status === 200) { data.logged = true; init(); }
+      if (res.status === 200) {
+        const j = await res.json();
+        if (j.backup_used) backupWarn = tf("backup_warn", {n: j.backup_left});
+        data.logged = true; init();
+      }
       else if (res.status === 429) { showLogin((await res.json()).error); }
       else { showLogin(t("login_wrong")); }
     } catch (e) { b.disabled = false; }
     return false;
   };
   document.getElementById("lemail").focus();
+}
+
+function showPwReset(errMsg){
+  app.innerHTML =
+  '<div class="card"><h2>' + t("pw_reset_title") + '</h2>' +
+  (errMsg ? '<div class="status err">' + esc(errMsg) + '</div>' : '') +
+  '<form id="rform">' +
+  '<label>' + t("email") + '</label>' +
+  '<input type="text" id="remail" autocomplete="username">' +
+  '<button type="submit" id="rgo">' + t("pw_reset_btn") + '</button>' +
+  '</form>' +
+  '<div id="rout" class="status"></div>' +
+  '<div class="hint">' + t("pw_reset_hint") + '</div>' +
+  '<div class="hint" style="margin-top:14px"><button class="sec" id="rback" style="margin:0">' +
+  t("pw_back") + '</button></div></div>';
+  document.getElementById("rform").onsubmit = async function(ev){
+    ev.preventDefault();
+    const b = document.getElementById("rgo");
+    if (b.disabled) return false;
+    b.disabled = true;
+    const out = document.getElementById("rout");
+    out.className = "status"; out.textContent = t("pw_sending");
+    try {
+      const res = await fetch("/api/pwreset-request", {method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({email: document.getElementById("remail").value.trim()})});
+      const j = await res.json();
+      if (res.status === 429){ out.className = "status err"; out.textContent = j.error; return false; }
+      out.className = "status ok";
+      out.textContent = t("pw_reset_sent");
+    } catch (e) { out.className = "status err"; out.textContent = String(e); }
+    finally { b.disabled = false; }
+    return false;
+  };
+  document.getElementById("rback").onclick = () => showLogin("");
+  document.getElementById("remail").focus();
 }
 
 function showCreateAccount(errMsg){
@@ -1847,6 +3422,8 @@ function showCreateAccount(errMsg){
 async function logout(){
   await fetch("/api/logout", {method: "POST"});
   data.logged = false;
+  document.getElementById("logoutBtn").classList.add("hidden");
+  document.getElementById("settingsCard").classList.add("hidden");
   showLogin("");
 }
 
@@ -1857,9 +3434,13 @@ function stepNav(n){
    '</div>';
 }
 
+function perm(p){ return ((data.state || {}).perms || {})[p] !== false; }
+
 function render(){
-  app.innerHTML =
-  '<div class="card"><h2>1 &#183; ' + t("steps")[0] + '</h2>' +
+  const bw = backupWarn; backupWarn = "";   // einmalig anzeigen
+  const svc =
+  '<div class="card">' + (bw ? '<div class="status warn">' + esc(bw) + '</div>' : '') +
+  '<h2>1 &#183; ' + t("steps")[0] + '</h2>' +
    '<button class="sec" id="scan">' + t("scan_btn") + '</button>' +
    '<div id="scanout" class="status"></div><hr>' +
    '<h3>' + t("pp") + '</h3>' +
@@ -1921,34 +3502,48 @@ function render(){
    '<hr><button class="sec" id="finish">' + t("finish_btn") + '</button>' +
    ' <button class="sec" id="logoutBtn">' + t("logout") + '</button>' +
    '<div class="hint">' + t("finish_msg") + '</div>' +
-  '</div>' +
+  '</div>';
+  const logCard =
   '<div class="card"><h2>' + t("log_title") + '</h2>' +
    '<button class="sec" id="logBtn">' + t("log_btn") + '</button>' +
    ' <button class="sec hidden" id="logRefresh" style="margin-top:10px">' + t("log_refresh") + '</button>' +
    '<div id="logOut" class="status"></div>' +
-  '</div>' +
-  stepNav(3);
+  '</div>';
+  app.innerHTML =
+   (perm("services") ? svc
+    : '<div class="card"><h2>' + t("no_perm_svc") + '</h2>' +
+      '<div class="hint">' + t("no_perm_svc_hint") + '</div>' +
+      '<button class="sec" id="logoutNoSvc">' + t("logout") + '</button></div>') +
+   (perm("log") ? logCard : "") +
+   (perm("services") ? stepNav(3) : "");
 
-  document.getElementById("scan").onclick = scanNet;
-  document.getElementById("ppTest").onclick = testPp;
-  document.getElementById("ebkTest").onclick = testEbk;
-  document.getElementById("catLoad").onclick = loadCorrespondents;
-  document.getElementById("wgen").onclick = genTok;
-  document.getElementById("save").onclick = save;
-  document.getElementById("ctest").onclick = ctest;
-  document.getElementById("reveal").onclick = reveal;
-  document.getElementById("finish").onclick = finish;
-  document.getElementById("logoutBtn").onclick = logout;
-  document.getElementById("logBtn").onclick = loadLog;
-  document.getElementById("logRefresh").onclick = loadLog;
-  if (data.state && data.state.configured) {
+  if (perm("services")){
+    document.getElementById("scan").onclick = scanNet;
+    document.getElementById("ppTest").onclick = testPp;
+    document.getElementById("ebkTest").onclick = testEbk;
+    document.getElementById("catLoad").onclick = loadCorrespondents;
+    document.getElementById("wgen").onclick = genTok;
+    document.getElementById("save").onclick = save;
+    document.getElementById("ctest").onclick = ctest;
+    document.getElementById("reveal").onclick = reveal;
+    document.getElementById("finish").onclick = finish;
+    document.getElementById("logoutBtn").onclick = logout;
+  } else {
+    document.getElementById("logoutNoSvc").onclick = logout;
+  }
+  if (perm("log")){
+    document.getElementById("logBtn").onclick = loadLog;
+    document.getElementById("logRefresh").onclick = loadLog;
+  }
+  if (perm("services") && data.state && data.state.configured) {
     document.getElementById("wf").classList.remove("hidden");
     setWfUrl(data.state.webhook_url || "");
   }
-  if (data.pp.url) document.getElementById("ppUrl").value = data.pp.url;
-  if (data.ebk.url) document.getElementById("ebkUrl").value = data.ebk.url;
-  if (data.state && data.state.token_expiry && data.state.token_expiry.days_left !== undefined) {
-    document.getElementById("tokExp").value = data.state.token_expiry.days_left;
+  if (perm("services") && data.pp.url) document.getElementById("ppUrl").value = data.pp.url;
+  if (perm("services") && data.ebk.url) document.getElementById("ebkUrl").value = data.ebk.url;
+  const teEl = document.getElementById("tokExp");
+  if (teEl && data.state && data.state.token_expiry && data.state.token_expiry.days_left !== undefined) {
+    teEl.value = data.state.token_expiry.days_left;
   }
   renderExpiry();
   updateSummary();
@@ -1956,6 +3551,7 @@ function render(){
     .forEach(id => { const el = document.getElementById(id); if (el) el.onchange = updateSummary; });
   const te = document.getElementById("tokExp");
   if (te) te.oninput = renderExpiry;
+  updNavVis();
 }
 
 function expiryDateFromDays(days){
@@ -2119,17 +3715,23 @@ function renderCatRows(){
   const out = document.getElementById("catRows");
   if (!out || !data.correspondents) return;
   data.catAssign = {};
-  let html = '<table class="log"><tr><th>' + t("cat_col_corr") + '</th><th>' + t("cat_col_cat") + '</th></tr>';
+  data.acctAssign = {};
+  let html = '<table class="log"><tr><th>' + t("cat_col_corr") + '</th><th>' + t("cat_col_cat") + '</th><th>' + t("acc_col") + '</th></tr>';
   data.correspondents.forEach((c, i) => {
     const ranked = suggestRanked(c.name);
     let sel = ranked[0] || "";
+    let acsel = "";
     for (const rule of data.savedCatMap || []){
       if ((rule.match || []).some(m => c.name.toLowerCase().includes(String(m).toLowerCase()))){
         const cat = (data.categories || []).find(x => x.bare === rule.category);
-        if (cat){ sel = String(cat.id); if (!ranked.includes(sel)) ranked.unshift(sel); break; }
+        if (cat){ sel = String(cat.id); if (!ranked.includes(sel)) ranked.unshift(sel);
+          acsel = String(rule.account_id || "");
+          if (acsel && !(data.accounts || []).some(a => String(a.id) === acsel)) acsel = "";
+          break; }
       }
     }
     data.catAssign[c.name] = sel;
+    data.acctAssign[c.name] = acsel;
     const byId = id => (data.categories || []).find(x => String(x.id) === String(id));
     const sugg = ranked.map(byId).filter(Boolean);
     const suggIds = sugg.map(x => String(x.id));
@@ -2138,11 +3740,19 @@ function renderCatRows(){
       "<option value='" + esc(String(x.id)) + "'"
       + (String(x.id) === String(sel) ? " selected" : "")
       + ">" + esc(x.name) + "</option>";
+    const optAcc = a =>
+      "<option value='" + esc(String(a.id)) + "'"
+      + (String(a.id) === String(acsel) ? " selected" : "")
+      + ">" + esc(a.name) + "</option>";
     html += '<tr><td>' + esc(c.name) + '</td><td>' +
       '<select class="catSel" data-idx="' + i + '">' +
       "<option value=''>" + esc(t("cat_std")) + "</option>" +
       (sugg.length ? "<optgroup label='" + esc(t("cat_sugg")) + "'>" + sugg.map(opt).join("") + "</optgroup>" : "") +
       "<optgroup label='" + esc(t("cat_all")) + "'>" + rest.map(opt).join("") + "</optgroup>" +
+      '</select></td><td>' +
+      '<select class="accSel" data-idx="' + i + '">' +
+      "<option value=''>" + esc(t("acc_std")) + "</option>" +
+      (data.accounts || []).map(optAcc).join("") +
       '</select></td></tr>';
   });
   html += '</table>';
@@ -2154,11 +3764,17 @@ function renderCatRows(){
       updateSummary();
     };
   });
+  out.querySelectorAll("select.accSel").forEach(s => {
+    s.onchange = function(){
+      data.acctAssign[data.correspondents[+this.dataset.idx].name] = this.value;
+      updateSummary();
+    };
+  });
   updateSummary();
 }
 
 function buildCatMap(){
-  // Kategorie-Zuordnung aus der Tabelle; solange keine Absender
+  // Kategorie-/Konto-Zuordnung aus der Tabelle; solange keine Absender
   // geladen sind, bleibt die gespeicherte CATEGORY_MAP unveraendert.
   if (!data.correspondents){
     return (data.savedCatMap && data.savedCatMap.length)
@@ -2169,7 +3785,12 @@ function buildCatMap(){
     const id = data.catAssign[corr.name];
     if (!id) continue;
     const cat = (data.categories || []).find(x => String(x.id) === String(id));
-    if (cat) rules.push({category: cat.bare, match: [corr.name]});
+    if (cat){
+      const rule = {category: cat.bare, match: [corr.name]};
+      const aid = data.acctAssign[corr.name];
+      if (aid) rule.account_id = aid;
+      rules.push(rule);
+    }
   }
   return JSON.stringify(rules);
 }
@@ -2215,7 +3836,9 @@ function updateSummary(){
     "Dry-Run:       " + (c.dry_run ? "yes" : "no") + "\n" +
     "Token bis:     " + (c.ebk_token_expiry ? c.ebk_token_expiry + " (" + (document.getElementById("tokExp").value || "?") + "d)" : "-") + "\n" +
     "Webhook token: " + (c.webhook_token ? "(set)" :
-      ((data.state || {}).configured ? "(kept)" : "(missing)"));
+      ((data.state || {}).configured ? "(kept)" : "(missing)")) + "\n" +
+    t("sum_acct") + ": " + (data.correspondents
+      ? Object.values(data.acctAssign || {}).filter(Boolean).length : 0);
 }
 
 function setWfUrl(u){
@@ -2317,10 +3940,12 @@ document.getElementById("warnDays").value = warnDays();
 async function init(){
   let mode = {account: true};
   try { mode = await (await fetch("/api/authmode")).json(); } catch (e) {}
+  data.totp = !!mode.totp;
   if (!mode.account) { showCreateAccount(""); return; }
   try {
     data.state = await api("/api/state");
     data.logged = true;
+    document.getElementById("logoutBtn").classList.remove("hidden");
     render();
     prefillForm();
   } catch (e) { showLogin(""); }
@@ -2391,6 +4016,97 @@ init();
 """
 
 
+RESET_PAGE = r"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PaperLedger</title>
+<style>
+ body{font-family:system-ui,"Segoe UI",sans-serif;background:#111418;color:#eee;margin:0}
+ .card{max-width:430px;margin:60px auto;background:#1a1e24;border:1px solid #2a2f36;border-radius:10px;padding:24px}
+ input{width:100%;box-sizing:border-box;padding:9px;margin:6px 0 14px;background:#111418;border:1px solid #2a2f36;border-radius:6px;color:#eee}
+ button{padding:10px 16px;border:0;border-radius:6px;background:#2f6fed;color:#fff;cursor:pointer}
+ .msg{margin-top:14px;padding:10px;border-radius:6px;display:none}
+ .err{background:#3d0f0f;border:1px solid #b91c1c}
+ .ok{background:#0f2d16;border:1px solid #22c55e}
+ a{color:#7aa2f7}
+ .hint{color:#9aa3ad;font-size:.9em;margin-top:14px}
+</style>
+</head>
+<body>
+<div class="card">
+<h2 id="h"></h2>
+<div id="intro" class="hint" style="margin-top:0"></div>
+<form id="f">
+<label id="l1"></label>
+<input type="password" id="p1" autocomplete="new-password">
+<label id="l2"></label>
+<input type="password" id="p2" autocomplete="new-password">
+<button type="submit" id="go"></button>
+</form>
+<div id="out" class="msg"></div>
+</div>
+<script>
+"use strict";
+const T = {
+ en: {h: "New password",
+      intro: "Set a new password for the PaperLedger setup page.",
+      l1: "New password (min. 8 characters)", l2: "Repeat password",
+      go: "Save password",
+      ok: "Password changed. You can log in now.",
+      to_login: "To the login page",
+      err_token: "Invalid or expired reset link."},
+ de: {h: "Neues Passwort",
+      intro: "Lege ein neues Passwort f\u00fcr die PaperLedger-Einrichtungsseite fest.",
+      l1: "Neues Passwort (min. 8 Zeichen)", l2: "Passwort wiederholen",
+      go: "Passwort speichern",
+      ok: "Passwort ge\u00e4ndert. Du kannst dich jetzt anmelden.",
+      to_login: "Zur Anmeldeseite",
+      err_token: "Ung\u00fcltiger oder abgelaufener Reset-Link."}
+};
+const L = (navigator.language || "en").toLowerCase().indexOf("de") === 0 ? "de" : "en";
+const t = k => T[L][k];
+[["h","h"],["intro","intro"],["l1","l1"],["l2","l2"],["go","go"]]
+  .forEach(p => { document.getElementById(p[0]).textContent = t(p[1]); });
+const TOK = __TOKEN__;
+document.getElementById("f").onsubmit = async function(ev){
+  ev.preventDefault();
+  const b = document.getElementById("go");
+  if (b.disabled) return false;
+  b.disabled = true;
+  const out = document.getElementById("out");
+  try {
+    const res = await fetch("/api/pwreset", {method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({token: TOK,
+                            password: document.getElementById("p1").value,
+                            password2: document.getElementById("p2").value})});
+    const j = await res.json();
+    out.style.display = "block";
+    if (res.status === 200) {
+      out.className = "msg ok";
+      out.textContent = t("ok");
+      const a = document.createElement("a");
+      a.href = "/";
+      a.textContent = t("to_login");
+      out.appendChild(document.createElement("br"));
+      out.appendChild(a);
+    } else {
+      out.className = "msg err";
+      out.textContent = j.error || t("err_token");
+      b.disabled = false;
+    }
+  } catch (e) { b.disabled = false; out.style.display = "block";
+               out.className = "msg err"; out.textContent = String(e); }
+  return false;
+};
+</script>
+</body>
+</html>
+"""
+
+
 # ---------------------------------------------------------------------------
 # HTTP server
 # ---------------------------------------------------------------------------
@@ -2417,8 +4133,17 @@ class Handler(BaseHTTPRequestHandler):
         return ""
 
     def _authed(self):
+        """Liefert die Account-E-Mail der Session (oder None)."""
         tok = self._session_token()
-        return bool(tok) and session_valid(tok)
+        return session_valid(tok) if tok else None
+
+    def _session_account(self):
+        email = self._authed()
+        return find_account(email) if email else None
+
+    def _perm(self, area):
+        a = self._session_account()
+        return bool(a and (a.get("perms") or {}).get(area))
 
     def _body(self):
         try:
@@ -2435,10 +4160,24 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif self.path.startswith("/reset"):
+            # public: password reset page. The token is embedded as a
+            # JSON string - json.dumps() defuses any injected characters.
+            token = urllib.parse.parse_qs(
+                urllib.parse.urlsplit(self.path).query).get("token", [""])[0]
+            body = RESET_PAGE.replace("__TOKEN__", json.dumps(token)).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
         elif self.path == "/api/authmode":
             # public: tells the page whether to show the first-run account
-            # creation or the login form
-            self._json(200, {"account": load_auth() is not None})
+            # creation or the login form (and whether ANY account uses 2FA)
+            accts = load_accounts()
+            self._json(200, {"account": bool(accts),
+                             "totp": any(a.get("totp_secret") for a in accts)})
         elif self.path == "/api/updatestatus":
             # public BY DESIGN: during an update the setup server restarts,
             # which discards every login session - the page must still be
@@ -2449,9 +4188,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self._authed():
                 self._json(401, {"error": "not logged in"})
                 return
+            me = self._session_account() or {}
             configured = os.path.exists(ENV_PATH)
             config = None
-            if configured:
+            if configured and (me.get("perms") or {}).get("services"):
                 # Non-secret values for re-filling the form after a page
                 # reload. Tokens deliberately NOT included.
                 config = {
@@ -2473,16 +4213,49 @@ class Handler(BaseHTTPRequestHandler):
                                         if configured else None,
                              "token_expiry": token_expiry_info(),
                              "config": config,
+                             "email": me.get("email", ""),
+                             "perms": me.get("perms") or {},
                              "webhook_url": "http://%s:%d/webhook/paperless"
                                             % (container_ip(), BRIDGE_PORT)})
+        elif self.path == "/api/mailconfig":
+            if not self._authed():
+                self._json(401, {"error": "not logged in"})
+                return
+            if not self._perm("mail"):
+                self._json(403, {"error": "no permission for the mail account"})
+                return
+            self._json(200, do_mailconfig_get())
+        elif self.path == "/api/totpstate":
+            if not self._authed():
+                self._json(401, {"error": "not logged in"})
+                return
+            a = self._session_account()
+            self._json(200, {"enabled": bool(a and a.get("totp_secret")),
+                             "backup_left": len((a or {}).get("backup_codes") or [])})
+        elif self.path == "/api/accounts":
+            # Accountverwaltung: Liste (nur mit dem Recht 'accounts')
+            if not self._authed():
+                self._json(401, {"error": "not logged in"})
+                return
+            if not self._perm("accounts"):
+                self._json(403, {"error": "no permission for the account management"})
+                return
+            me = self._session_account() or {}
+            self._json(200, {"accounts": [
+                {"email": a.get("email", ""),
+                 "perms": a.get("perms") or {},
+                 "totp": bool(a.get("totp_secret")),
+                 "self": a.get("email") == me.get("email")}
+                for a in load_accounts()]})
         else:
             self._json(404, {"error": "not found"})
 
     def do_POST(self):
         if self.path == "/api/firstuser":
             # first run: create the login account; only possible while no
-            # account exists (fail-closed afterwards)
-            if load_auth() is not None:
+            # account exists (fail-closed afterwards). The first account
+            # gets ALL permissions.
+            if load_accounts():
                 self._json(409, {"error": "An account already exists."})
                 return
             payload = self._body()
@@ -2498,8 +4271,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": "Passwords do not match."})
                 return
             write_auth(email, password)
-            LOG("Setup login account created (first run)")
-            tok = create_session()
+            LOG("Setup login account created (first run): %s" % email)
+            tok = create_session(email)
             body = json.dumps({"ok": True}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -2520,10 +4293,14 @@ class Handler(BaseHTTPRequestHandler):
                                           "Try again in %d seconds." % left})
                 return
             payload = self._body()
-            if check_login(payload.get("email", ""), payload.get("password", "")):
+            acct, backup_used = check_login(payload.get("email", ""),
+                                            payload.get("password", ""),
+                                            payload.get("totp", ""))
+            if acct:
                 fail_reset(ip)
-                tok = create_session()
-                body = json.dumps({"ok": True}).encode("utf-8")
+                tok = create_session(acct["email"])
+                body = json.dumps({"ok": True, "backup_used": backup_used,
+                                   "backup_left": len(acct.get("backup_codes") or [])}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
@@ -2552,27 +4329,109 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if self.path == "/api/pwreset-request":
+            # public BY DESIGN (the login is lost, after all): asks for a
+            # reset link by mail. Throttled per IP; the answer is always
+            # ok so the endpoint cannot be used to enumerate accounts.
+            ip = self.client_address[0]
+            if reset_throttled(ip):
+                self._json(429, {"error": "Too many reset requests. Try again later."})
+                return
+            payload = self._body()
+            email = norm_email(payload.get("email", ""))
+            a = find_account(email)
+            if a and hmac.compare_digest(email, a["email"]):
+                cfg = mail_config()
+                if cfg["smtp_host"]:
+                    tok = pwreset_token_create(email)
+                    scheme = "https" if TLS_ON else "http"
+                    link = "%s://%s:%d/reset?token=%s" % (
+                        scheme, container_ip(), RESOLVED_PORT or SETUP_PORT, tok)
+                    body = ("Hello,\n\n"
+                            "a new password was requested for the PaperLedger "
+                            "setup page.\n"
+                            "Open the following link within 30 minutes to set it:\n\n"
+                            "%s\n\n"
+                            "The request came from IP address %s.\n"
+                            "If you did not request this, you can ignore this mail.\n"
+                            % (link, ip))
+                    try:
+                        smtp_send(cfg, email, "PaperLedger: password reset", body)
+                        LOG("Password reset mail sent to the stored login address")
+                    except Exception as exc:
+                        LOG("Password reset mail could not be sent: %s" % exc)
+            self._json(200, {"ok": True})
+            return
+        if self.path == "/api/pwreset":
+            # public: set a new password with a valid single-use token
+            payload = self._body()
+            rec = pwreset_token_pop(payload.get("token", ""))
+            if not rec:
+                self._json(400, {"error": "Invalid or expired reset link."})
+                return
+            password = payload.get("password", "")
+            if len(password) < 8:
+                self._json(400, {"error": "Password too short (min. 8 characters)."})
+                return
+            if password != payload.get("password2", ""):
+                self._json(400, {"error": "Passwords do not match."})
+                return
+            write_auth(rec[0], password)
+            with SESSIONS_LOCK:
+                SESSIONS.clear()
+            LOG("Password reset completed - all sessions invalidated")
+            self._json(200, {"ok": True})
+            return
         if not self._authed():
             self._json(401, {"error": "not logged in"})
             return
         payload = self._body()
         if self.path == "/api/scan":
+            if not self._perm("services"):
+                self._json(403, {"error": "no permission for the service configuration"})
+                return
             subnet = payload.get("subnet") or (container_ip().rsplit(".", 1)[0] + ".0/24")
             self._json(200, do_scan(subnet))
         elif self.path == "/api/check/paperless":
+            if not self._perm("services"):
+                self._json(403, {"error": "no permission for the service configuration"})
+                return
             self._json(200, do_check_paperless(payload.get("url", ""), payload.get("token", "")))
         elif self.path == "/api/correspondents":
+            if not self._perm("services"):
+                self._json(403, {"error": "no permission for the service configuration"})
+                return
             self._json(200, do_correspondents(payload.get("url", ""), payload.get("token", "")))
         elif self.path == "/api/check/ebk":
+            if not self._perm("services"):
+                self._json(403, {"error": "no permission for the service configuration"})
+                return
             self._json(200, do_check_ebk(payload.get("url", ""), payload.get("token", "")))
         elif self.path == "/api/save":
+            if not self._perm("services"):
+                self._json(403, {"error": "no permission for the service configuration"})
+                return
             self._json(200, do_save(payload))
         elif self.path == "/api/test":
+            if not self._perm("services"):
+                self._json(403, {"error": "no permission for the service configuration"})
+                return
             self._json(200, do_test(bool(payload.get("keep"))))
         elif self.path == "/api/reveal":
+            if not self._perm("services"):
+                self._json(403, {"error": "no permission for the service configuration"})
+                return
             self._json(200, {"token": env_read("WEBHOOK_TOKEN")})
+        elif self.path == "/api/finish":
+            if not self._perm("services"):
+                self._json(403, {"error": "no permission for the service configuration"})
+                return
+            self._json(200, do_finish())
         elif self.path == "/api/channel":
             # Update-Kanal (main/nightly) ohne komplettes Speichern aendern
+            if not self._perm("updates"):
+                self._json(403, {"error": "no permission for updates"})
+                return
             ch = payload.get("channel", "")
             if ch not in ("main", "nightly"):
                 self._json(400, {"error": "channel must be 'main' or 'nightly'"})
@@ -2585,13 +4444,22 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(500, {"error": "could not write the .env"})
         elif self.path == "/api/updatecheck":
             # lang waehlt die Changelog-Sprache (CHANGELOG_DE.md / CHANGELOG.md)
+            if not self._perm("updates"):
+                self._json(403, {"error": "no permission for updates"})
+                return
             self._json(200, do_updatecheck(payload.get("lang", "en")))
         elif self.path == "/api/updatestart":
             # Update als transiente Unit starten (siehe do_updatestart)
+            if not self._perm("updates"):
+                self._json(403, {"error": "no permission for updates"})
+                return
             self._json(200, do_updatestart(bool(payload.get("nightly"))))
         elif self.path == "/api/switchmain":
             # Kanal auf Main stellen und EINMALIG ein Downgrade freigeben;
             # der update-Befehl entfernt die Freigabe nach dem Lauf selbst.
+            if not self._perm("updates"):
+                self._json(403, {"error": "no permission for updates"})
+                return
             if not os.path.exists(ENV_PATH):
                 self._json(409, {"error": "not configured yet"})
             elif env_update("UPDATE_CHANNEL", "main") and \
@@ -2600,9 +4468,187 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, {"ok": True})
             else:
                 self._json(500, {"error": "could not write the .env"})
-        elif self.path == "/api/finish":
-            self._json(200, do_finish())
+        elif self.path == "/api/mailconfig":
+            if not self._perm("mail"):
+                self._json(403, {"error": "no permission for the mail account"})
+                return
+            self._json(200, do_mailconfig_post(payload))
+        elif self.path == "/api/mailtest":
+            if not self._perm("mail"):
+                self._json(403, {"error": "no permission for the mail account"})
+                return
+            self._json(200, do_mailtest((self._session_account() or {}).get("email", "")))
+        elif self.path == "/api/totpstart":
+            # generate a secret that is NOT yet active; it becomes active
+            # only after a successful /api/totpverify. Bound to the session.
+            a = self._session_account()
+            if not a:
+                self._json(401, {"error": "not logged in"})
+                return
+            if a.get("totp_secret"):
+                self._json(409, {"error": "2FA is already enabled"})
+                return
+            secret = totp_generate_secret()
+            tok = self._session_token()
+            with TOTP_PENDING_LOCK:
+                now = time.time()
+                for k in [k for k, v in TOTP_PENDING.items() if v[1] < now]:
+                    del TOTP_PENDING[k]
+                TOTP_PENDING[tok] = [secret, now + TOTP_PENDING_TTL]
+            uri = totp_uri(secret, a["email"])
+            self._json(200, {"secret": secret, "uri": uri, "qr": qr_svg(uri)})
+        elif self.path == "/api/totpverify":
+            # activate 2FA (pending start) or - with mode="disable" -
+            # disable it; both need a valid current code.
+            a = self._session_account()
+            if not a:
+                self._json(401, {"error": "not logged in"})
+                return
+            code = str(payload.get("code", "")).strip()
+            if payload.get("mode") == "disable":
+                if not a.get("totp_secret"):
+                    self._json(409, {"error": "2FA is not enabled"})
+                    return
+                # Authenticator-Code ODER Backup-Code (wird dabei verbraucht)
+                if not totp_ok(a["totp_secret"], code) and not backup_code_use(a, code):
+                    self._json(400, {"error": "code wrong or expired"})
+                    return
+                del a["totp_secret"]
+                a.pop("backup_codes", None)
+                account_save(a)
+                LOG("2FA disabled from the setup page (%s)" % a["email"])
+                self._json(200, {"enabled": False})
+                return
+            tok = self._session_token()
+            with TOTP_PENDING_LOCK:
+                rec = TOTP_PENDING.get(tok)
+            if not rec or rec[1] < time.time():
+                self._json(400, {"error": "no 2FA activation started (or expired)"})
+                return
+            if not totp_ok(rec[0], code):
+                self._json(400, {"error": "code wrong or expired"})
+                return
+            a["totp_secret"] = rec[0]
+            codes = backup_codes_generate()
+            a["backup_codes"] = [backup_code_hash(backup_code_norm(c))
+                                for c in codes]
+            account_save(a)
+            with TOTP_PENDING_LOCK:
+                TOTP_PENDING.pop(tok, None)
+            LOG("2FA enabled for the login account (%s)" % a["email"])
+            self._json(200, {"enabled": True, "backup_codes": codes})
+        elif self.path == "/api/accountself":
+            # Selbstverwaltung: eigenes Passwort und/oder eigene E-Mail
+            # aendern - verlangt das aktuelle Passwort.
+            a = self._session_account()
+            if not a:
+                self._json(401, {"error": "not logged in"})
+                return
+            old = payload.get("old", "")
+            calc = hash_password(old, a["salt"], int(a.get("iterations") or PBKDF2_ITERATIONS))
+            if not hmac.compare_digest(calc, a["hash"]):
+                self._json(400, {"error": "current password is wrong"})
+                return
+            newpass = payload.get("new") or ""
+            newemail = norm_email(payload.get("email") or a["email"])
+            if newpass and len(newpass) < 8:
+                self._json(400, {"error": "New password too short (min. 8 characters)."})
+                return
+            if newemail != a["email"]:
+                if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", newemail):
+                    self._json(400, {"error": "Please enter a valid e-mail address."})
+                    return
+                if find_account(newemail):
+                    self._json(400, {"error": "An account with this e-mail already exists."})
+                    return
+            old_email = a["email"]
+            if newpass:
+                a["salt"] = secrets.token_hex(16)
+                a["hash"] = hash_password(newpass, a["salt"])
+                a["iterations"] = PBKDF2_ITERATIONS
+            if newemail != a["email"]:
+                accounts = [x for x in load_accounts() if x.get("email") != old_email]
+                a["email"] = newemail
+                accounts.append(a)
+                save_accounts(accounts)
+                sessions_rename(old_email, newemail)
+                drop_sessions_of(newemail, keep=self._session_token())
+                LOG("Login e-mail changed from '%s' to '%s'" % (old_email, newemail))
+            else:
+                account_save(a)
+                if newpass:
+                    drop_sessions_of(a["email"], keep=self._session_token())
+                    LOG("Password changed from the setup page (%s)" % a["email"])
+            self._json(200, {"ok": True, "email": a["email"]})
+        elif self.path == "/api/accounts":
+            # Account anlegen (nur mit dem Recht 'accounts')
+            if not self._perm("accounts"):
+                self._json(403, {"error": "no permission for the account management"})
+                return
+            email = norm_email(payload.get("email", ""))
+            password = payload.get("password", "")
+            if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+                self._json(400, {"error": "Please enter a valid e-mail address."})
+                return
+            if len(password) < 8:
+                self._json(400, {"error": "Password too short (min. 8 characters)."})
+                return
+            if find_account(email):
+                self._json(400, {"error": "An account with this e-mail already exists."})
+                return
+            given = payload.get("perms") or {}
+            perms = {p: bool(given.get(p)) for p in PERM_AREAS}
+            salt = secrets.token_hex(16)
+            account_save({"email": email, "salt": salt,
+                          "hash": hash_password(password, salt),
+                          "iterations": PBKDF2_ITERATIONS, "perms": perms})
+            LOG("Account '%s' created from the setup page" % email)
+            self._json(200, {"ok": True})
+        elif self.path == "/api/accountmod":
+            # Rechte eines Accounts aendern (nur mit dem Recht 'accounts')
+            if not self._perm("accounts"):
+                self._json(403, {"error": "no permission for the account management"})
+                return
+            target = find_account(payload.get("email", ""))
+            if not target:
+                self._json(400, {"error": "Unknown account."})
+                return
+            given = payload.get("perms") or {}
+            perms = {p: bool(given.get(p)) for p in PERM_AREAS}
+            me = self._session_account() or {}
+            if target["email"] == me.get("email") and not perms.get("accounts"):
+                self._json(400, {"error": "You cannot revoke your own "
+                                          "account management right."})
+                return
+            target["perms"] = perms
+            account_save(target)
+            LOG("Permissions of '%s' changed from the setup page" % target["email"])
+            self._json(200, {"ok": True})
+        elif self.path == "/api/accountdel":
+            # Account loeschen (nur mit dem Recht 'accounts')
+            if not self._perm("accounts"):
+                self._json(403, {"error": "no permission for the account management"})
+                return
+            target_email = norm_email(payload.get("email", ""))
+            me = self._session_account() or {}
+            if target_email == me.get("email"):
+                self._json(400, {"error": "You cannot delete your own account."})
+                return
+            accounts = load_accounts()
+            if len(accounts) <= 1:
+                self._json(400, {"error": "The last account cannot be deleted."})
+                return
+            if not any(x.get("email") == target_email for x in accounts):
+                self._json(400, {"error": "Unknown account."})
+                return
+            save_accounts([x for x in accounts if x.get("email") != target_email])
+            drop_sessions_of(target_email)
+            LOG("Account '%s' deleted from the setup page" % target_email)
+            self._json(200, {"ok": True})
         elif self.path == "/api/log":
+            if not self._perm("log"):
+                self._json(403, {"error": "no permission for the log"})
+                return
             self._json(200, do_log())
         else:
             self._json(404, {"error": "not found"})
@@ -2611,15 +4657,28 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     if "--set-login" in sys.argv:
         sys.exit(cmd_set_login())
+    if "--reset-login" in sys.argv:
+        sys.exit(cmd_reset_login())
+    if "--disable-2fa" in sys.argv:
+        sys.exit(cmd_disable_2fa())
     global TLS_ON
-    if load_auth() is None:
+    global RESOLVED_PORT
+    RESOLVED_PORT = None
+    if not load_accounts():
         LOG("No login account yet (%s missing)." % AUTH_PATH)
         LOG("The setup page will offer to create the account on first visit.")
-    host = os.environ.get("SETUP_HOST", "0.0.0.0")
-    cert = os.environ.get("SETUP_TLS_CERT") or ""
-    key = os.environ.get("SETUP_TLS_KEY") or ""
+    # Server settings: setup.ini overrides the environment (the installer
+    # writes the env; the ini is the hand-editable single settings file).
+    host = ini_read("server", "listen_host", os.environ.get("SETUP_HOST", "0.0.0.0"))
+    try:
+        port = int(ini_read("server", "listen_port", str(SETUP_PORT)))
+    except ValueError:
+        port = SETUP_PORT
+    RESOLVED_PORT = port
+    cert = ini_read("server", "tls_cert", os.environ.get("SETUP_TLS_CERT", ""))
+    key = ini_read("server", "tls_key", os.environ.get("SETUP_TLS_KEY", ""))
     scheme = "http"
-    httpd = ThreadingHTTPServer((host, SETUP_PORT), Handler)
+    httpd = ThreadingHTTPServer((host, port), Handler)
     if cert and key and os.path.exists(cert) and os.path.exists(key):
         try:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -2630,7 +4689,7 @@ def main():
         except (ssl.SSLError, OSError) as exc:
             LOG("TLS setup failed (%s) - falling back to HTTP." % exc)
     LOG("Setup server listening on %s://%s:%d (login: e-mail + password)"
-        % (scheme, container_ip(), SETUP_PORT))
+        % (scheme, container_ip(), port))
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

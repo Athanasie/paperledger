@@ -6,6 +6,146 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.0.9] - 2026-12-20
+
+### Added
+
+- Pull request template (`.github/PULL_REQUEST_TEMPLATE.md`): what
+  changed and why, linked issue, and a checklist (nightly branch,
+  both changelogs, syntax checks, no secrets, project scope,
+  end-to-end install).
+- README (EN/DE): troubleshooting/FAQ section with the stumbling
+  blocks observed so far - webhook "Send payload as JSON" toggle off
+  (silent 400), Paperless-ngx 3.x placeholder names, bridge vs setup
+  page URL, "Document added" only firing for new documents, the
+  128 KB installer argument limit, slow downloads through DNS
+  filters, the ezBookkeeping API token button (config restart and
+  per-origin PWA cache), sub-category-only bookings (422) and
+  telling test/productive instances apart.
+- README (EN/DE): screenshots section with the setup page (live
+  validation), the options/update section and the activity log (EN)
+  and the per-correspondent category assignment, the Paperless-ngx
+  workflow instructions and the activity log (DE).
+- Activity log: the journal of the transient update unit
+  (paperledger-update) is merged into the bridge service log, so
+  update runs (downloads, health check, "Update complete") show up
+  in the activity log as well - previously only the service
+  restarts caused by an update were visible.
+- Password reset, groundwork (part 1 of 3): settings file
+  `setup.ini` (hand-editable, chmod 600). `[server]`: listen
+  address and TLS certificate of the setup page (empty values keep
+  the installer's settings). `[mail]`: SMTP account for sending
+  (password reset mails later) plus IMAP fields - reserved for the
+  later option to fetch invoices directly from the mailbox,
+  nothing reads them yet. Shared mailbox login with optional
+  per-protocol overrides; the installer stages the file. Console
+  fallback for the password reset: `--reset-login` removes the
+  login account so the setup page offers the account creation
+  again on the next visit (the e-mail address is printed).
+- Password reset, part 2 of 3: the options page has a new "Mail
+  account" section (open/close) - SMTP fields for sending (server,
+  port, encryption, optional per-protocol login) and IMAP fields,
+  reserved for the later option to fetch invoices directly from
+  the mailbox. Shared mailbox login with optional per-protocol
+  overrides, sender address, and a combined test button: a test
+  mail to the login address plus an IMAP login/folder check (if
+  configured). Passwords are never returned to the page; empty
+  password fields keep the stored ones. Saving preserves comments
+  and the [server] section of setup.ini.
+- Password reset, part 3 of 3: "Forgot password?" on the login page
+  sends a reset link by mail (uses the mail account from part 2).
+  Single-use token, valid for 30 minutes, per-IP request throttle;
+  the endpoint always answers ok (no account enumeration). The
+  reset page sets the new password and invalidates every existing
+  session. Without a configured mail account the console fallback
+  stays: --reset-login.
+- Settings page: the options are now a real page with its own
+  navigation ("General" / "Mail account") and a close button - the
+  mail account is a full sub-page now instead of a collapsible
+  section (fields and test button unchanged).
+- Login: optional two-factor authentication (TOTP, RFC 6238,
+  stdlib only). Activate it in the settings ("General" page): the
+  page shows the secret for the authenticator app (Google
+  Authenticator, Aegis, 2FAS, ...) and activates 2FA after a
+  verified code; disabling requires a valid current code. The
+  login form asks for the one-time code while 2FA is active.
+  Console fallback for a lost authenticator: --disable-2fa
+  (removes only the 2FA secret; a password reset keeps 2FA).
+- 2FA activation: the setup page now shows the otpauth URI as a QR
+  code next to the secret - scan it directly into the authenticator
+  app. The QR encoder is part of the project (pure standard library,
+  byte mode, ECC level M, versions 1-10) and was verified
+  module-by-module against a reference implementation; no
+  third-party code ships in the product.
+- Settings page: the update channel, version display and the
+  changelog/update actions moved to their own "Updates" sub-page -
+  "General" now holds appearance, language and 2FA only.
+- Account management: multiple accounts with fine-grained
+  permissions. New "Account" sub-page in the settings: change your
+  own e-mail and/or password (requires the current password; an
+  e-mail change moves the existing sessions along), and with the
+  'Accounts' permission: create accounts, edit the five permissions
+  per account (services, mail, updates, accounts, log) and delete
+  accounts (never your own, never the last one). Every endpoint
+  enforces the permissions (403); the page hides the areas an
+  account has no right for. setup.auth now stores an account list -
+  the old single-account format is migrated with all permissions.
+  --reset-login removes all accounts; --disable-2fa picks the
+  account via SETUP_EMAIL (or the single account with 2FA).
+- Bookings: the booking time is now taken from the invoice (a
+  time on the date line, ISO timestamps) - previously every
+  booking landed at 00:00. Documents without a time fall back to
+  the Paperless ingestion timestamp (created/added, converted to
+  the configured timezone); dry-run and results include the time.
+- Bookings: account per correspondent. The correspondent table
+  on the setup page has a third column for an ezBookkeeping
+  account per correspondent; correspondents without a selection
+  are booked to the default account (EBK_ACCOUNT_ID). The
+  CATEGORY_MAP entries carry an optional "account_id"; dry-run
+  and result messages include the account used.
+- Settings page, restructured: the sub-pages are now "General" -
+  "Account" - "Mail" - "Updates" (in this order) with the buttons
+  in one row. Two-factor authentication (2FA) moved from "General"
+  to the "Account" sub-page (it belongs to the login account, not
+  to the page appearance). The navigation labels are shorter
+  ("Account", "Mail"), and the permission checkboxes (account
+  management) are laid out compactly in one line instead of the
+  previous wide three-column grid.
+- 2FA backup codes: activating two-factor authentication now
+  generates 10 one-time backup codes (format XXXXX-XXXXX, shown
+  exactly once, stored only as SHA-256 hashes). A backup code can
+  be entered in place of the authenticator code at login and also
+  disables 2FA (single use each) - so a lost phone neither locks
+  you out nor requires the console. The login field accepts both,
+  the 2FA state shows the remaining codes, a login via backup code
+  shows a warning with instructions (disable + re-enable 2FA on the
+  new device generates fresh codes). The console fallback
+  (--disable-2fa) and the account list tag stay unchanged.
+- Mail test: test mails now carry the required Date and Message-ID
+  headers (RFC 5322) - without them many providers silently moved
+  the mail into the spam folder. If an IMAP mailbox is configured,
+  the test now also searches the mailbox (including Junk/Spam) for
+  the test mail after sending, so it verifies the actual delivery -
+  and the result text explains that SMTP deliberately puts no copy
+  into the Sent folder (a mail client feature, not an error).
+- A "Log out" button next to the settings button in the page header
+  - previously logging out was only possible at the end of the
+  setup steps.
+- Mail test: if the configured sender address uses a different
+  domain than the SMTP account itself, the test result now warns
+  about it - such mails reliably end up in the spam folder
+  (SPF/DKIM do not match) and should be sent with an address of
+  the SMTP account instead.
+
+### Fixed
+
+- Webhook handler: invalid JSON in the payload is now answered
+  with 400 AND logged as a warning (including the client IP) -
+  previously the request failed silently, which made webhook
+  debugging impossible.
+
 ## [0.0.8] - 2026-12-20
 
 ### Added

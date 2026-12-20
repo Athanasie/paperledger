@@ -8,6 +8,157 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.1.0/),
 und dieses Projekt folgt
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.0.9] - 2026-12-20
+
+### Hinzugefügt
+
+- Pull-Request-Vorlage (`.github/PULL_REQUEST_TEMPLATE.md`): Was wurde
+  geändert und warum, verlinktes Issue und eine Checkliste
+  (Nightly-Branch, beide Changelogs, Syntax-Prüfungen, keine Secrets,
+  Projekt-Scope, End-to-End-Installation).
+- README (EN/DE): Fehlerbehebungs-/FAQ-Abschnitt mit den bisher
+  aufgetretenen Stolpersteinen - Webhook-Schalter „Payload als JSON
+  senden" aus (stilles 400), Platzhalternamen in Paperless-ngx 3.x,
+  Brücke vs. Einrichtungsseite (URL), „Dokument hinzugefügt" feuert
+  nur für neue Dokumente, das 128-KB-Argumentlimit des Installers,
+  langsame Downloads durch DNS-Filter, der ezBookkeeping-
+  Token-Button (Config-Neustart und PWA-Cache pro Ursprung), nur
+  Unterkategorien für Buchungen (422) und die Unterscheidung von
+  Test- und Produktiv-Instanz.
+- README (EN/DE): Screenshot-Abschnitte mit der Einrichtungsseite
+  (Live-Validierung), dem Options-/Update-Bereich und dem
+  Aktivitätsprotokoll (EN) sowie der Kategorie-Zuordnung je Absender,
+  der Workflow-Anleitung für Paperless-ngx und dem Aktivitätsprotokoll
+  (DE).
+- Aktivitätsprotokoll: das Journal der transienten Update-Unit
+  (paperledger-update) fließt in das Brückendienst-Protokoll mit ein -
+  Update-Läufe (Downloads, Health-Check, „Update complete") erscheinen
+  damit ebenfalls im Protokoll. Vorher waren nur die von einem Update
+  verursachten Dienst-Neustarts sichtbar.
+- Passwort-Reset, Grundlagen (Teil 1 von 3): Einstellungsdatei
+  `setup.ini` (hand-editierbar, chmod 600). `[server]`: Listen-Adresse
+  und TLS-Zertifikat der Einrichtungsseite (leere Werte behalten die
+  Einstellungen des Installers). `[mail]`: SMTP-Konto zum Senden
+  (später die Passwort-Reset-Mails) sowie IMAP-Felder - reserviert für
+  die spätere Option, Rechnungen direkt aus dem Postfach zu laden,
+  bisher liest sie nichts. Gemeinsamer Postfach-Login mit optionalen
+  Overrides je Protokoll; der Installer legt die Datei an.
+  Konsolen-Fallback für den Passwort-Reset: `--reset-login` entfernt
+  das Nutzerkonto, sodass die Einrichtungsseite beim nächsten Aufruf
+  wieder die Kontoerstellung anbietet (die E-Mail-Adresse wird
+  ausgegeben).
+- Passwort-Reset, Teil 2 von 3: die Optionsseite hat eine neue
+  Sektion „Mail-Konto" (Öffnen/Schließen) - SMTP-Felder zum Senden
+  (Server, Port, Verschlüsselung, optionaler Login je Protokoll)
+  und IMAP-Felder, reserviert für die spätere Option, Rechnungen
+  direkt aus dem Postfach zu laden. Gemeinsamer Postfach-Login mit
+  optionalen Overrides je Protokoll, Absender-Adresse und ein
+  kombinierter Test-Button: eine Testmail an die Login-Adresse plus
+  IMAP-Login-/Ordnerprüfung (sofern konfiguriert). Passwörter werden
+  nie an die Seite zurückgegeben; leere Passwort-Felder behalten die
+  gespeicherten. Beim Speichern bleiben Kommentare und die
+  [server]-Sektion der setup.ini unangetastet.
+- Passwort-Reset, Teil 3 von 3: „Passwort vergessen?" auf der
+  Anmeldeseite verschickt einen Reset-Link per Mail (nutzt das
+  Mail-Konto aus Teil 2). Einmal-Token, 30 Minuten gültig,
+  Anfrage-Drossel pro IP; der Endpunkt antwortet immer ok (keine
+  Account-Enumeration). Die Reset-Seite setzt das neue Passwort und
+  verwirft alle bestehenden Sitzungen. Ohne konfiguriertes Mail-Konto
+  bleibt der Konsolen-Fallback: --reset-login.
+- Einstellungsseite: die Optionen sind jetzt eine eigene Seite mit
+  Navigation („Allgemein" / „Mail-Konto") und Schließen-Button - das
+  Mail-Konto ist damit eine vollwertige Unterseite statt einer
+  ausklappbaren Sektion (Felder und Test-Button unverändert).
+- Anmeldung: optionale Zwei-Faktor-Authentifizierung (TOTP, RFC 6238,
+  nur Standardbibliothek). Aktivieren in den Einstellungen (Seite
+  „Allgemein"): die Seite zeigt den Geheimschlüssel für die
+  Authenticator-App (Google Authenticator, Aegis, 2FAS, ...) und
+  aktiviert 2FA nach einem geprüften Code; das Deaktivieren verlangt
+  einen gültigen aktuellen Code. Das Anmeldeformular fragt den
+  Einmalcode ab, solange 2FA aktiv ist. Konsolen-Fallback bei
+  verlorenem Authenticator: --disable-2fa (entfernt nur das
+  2FA-Geheimnis; ein Passwort-Reset behält 2FA).
+- 2FA-Aktivierung: die Einrichtungsseite zeigt die otpauth-URI jetzt
+  als QR-Code neben dem Geheimschlüssel - direkt in die
+  Authenticator-App scannen. Der QR-Encoder ist Teil des Projekts
+  (reine Standardbibliothek, Byte-Modus, ECC-Stufe M, Versionen 1-10)
+  und wurde Modul für Modul gegen eine Referenz-Implementierung
+  geprüft; im Produkt steckt kein Drittanbieter-Code.
+- Einstellungsseite: Update-Kanal, Versionsanzeige und die
+  Changelog-/Update-Aktionen sind auf eine eigene Unterseite
+  „Updates" gewandert - „Allgemein" hält nur noch Darstellung,
+  Sprache und 2FA.
+- Accountverwaltung: mehrere Accounts mit feingranularen Rechten.
+  Neue Unterseite „Konto" in den Einstellungen: eigene E-Mail
+  und/oder eigenes Passwort ändern (das aktuelle Passwort wird
+  verlangt; bei einer E-Mail-Änderung ziehen die bestehenden
+  Sitzungen mit), und mit dem Recht „Accounts": Accounts anlegen,
+  die fünf Rechte je Account vergeben (Dienste, Mail-Konto,
+  Updates, Accounts, Protokoll) und Accounts löschen (nie der
+  eigene, nie der letzte). Jeder Endpunkt erzwingt die Rechte
+  (403); die Seite blendet die Bereiche ohne Recht aus. setup.auth
+  speichert jetzt eine Account-Liste - das alte Einzel-Format wird
+  mit allen Rechten migriert. --reset-login entfernt alle
+  Accounts; --disable-2fa wählt den Account über SETUP_EMAIL (oder
+  den einzigen Account mit 2FA).
+- Buchungen: die Buchungs-Uhrzeit kommt jetzt aus der Rechnung
+  (Uhrzeit in der Datumszeile, ISO-Zeitstempel) - vorher landete
+  jede Buchung um 00:00 Uhr. Ohne Uhrzeit im Dokument greift der
+  Paperless-Erfassungszeitstempel (created/added, umgerechnet in
+  die eingestellte Zeitzone); Dry-Run und Ergebnis enthalten die
+  Uhrzeit.
+- Buchungen: Konto je Absender. Die Absender-Tabelle auf der
+  Einrichtungsseite hat eine dritte Spalte für ein
+  ezBookkeeping-Konto je Absender; Absender ohne Auswahl werden
+  auf das Standardkonto gebucht (EBK_ACCOUNT_ID). Die
+  CATEGORY_MAP-Einträge tragen ein optionales „account_id";
+  Dry-Run und Ergebnis nennen das verwendete Konto.
+- Einstellungsseite umstrukturiert: Die Unterseiten heißen jetzt
+  „Allgemein" - „Account" - „Mail" - „Updates" (in dieser
+  Reihenfolge), die Buttons liegen in einer Reihe. Die
+  Zwei-Faktor-Authentifizierung (2FA) ist von „Allgemein" in die
+  Unterseite „Account" gewandert (sie gehört zum Login-Account,
+  nicht zum Seiten-Look). Die Navigations-Labels sind kürzer
+  („Account", „Mail"), und die Rechte-Checkboxen der
+  Accountverwaltung liegen kompakt in einer Zeile statt im
+  bisherigen breiten Drei-Spalten-Raster.
+- 2FA-Backup-Codes: Die Aktivierung der Zwei-Faktor-
+  Authentifizierung erzeugt jetzt 10 einmalige Backup-Codes
+  (Format XXXXX-XXXXX, genau einmal sichtbar, gespeichert nur als
+  SHA-256-Hashes). Ein Backup-Code kann beim Login anstelle des
+  Authenticator-Codes eingegeben werden und deaktiviert auch 2FA
+  (jeweils einmalig nutzbar) - ein verlorenes Telefon sperrt also
+  weder aus noch erfordert es die Konsole. Das Login-Feld nimmt
+  beides an, der 2FA-Status zeigt die übrigen Codes, und ein Login
+  per Backup-Code zeigt eine Warnung mit Anleitung (2FA deaktivieren
+  und auf dem neuen Gerät neu aktivieren liefert neue Codes). Der
+  Konsolen-Fallback (--disable-2fa) und der 2FA-Tag in der
+  Accountliste bleiben unverändert.
+- Mail-Test: Testmails tragen jetzt die vorgeschriebenen Date- und
+  Message-ID-Kopfzeilen (RFC 5322) - ohne sie schoben viele
+  Provider die Mail still in den Spam-Ordner. Ist ein
+  IMAP-Postfach konfiguriert, durchsucht der Test das Postfach
+  (inkl. Junk/Spam) nach der Testmail und verifiziert damit die
+  tatsächliche Zustellung - und der Ergebnistext erklärt, dass SMTP
+  bewusst keine Kopie im Ordner „Gesendet" ablegt (Mail-Client-
+  Funktion, kein Fehler).
+- „Abmelden"-Button neben dem Einstellungen-Button in der Kopfzeile
+  - vorher war das Abmelden nur am Ende der Einrichtungsschritte
+  möglich.
+- Mail-Test: Nutzt die konfigurierte Absender-Adresse eine andere
+  Domain als das SMTP-Konto selbst, warnt der Test jetzt davor -
+  solche Mails landen zuverlässig im Spam (SPF/DKIM passen nicht)
+  und sollten mit einer Adresse des SMTP-Kontos versendet werden.
+
+### Behoben
+
+- Webhook-Handler: ungültiges JSON im Payload wird jetzt mit 400
+  beantwortet UND mit einer Warnung geloggt (inkl. Client-IP) -
+  vorher scheiterte die Anfrage still, was Webhook-Probleme
+  praktisch nicht auffindbar machte.
+
 ## [0.0.8] - 2026-12-20
 
 ### Hinzugefügt

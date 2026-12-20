@@ -1,4 +1,4 @@
-> **STATUS: BETA (v0.0.8) — IN TESTPHASE.** Die Kernfunktionen stehen, aber
+> **STATUS: BETA (v0.0.9) — IN TESTPHASE.** Die Kernfunktionen stehen, aber
 > dieses Projekt befindet sich weiterhin in der Beta-Phase. Die Brücke kann
 > falsche, fehlende oder doppelte Buchungen erzeugen — prüfen Sie die
 > Buchungen mit dem Tag „Paperless“, bevor Sie den Monat abschließen.
@@ -37,6 +37,21 @@ ezBookkeeping (Ausgangsbuchung mit Tag "Paperless")
 - Konservativ: wird kein Betrag gefunden, wird nicht gebucht, sondern geloggt
 - Alle automatisch erzeugten Buchungen erhalten ein Tag (Standard: "Paperless")
   und einen Kommentar mit Referenz auf das Paperless-Dokument
+
+## Screenshots
+
+**Einrichtung: Kategorie je Absender mit Top-5-Vorschlägen - statt das
+CATEGORY_MAP-JSON von Hand zu schreiben**
+![Kategorie je Absender mit Vorschlägen](docs/img/booking-categories.png)
+
+**Workflow-Anleitung für Paperless-ngx (Schritt 4 der Einrichtung, mit
+kopierfertigen Platzhaltern)**
+![Workflow-Anleitung für Paperless-ngx](docs/img/workflow-instructions.png)
+
+**Aktivitätsprotokoll: empfangene Webhooks, verarbeitete Dokumente,
+Buchungen und Update-Läufe - ohne Daten aus Paperless-ngx oder
+ezBookkeeping auszulesen**
+![Aktivitätsprotokoll](docs/img/activity-log.png)
 
 ## Referenz für die Einrichtung
 
@@ -345,6 +360,68 @@ curl -X POST http://<bruecken-host>:8080/webhook/paperless \
   -H "X-Webhook-Token: <Ihr-Webhook-Token>" \
   -d '{"event": "document_added", "id": "42", "title": "Testrechnung"}'
 ```
+
+## Fehlerbehebung (FAQ)
+
+**Der Webhook scheitert mit „400 Bad Request", und das Brücken-Protokoll
+zeigt nichts.**
+Der Schalter „Webhook-Payload als JSON senden" in der Webhook-Aktion des
+Paperless-Workflows ist aus. Ohne ihn sendet Paperless Formulardaten
+statt JSON - die Brücke lehnt das still ab. Beide Schalter in der
+Webhook-Aktion müssen an sein („Parameter für Webhook-Inhalt verwenden"
+und „Webhook-Payload als JSON senden").
+
+**Der Webhook scheitert mit 400, und im Protokoll steht „keine brauchbare
+Dokument-ID".**
+Die Platzhalter. Paperless-ngx 3.x kennt `{{ doc_id }}` und
+`{{ doc_title }}` - `{{ id }}` und `{{ title }}` existieren nicht und
+werden als leere Werte gesendet. Die Parameter exakt von der
+Einrichtungsseite (Schritt 4) übernehmen.
+
+**Der Webhook scheitert - welche URL ist die richtige?**
+Der Workflow muss die **Brücke** aufrufen:
+`http://<container-ip>:8080/webhook/paperless` - plain HTTP, Port 8080.
+Die Einrichtungsseite (8081, HTTPS) ist ein anderer Dienst und nimmt
+keine Webhooks an.
+
+**Vorhandene Dokumente werden nicht gebucht.**
+Der Auslöser „Dokument hinzugefügt" feuert nur für Dokumente, die NACH
+dem Anlegen des Workflows hinzugekommen sind. Für vorhandene Dokumente
+den manuellen Test (curl-Befehl) von der Einrichtungsseite nutzen.
+
+**`bash -c "$(curl ...)"` scheitert mit „Argument list too long".**
+Linux begrenzt ein einzelnes Argument auf 128 KB, und der Installer
+ist eine große, in sich geschlossene Datei. Den Einzeiler aus dieser
+README verwenden (`bash <(curl -fsSL <url>)`) oder die Datei erst
+herunterladen und dann ausführen.
+
+**Updates sind extrem langsam oder hängen.**
+DNS-basierte Adblock- und Privacy-Filter drosseln oder blocken
+`raw.githubusercontent.com` häufig. PaperLedger lädt stattdessen über
+die GitHub-Contents-API (`api.github.com`) - wenn der DNS-Filter auch
+dort interferiert, kriechen die Downloads. Die Download-Zeiten stehen
+im Update-Protokoll; jeder Download zeigt seine Dauer.
+
+**ezBookkeeping: Der Button „Token generieren" erscheint nicht.**
+`enable_api_token = true` muss in der `ezbookkeeping.ini` unter
+`[security]` stehen, gefolgt von einem Dienst-Neustart. Die Sichtbarkeit
+des Buttons kommt aus der `server_settings.js`, die die ezBookkeeping-
+PWA **pro Ursprung** cacht - Hostname und IP-Adresse sind zwei
+getrennte Caches. Erscheint der Button via IP, aber nicht via
+Hostname: Hard-Reload oder Service Worker abmelden
+(F12 -> Application -> Service Workers -> Unregister).
+
+**Buchungen oder die 0,01-EUR-Testbuchung scheitern mit HTTP 422.**
+ezBookkeeping akzeptiert für Buchungen nur **Unterkategorien**. Die
+Einrichtungsseite zeigt den vollen Pfad zur Klarheit
+(„Verschiedenes > Andere Ausgaben"), speichert aber den schlichten
+Unterkategorienamen - eine Hauptkategorie kann nicht funktionieren.
+
+**Welche Instanz habe ich gerade aktualisiert?**
+Bei mehr als einem Container (Test und produktiv): die IP in der URL
+der Einrichtungsseite prüfen oder `cat /opt/paperledger/VERSION` in der
+Container-Konsole vor und nach dem Update - die Konsole allein
+unterscheidet die Instanzen nicht.
 
 ## Empfohlene Arbeitsweise
 
