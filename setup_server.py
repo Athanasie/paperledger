@@ -711,17 +711,23 @@ def do_check_paperless(url, token):
             "error": "Unexpected HTTP %d" % st}
 
 
-def do_correspondents():
+def do_correspondents(url="", token=""):
     """
     Correspondents from Paperless-ngx. The setup page uses them for
     the per-correspondent category assignment: categories are
     auto-suggested by name and adjustable via dropdown - the
     CATEGORY_MAP is generated from the selection, so nobody has to
     write JSON anymore.
+    URL/token come from the request (form values); if omitted (e.g.
+    page reload), the stored .env values are used. This way the button
+    also works before the configuration has been saved and the bridge
+    service has been started.
     """
-    url = env_read("PAPERLESS_URL")
-    tok = env_read("PAPERLESS_TOKEN")
-    if not url or not tok:
+    if not url:
+        url = env_read("PAPERLESS_URL")
+    if not token:
+        token = env_read("PAPERLESS_TOKEN")
+    if not url or not token:
         return {"ok": False, "error": "not configured yet"}
     url, notes = resolve_tls(url.rstrip("/"))
     items = []
@@ -729,7 +735,7 @@ def do_correspondents():
     while page <= 10:
         st, body = call_api(
             "GET", "%s/api/correspondents/?page=%d&page_size=200" % (url, page),
-            {"Authorization": "Token " + tok})
+            {"Authorization": "Token " + token})
         if st != 200:
             if st in (401, 403):
                 return {"ok": False, "notes": notes,
@@ -1769,7 +1775,9 @@ async function loadCorrespondents(){
   }
   out.className = "status"; out.textContent = t("testing");
   try {
-    const r = await api("/api/correspondents", {});
+    const r = await api("/api/correspondents",
+      {url: document.getElementById("ppUrl").value.trim(),
+       token: document.getElementById("ppTok").value.trim()});
     if (!r.ok){ out.className = "status err"; out.textContent = r.error || ""; return; }
     data.correspondents = r.items || [];
     if (!data.correspondents.length){ out.className = "status"; out.textContent = t("cat_none"); return; }
@@ -2222,7 +2230,7 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/check/paperless":
             self._json(200, do_check_paperless(payload.get("url", ""), payload.get("token", "")))
         elif self.path == "/api/correspondents":
-            self._json(200, do_correspondents())
+            self._json(200, do_correspondents(payload.get("url", ""), payload.get("token", "")))
         elif self.path == "/api/check/ebk":
             self._json(200, do_check_ebk(payload.get("url", ""), payload.get("token", "")))
         elif self.path == "/api/save":

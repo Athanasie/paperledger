@@ -10,6 +10,14 @@ and this project adheres to
 
 ### Fixed
 
+- Setup page: the "Load correspondents from Paperless-ngx" button now
+  works before the configuration has been saved and the bridge service
+  has been started. `/api/correspondents` previously read URL and token
+  exclusively from the stored .env (which does not exist before the
+  first save), so the button always returned "not configured yet". It
+  now takes the Paperless URL and token from the request (the values
+  in the form) and falls back to the stored .env only when they are
+  omitted - the same pattern as the connection tests.
 - Installer: the console autologin overrides were never uploaded. The
   autologin block runs right after container creation (before the
   "Staging files" step) and wrote to `$TMP/stage/` before that directory
