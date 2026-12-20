@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.9t"
+VERSION="0.0.9u"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -3920,6 +3920,31 @@ def resolve_tls(url):
     except OSError as e:
         notes.append("Connection problem: %s" % e)
     return url, notes
+
+
+
+
+def newest_update_backup_version():
+    """Version aus dem neuesten Update-Backup (backup/YYYYMMDD-HHMMSS).
+    Das update-Kommando legt vor jedem Update ein Backup der alten
+    Version an - dort steht verlaesslich die Vorgaengerversion."""
+    bdir = os.path.join(APP_DIR, "backup")
+    try:
+        entries = sorted(os.listdir(bdir), reverse=True)
+    except OSError:
+        return ""
+    for e in entries:
+        if not re.match(r"^\d{8}-\d{6}$", e):
+            continue
+        try:
+            with open(os.path.join(bdir, e, "VERSION"),
+                      "r", encoding="utf-8") as fh:
+                v = fh.read().strip()
+            if v:
+                return v
+        except OSError:
+            continue
+    return ""
 
 
 def env_read(key):
@@ -8684,16 +8709,21 @@ async function loadEbkLists(c){
     updateSummary();
   } catch (e) { /* still leer - Verbindungstest zeigt Details */ }
 }
-// Langsame Hintergrund-Uhr (60 s): Ein offen stehender Tab bemerkt so
-// automatische Updates - das Update-PopUpp blendet sich ein, und bei
-// neuer Version laedt die Seite sich neu. Bewusst ohne api()-Helfer:
-// bei abgelaufener Session soll der Poll nicht ins Login springen und
-// laufende Eingaben zerstoeren.
-setInterval(async () => {
-  if (!data.logged) return;
+// Hintergrund-Uhr: Ein offen stehender Tab bemerkt so automatische
+// Updates - das Update-PopUp blendet sich ein, und bei neuer Version
+// laedt die Seite sich neu. Normaltakt 15 s; antwortet der Server
+// nicht (Neustart waehrend eines Updates), wird alle 3 s nachgeprueft
+// - der Reload und das PopUp kommen damit direkt nach dem Neustart.
+// Bewusst ohne api()-Helfer: bei abgelaufener Session soll der Poll
+// nicht ins Login springen und laufende Eingaben zerstoeren.
+async function plBgPoll(){
+  setTimeout(plBgPoll, await plBgPollOnce());
+}
+async function plBgPollOnce(){
+  if (!data.logged) return 15000;
   try {
     const res = await fetch("/api/state");
-    if (res.status !== 200) return;
+    if (res.status !== 200) return 15000;
     const st = await res.json();
     const un = st.update_notice;
     if (un && un.to &&
@@ -8704,9 +8734,16 @@ setInterval(async () => {
         !sessionStorage.getItem("pl_reloaded_for_version")){
       sessionStorage.setItem("pl_reloaded_for_version", "1");
       location.reload();
+      return 3000;
     }
-  } catch (e) { /* naechstes Intervall versucht es erneut */ }
-}, 60000);
+    return 15000;
+  } catch (e) {
+    // Server nicht erreichbar: vermutlich laeuft gerade ein Update
+    // (Dienste starten neu) -> schnell nachpruefen.
+    return 3000;
+  }
+}
+plBgPoll();
 init();
 </script>
 </body>
@@ -8922,13 +8959,26 @@ class Handler(BaseHTTPRequestHandler):
                     last_seen = ""
                 cur = app_version()
                 if not last_seen:
-                    try:
-                        with open(LAST_SEEN_PATH, "w",
-                                  encoding="utf-8") as fh:
-                            fh.write(cur + "\n")
-                    except OSError:
-                        pass
-                elif last_seen != cur and cur != "0.0.0":
+                    # Erstbesuch. Falls ein Update-Backup einer AELTEREN
+                    # Version existiert, hat der Wechsel stattgefunden,
+                    # bevor diese Seite zum ersten Mal eine Version
+                    # gesehen hat (alte update-Kommandos schreiben keinen
+                    # Marker - die stille Initialisierung darf den Wechsel
+                    # nicht verschlucken). Rollbacks (Backup NEUER als
+                    # installiert) und frische Installationen (kein
+                    # Backup) bleiben still.
+                    prev = newest_update_backup_version()
+                    ka, kb = version_key(prev), version_key(cur)
+                    if prev and ka and kb and ka < kb:
+                        last_seen = prev
+                    else:
+                        try:
+                            with open(LAST_SEEN_PATH, "w",
+                                      encoding="utf-8") as fh:
+                                fh.write(cur + "\n")
+                        except OSError:
+                            pass
+                if last_seen and last_seen != cur and cur != "0.0.0":
                     try:
                         stamp = time.strftime(
                             "%Y-%m-%d %H:%M:%S",
@@ -9605,7 +9655,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.9t' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.9u' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

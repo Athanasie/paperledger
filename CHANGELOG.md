@@ -164,6 +164,13 @@ and this project adheres to
 
 ### Fixed
 
+- Update popup after all: the version-tracker fallback had a second
+  bootstrap gap - if the version change happened before the page ever
+  saw a version (auto-update ran with a pre-0.0.9o update command that
+  writes no marker), the silent first-visit initialization swallowed
+  exactly that change. The server now reads the previous version from
+  the newest update backup (the update command always backs up the old
+  version) and shows the popup for it; rollbacks stay silent.
 - Auto-update times are now completely local: the entered time applies
   in your timezone and the conversion stays invisible. The scheduled
   next run is computed by the app itself and displayed in your
@@ -417,6 +424,10 @@ and this project adheres to
 
 ### Changed
 
+- Page reload after automatic updates is now near-immediate: an open
+  tab polls the installed version every 15 s and, while the server is
+  restarting mid-update, every 3 s - reload and popup appear within
+  seconds of the service coming back (previously up to 60 s).
 - Setup page / options: the update section follows a two-column layout -
   the action buttons (check for updates, switch to Main, perform update)
   on the left, the "Latest changes" box on the right. The version badge

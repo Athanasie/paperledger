@@ -179,6 +179,14 @@ und dieses Projekt folgt
 
 ### Behoben
 
+- Update-PopUpp jetzt wirklich in allen Faellen: Der Versions-Tracker
+  hatte eine zweite Bootstrap-Luecke - lief der Versionswechsel, bevor
+  die Seite je eine Version gesehen hat (Auto-Update mit einem
+  update-Kommando vor 0.0.9o, das noch keinen Marker schreibt),
+  verschluckte die stille Erstbesuch-Initialisierung genau diesen
+  Wechsel. Der Server liest die Vorgaengerversion jetzt aus dem
+  neuesten Update-Backup (das update-Kommando sichert immer die alte
+  Version) und zeigt dafuer das PopUp; Rollbacks bleiben still.
 - Auto-Update-Zeiten sind jetzt durchgehend lokal: Die eingegebene
   Uhrzeit gilt in deiner Zeitzone, die Umrechnung bleibt vollkommen
   unsichtbar. Der geplante nächste Lauf wird von der Anwendung selbst
@@ -457,6 +465,11 @@ und dieses Projekt folgt
 
 ### Geändert
 
+- Der Seiten-Reload nach automatischen Updates ist jetzt quasi
+  unmittelbar: Ein offener Tab prueft die installierte Version alle
+  15 s und, waehrend der Server im Update neu startet, alle 3 s -
+  Reload und PopUp erscheinen Sekunden nachdem der Dienst wieder da
+  ist (zuvor bis zu 60 s).
 - Einrichtungsseite / Optionen: der Update-Abschnitt nutzt jetzt ein
   zweispaltiges Layout - die Aktions-Buttons (Nach Updates suchen, zum
   Main-Wechsel, Update durchführen) links, die Box „Letzte Änderungen"
