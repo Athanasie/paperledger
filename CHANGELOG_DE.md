@@ -110,11 +110,13 @@ und dieses Projekt folgt
   komplette Dienst-Konfiguration (.env: Paperless-ngx, ezBookkeeping,
   SparkyBudget, Mail-Import, Buchungsziel, Absender-Regeln, Webhook-
   Token), stoppt die Bruecke und kehrt zur Ersteinrichtung zurueck.
-  Bewusst erhalten bleiben: Accounts, Mail-Konto, Backups, der
-  Buchungsverlauf (state.db - sein Loeschen koennte Doppelbuchungen
-  erzeugen) und die Update-Einrichtung. Der Knopf braucht das
-  'Dienste'-Recht und eine Bestaetigungs-Checkbox; er erscheint nur
-  auf konfigurierten Instanzen.
+  Bewusst erhalten bleiben STANDARDMAESSIG: Accounts (immer), Mail-
+  Konto, Backups, der Buchungsverlauf (state.db) und der Auto-Update-
+  Timer - die letzten vier sind per Opt-In-Checkbox im Reset-Dialog
+  zusaetzlich loeschbar (mit Warnhinweisen: Der Buchungsverlauf schützt
+  vor Doppelbuchungen, Backups sind der einzige Weg zurueck). Der
+  Knopf braucht das 'Dienste'-Recht und eine Bestaetigungs-Checkbox;
+  er erscheint nur auf konfigurierten Instanzen.
 
 - Sessions überleben Update-Neustarts: Der Setup-Server speichert seine
   Logins jetzt in `sessions.json` im Container (0600, Teil der

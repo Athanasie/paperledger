@@ -1660,13 +1660,55 @@ def _backup_list(limit=10):
     return out
 
 
-def do_reset():
+def ini_drop_section(section):
+    """Entfernt einen Abschnitt aus setup.ini (chirurgisch, Zeile fuer
+    Zeile - Kommentare und alle anderen Abschnitte bleiben unberuehrt;
+    [server] muss z.B. erhalten bleiben, sonst startet der Server nicht
+    mehr auf seinem Port). Liefert True, wenn etwas entfernt wurde."""
+    try:
+        with open(INI_PATH, "r", encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return False
+    out, in_sec, removed = [], False, False
+    for ln in lines:
+        s = ln.strip()
+        if s.startswith("["):
+            in_sec = (s.lower() == "[" + section.lower() + "]")
+            if in_sec:
+                removed = True
+                continue
+        if in_sec:
+            continue
+        out.append(ln)
+    if not removed:
+        return False
+    try:
+        with open(INI_PATH, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(out) + "\n")
+        os.chmod(INI_PATH, 0o600)
+    except OSError as exc:
+        LOG("Could not remove the [%s] section: %s" % (section, exc))
+        return False
+    return True
+
+
+def do_reset(payload=None):
     """Setzt die Dienst-Konfiguration zurueck (Reset-Knopf auf der
     Einstellungsseite): die .env wird geloescht und die Bruecke
     gestoppt - die Seite zeigt danach wieder die Ersteinrichtung.
-    Bewusst UNBERUEHRT bleiben: Accounts (setup.auth), Mail-Konto
+    Standardmaessig bleiben: Accounts (setup.auth), Mail-Konto
     (setup.ini), Backups, Buchungsverlauf (state.db, damit keine
-    Doppelbuchungen entstehen) und die Update-Einrichtung."""
+    Doppelbuchungen entstehen) und der Auto-Update-Timer. Jedes davon
+    ist per Opt-In zusaetzlich loeschbar (payload: mail, history,
+    backups, autoupdate)."""
+    payload = payload or {}
+    details = []
+    state_db = os.path.join(APP_DIR, env_read("STATE_DB") or "state.db")
+    if payload.get("autoupdate"):
+        systemctl("stop", "paperledger-autoupdate.timer")
+        if systemctl("disable", "paperledger-autoupdate.timer"):
+            details.append("auto-update timer")
     try:
         systemctl("stop", BRIDGE_SERVICE)
         systemctl("disable", BRIDGE_SERVICE)
@@ -1677,9 +1719,26 @@ def do_reset():
             os.remove(ENV_PATH)
     except OSError as exc:
         return {"error": "could not remove the configuration (.env): %s" % exc}
-    LOG("Configuration reset: bridge stopped, .env removed - "
-        "the setup page shows the first-run wizard again.")
-    return {"ok": True}
+    if payload.get("mail") and ini_drop_section("mail"):
+        details.append("mail account")
+    if payload.get("history"):
+        try:
+            if os.path.exists(state_db):
+                os.remove(state_db)
+            details.append("booking history")
+        except OSError as exc:
+            return {"error": "could not remove the booking history: %s" % exc}
+    if payload.get("backups"):
+        try:
+            if os.path.isdir(BACKUP_DIR):
+                shutil.rmtree(BACKUP_DIR)
+            details.append("backups")
+        except OSError as exc:
+            return {"error": "could not remove the backups: %s" % exc}
+    LOG("Configuration reset: bridge stopped, .env removed%s - "
+        "the setup page shows the first-run wizard again."
+        % (("; additionally removed: " + ", ".join(details)) if details else ""))
+    return {"ok": True, "removed": details}
 
 
 def do_backup(payload):
@@ -3346,6 +3405,13 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     <div class="mcard">
       <h2 id="rstTitle"></h2>
       <div class="hint" id="rstText"></div>
+      <div class="chgtitle" id="rstMore"></div>
+      <div class="check"><input type="checkbox" id="rstMail"><label style="margin:0" for="rstMail" id="rstMailLbl"></label></div>
+      <div class="check"><input type="checkbox" id="rstHist"><label style="margin:0" for="rstHist" id="rstHistLbl"></label></div>
+      <div class="hint" id="rstHistWarn"></div>
+      <div class="check"><input type="checkbox" id="rstBu"><label style="margin:0" for="rstBu" id="rstBuLbl"></label></div>
+      <div class="hint" id="rstBuWarn"></div>
+      <div class="check"><input type="checkbox" id="rstAu"><label style="margin:0" for="rstAu" id="rstAuLbl"></label></div>
       <div class="check"><input type="checkbox" id="rstChk"><label style="margin:0" for="rstChk" id="rstChkLbl"></label></div>
       <button class="sec" id="rstClose"></button>
       <button class="sec" id="rstGo" disabled></button>
@@ -3382,6 +3448,13 @@ de: {
   rst_hint: "Löscht die komplette Dienst-Konfiguration und startet die Ersteinrichtung neu.",
   rst_text: "Löscht die komplette Dienst-Konfiguration (.env): Paperless-ngx, ezBookkeeping, SparkyBudget, Mail-Import, Buchungsziel, Absender-Regeln und Webhook-Token. Die Brücke wird gestoppt, danach erscheint die Ersteinrichtung.",
   rst_chk: "Ich verstehe: Alle Dienst-Einstellungen werden gelöscht. Accounts, Mail-Konto, Backups und Buchungsverlauf bleiben erhalten.",
+  rst_more: "Zusätzlich löschen (freiwillig - Standard: alles bleibt):",
+  rst_mail_lbl: "Mail-Konto (SMTP/IMAP-Zugang) löschen",
+  rst_hist_lbl: "Buchungsverlauf (state.db) löschen",
+  rst_hist_warn: "Achtung: Danach kann die Brücke bereits gebuchte Dokumente und Mails erneut buchen (Doppelbuchungen).",
+  rst_bu_lbl: "Alle Backups löschen",
+  rst_bu_warn: "Achtung: Danach gibt es keinen Weg zurück zu einem früheren Zustand.",
+  rst_au_lbl: "Auto-Update-Timer deaktivieren",
   rst_go: "Zurücksetzen und neu einrichten",
   settings: "Einstellungen",
   language: "Sprache",
@@ -3713,6 +3786,13 @@ en: {
   rst_hint: "Deletes the complete service configuration and returns to the first-run setup.",
   rst_text: "Deletes the complete service configuration (.env): Paperless-ngx, ezBookkeeping, SparkyBudget, mail import, booking target, sender rules and webhook token. The bridge service stops, then the first-run setup appears.",
   rst_chk: "I understand: all service settings are deleted. Accounts, the mail account, backups and the booking history stay.",
+  rst_more: "Additionally delete (optional - default: all of them stay):",
+  rst_mail_lbl: "Mail account (SMTP/IMAP access)",
+  rst_hist_lbl: "Booking history (state.db)",
+  rst_hist_warn: "Warning: afterwards the bridge may book already processed documents and mails again (duplicate bookings).",
+  rst_bu_lbl: "All backups",
+  rst_bu_warn: "Warning: afterwards there is no way back to an earlier state.",
+  rst_au_lbl: "Disable the auto-update timer",
   rst_go: "Reset and set up again",
   settings: "Settings",
   language: "Language",
@@ -4109,6 +4189,13 @@ function applyI18n(){
   document.getElementById("rstHint").textContent = t("rst_hint");
   document.getElementById("rstTitle").textContent = t("rst_title");
   document.getElementById("rstText").textContent = t("rst_text");
+  document.getElementById("rstMore").textContent = t("rst_more");
+  document.getElementById("rstMailLbl").textContent = t("rst_mail_lbl");
+  document.getElementById("rstHistLbl").textContent = t("rst_hist_lbl");
+  document.getElementById("rstHistWarn").textContent = t("rst_hist_warn");
+  document.getElementById("rstBuLbl").textContent = t("rst_bu_lbl");
+  document.getElementById("rstBuWarn").textContent = t("rst_bu_warn");
+  document.getElementById("rstAuLbl").textContent = t("rst_au_lbl");
   document.getElementById("rstChkLbl").textContent = t("rst_chk");
   document.getElementById("rstClose").textContent = t("dg_cancel");
   document.getElementById("rstGo").textContent = t("rst_go");
@@ -5955,6 +6042,9 @@ document.getElementById("buCreate").onclick = buCreate;
 
 // ---- Reset: komplette Dienst-Konfiguration loeschen (Ersteinrichtung) ----
 document.getElementById("rstOpen").onclick = function(){
+  ["rstMail", "rstHist", "rstBu", "rstAu"].forEach(id => {
+    document.getElementById(id).checked = false;   // Opt-In: immer aus
+  });
   document.getElementById("rstChk").checked = false;
   document.getElementById("rstGo").disabled = true;
   document.getElementById("rstText").textContent = t("rst_text");
@@ -5970,7 +6060,12 @@ document.getElementById("rstGo").onclick = async function(){
   const go = this;
   go.disabled = true;
   try {
-    const r = await api("/api/reset", {});
+    const r = await api("/api/reset", {
+      mail: document.getElementById("rstMail").checked,
+      history: document.getElementById("rstHist").checked,
+      backups: document.getElementById("rstBu").checked,
+      autoupdate: document.getElementById("rstAu").checked
+    });
     if (r.ok){ location.reload(); return; }
     go.disabled = false;
     document.getElementById("rstText").textContent = r.error || "error";
@@ -7105,7 +7200,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self._perm("services"):
                 self._json(403, {"error": "no permission for the service configuration"})
                 return
-            self._json(200, do_reset())
+            self._json(200, do_reset(payload))
         elif self.path == "/api/updatenotice":
             # Update-PopUp weggeklickt -> Marker-Datei loeschen und die
             # Fallback-Erkennung quittieren (sonst erscheint das PopUp

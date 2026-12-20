@@ -108,10 +108,13 @@ and this project adheres to
   service configuration (.env: Paperless-ngx, ezBookkeeping,
   SparkyBudget, mail import, booking target, sender rules, webhook
   token), stops the bridge and returns to the first-run setup.
-  Deliberately kept: accounts, the mail account, backups, the booking
-  history (state.db - deleting it could cause duplicate bookings) and
-  the update setup. The button needs the 'services' right and a
-  confirmation checkbox; it only shows on configured instances.
+  Deliberately kept BY DEFAULT: accounts (always), the mail account,
+  backups, the booking history (state.db) and the auto-update timer -
+  each of those four is additionally deletable via opt-in checkboxes in
+  the reset dialog (with warnings: the booking history protects
+  against duplicate bookings, backups are the only way back). The
+  button needs the 'services' right and a confirmation checkbox; it
+  only shows on configured instances.
 
 - Sessions survive update restarts: the setup server now persists its
   login sessions to `sessions.json` in the container (0600, included in
