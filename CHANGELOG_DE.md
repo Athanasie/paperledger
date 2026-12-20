@@ -60,6 +60,14 @@ und dieses Projekt folgt
 
 ### Behoben
 
+- Einrichtungsseite: die Eingabetaste sendet das Login- und das
+  Konto-Erstellungsformular jetzt wirklich ab. Der frühere Fix hatte die
+  Felder in ein echtes Formular gepackt, die Buttons aber als
+  type="button" belassen - und das implizite Absenden (Enter) feuert bei
+  Formularen OHNE Submit-Button nur bei genau einem Feld; ab zwei Feldern
+  passiert nichts. Die Buttons sind jetzt echte Submit-Buttons, die
+  Logik läuft im Submit-Handler, und der Button sperrt sich für die
+  Dauer der Anfrage, um Doppel-Submits zu verhindern.
 - Einrichtungsseite: der Button „Absender aus Paperless-ngx laden"
   funktioniert jetzt auch, bevor die Konfiguration gespeichert und der
   Brückendienst gestartet wurde. `/api/correspondents` las URL und Token

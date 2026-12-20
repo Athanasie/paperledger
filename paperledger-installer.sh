@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.7i"
+VERSION="0.0.7j"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -3498,21 +3498,26 @@ function showLogin(errMsg){
   '<input type="text" id="lemail" autocomplete="username">' +
   '<label>' + t("password") + '</label>' +
   '<input type="password" id="lpass" autocomplete="current-password">' +
-  '<button type="button" id="go">' + t("login_btn") + '</button>' +
+  '<button type="submit" id="go">' + t("login_btn") + '</button>' +
   '<div class="hint">' + t("login_hint") + '</form></div>';
-  document.getElementById("go").onclick = async () => {
-    const res = await fetch("/api/login", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({email: document.getElementById("lemail").value.trim(),
-                            password: document.getElementById("lpass").value})
-    });
-    if (res.status === 200) { data.logged = true; init(); }
-    else if (res.status === 429) { showLogin((await res.json()).error); }
-    else { showLogin(t("login_wrong")); }
+  document.getElementById("lform").onsubmit = async function(ev){
+    ev.preventDefault();
+    const b = document.getElementById("go");
+    if (b.disabled) return false;
+    b.disabled = true;   // Doppel-Submit abfangen (Enter mehrfach / Enter+Klick)
+    try {
+      const res = await fetch("/api/login", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({email: document.getElementById("lemail").value.trim(),
+                              password: document.getElementById("lpass").value})
+      });
+      if (res.status === 200) { data.logged = true; init(); }
+      else if (res.status === 429) { showLogin((await res.json()).error); }
+      else { showLogin(t("login_wrong")); }
+    } catch (e) { b.disabled = false; }
+    return false;
   };
-  document.getElementById("lform").onsubmit = function(){
-    document.getElementById("go").click(); return false; };
   document.getElementById("lemail").focus();
 }
 
@@ -3527,21 +3532,26 @@ function showCreateAccount(errMsg){
   '<input type="password" id="cpass" autocomplete="new-password">' +
   '<label>' + t("pw_repeat") + '</label>' +
   '<input type="password" id="cpass2" autocomplete="new-password">' +
-  '<button type="button" id="cgo">' + t("create_btn") + '</button>' +
+  '<button type="submit" id="cgo">' + t("create_btn") + '</button>' +
   '<div class="hint">' + t("create_hint") + '</form></div>';
-  document.getElementById("cgo").onclick = async () => {
-    const res = await fetch("/api/firstuser", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({email: document.getElementById("cemail").value.trim(),
-                            password: document.getElementById("cpass").value,
-                            password2: document.getElementById("cpass2").value})
-    });
-    if (res.status === 200) { data.logged = true; init(); }
-    else { showCreateAccount((await res.json()).error); }
+  document.getElementById("cform").onsubmit = async function(ev){
+    ev.preventDefault();
+    const b = document.getElementById("cgo");
+    if (b.disabled) return false;
+    b.disabled = true;   // Doppel-Submit abfangen (Enter mehrfach / Enter+Klick)
+    try {
+      const res = await fetch("/api/firstuser", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({email: document.getElementById("cemail").value.trim(),
+                              password: document.getElementById("cpass").value,
+                              password2: document.getElementById("cpass2").value})
+      });
+      if (res.status === 200) { data.logged = true; init(); }
+      else { showCreateAccount((await res.json()).error); }
+    } catch (e) { b.disabled = false; }
+    return false;
   };
-  document.getElementById("cform").onsubmit = function(){
-    document.getElementById("cgo").click(); return false; };
   document.getElementById("cemail").focus();
 }
 
@@ -4343,7 +4353,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.7i' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.7j' > "$TMP/stage/VERSION"
 
 
 cat > "$TMP/stage/update" <<'UPDATE_EOF'

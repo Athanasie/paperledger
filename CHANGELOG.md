@@ -53,6 +53,14 @@ and this project adheres to
 
 ### Fixed
 
+- Setup page: pressing Enter in the login and the first-visit account
+  creation form actually submits now. The earlier fix wrapped the fields
+  in a real form but kept the buttons as type="button" - and implicit
+  submission (Enter) only fires for forms WITHOUT a submit button when
+  they have exactly one field; with two or more fields it does nothing.
+  The buttons are real submit buttons now, the logic runs in the submit
+  handler, and the button disables itself for the duration of the
+  request to prevent double submits.
 - Setup page: the "Load correspondents from Paperless-ngx" button now
   works before the configuration has been saved and the bridge service
   has been started. `/api/correspondents` previously read URL and token
