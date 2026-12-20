@@ -47,6 +47,17 @@ und dieses Projekt folgt
   das Nutzerkonto, sodass die Einrichtungsseite beim nächsten Aufruf
   wieder die Kontoerstellung anbietet (die E-Mail-Adresse wird
   ausgegeben).
+- Passwort-Reset, Teil 2 von 3: die Optionsseite hat eine neue
+  Sektion „Mail-Konto" (Öffnen/Schließen) - SMTP-Felder zum Senden
+  (Server, Port, Verschlüsselung, optionaler Login je Protokoll)
+  und IMAP-Felder, reserviert für die spätere Option, Rechnungen
+  direkt aus dem Postfach zu laden. Gemeinsamer Postfach-Login mit
+  optionalen Overrides je Protokoll, Absender-Adresse und ein
+  kombinierter Test-Button: eine Testmail an die Login-Adresse plus
+  IMAP-Login-/Ordnerprüfung (sofern konfiguriert). Passwörter werden
+  nie an die Seite zurückgegeben; leere Passwort-Felder behalten die
+  gespeicherten. Beim Speichern bleiben Kommentare und die
+  [server]-Sektion der setup.ini unangetastet.
 
 ## [0.0.8] - 2026-12-20
 

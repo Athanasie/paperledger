@@ -42,6 +42,16 @@ and this project adheres to
   fallback for the password reset: `--reset-login` removes the
   login account so the setup page offers the account creation
   again on the next visit (the e-mail address is printed).
+- Password reset, part 2 of 3: the options page has a new "Mail
+  account" section (open/close) - SMTP fields for sending (server,
+  port, encryption, optional per-protocol login) and IMAP fields,
+  reserved for the later option to fetch invoices directly from
+  the mailbox. Shared mailbox login with optional per-protocol
+  overrides, sender address, and a combined test button: a test
+  mail to the login address plus an IMAP login/folder check (if
+  configured). Passwords are never returned to the page; empty
+  password fields keep the stored ones. Saving preserves comments
+  and the [server] section of setup.ini.
 
 ## [0.0.8] - 2026-12-20
 

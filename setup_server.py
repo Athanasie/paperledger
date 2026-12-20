@@ -38,6 +38,12 @@ Endpoints (JSON, session cookie unless noted):
   POST /api/log            the bridge's own service journal
                            (journalctl -u paperledger)
   POST /api/channel        set the update channel (main|nightly)
+  GET  /api/mailconfig     mail account settings ([mail] in setup.ini;
+                           passwords are never returned, only "set" flags)
+  POST /api/mailconfig    save the [mail] section (empty password fields
+                           keep the stored passwords)
+  POST /api/mailtest       send a test mail to the login address and,
+                           if configured, check the IMAP login/folder
   POST /api/updatecheck    installed vs. remote version (read-only)
   POST /api/switchmain     set channel to main + allow one downgrade
   POST /api/finish         completes the setup; the server keeps running
@@ -540,6 +546,161 @@ def smtp_send(cfg, to_addr, subject, body):
             server.quit()
         except Exception:
             pass
+
+
+MAIL_KEYS = ("smtp_host", "smtp_port", "smtp_tls", "smtp_user", "smtp_pass",
+             "imap_host", "imap_port", "imap_tls", "imap_folder",
+             "imap_user", "imap_pass", "mail_user", "mail_pass", "mail_from")
+
+
+def mail_write(updates):
+    """Writes keys into the [mail] section of setup.ini - line by line,
+    surgically, so comments and the [server] section stay untouched
+    (the file is hand-editable; the page manages only [mail])."""
+    lines = []
+    try:
+        if os.path.exists(INI_PATH):
+            with open(INI_PATH, "r", encoding="utf-8") as fh:
+                lines = fh.read().splitlines()
+    except OSError:
+        lines = []
+    start = end = None
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if s.startswith("["):
+            if s.lower() == "[mail]":
+                if start is None:
+                    start = i
+            elif start is not None and end is None:
+                end = i
+    if start is None:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.append("[mail]")
+        start = len(lines) - 1
+        end = len(lines)
+    elif end is None:
+        end = len(lines)
+    body = lines[start + 1:end]
+    for key, value in updates.items():
+        pat = re.compile(r"^\s*%s\s*=" % re.escape(key))
+        for j, line in enumerate(body):
+            if pat.match(line):
+                body[j] = "%s = %s" % (key, value)
+                break
+        else:
+            body.append("%s = %s" % (key, value))
+    lines = lines[:start + 1] + body + lines[end:]
+    try:
+        with open(INI_PATH, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        os.chmod(INI_PATH, 0o600)
+        return True
+    except OSError:
+        return False
+
+
+def do_mailconfig_get():
+    """All [mail] values for the settings form - raw ini values, not the
+    effective ones (empty user/pass visibly fall back to the shared
+    mailbox login). Passwords are never returned, only "set" flags."""
+    return {
+        "smtp_host": ini_read("mail", "smtp_host"),
+        "smtp_port": ini_read("mail", "smtp_port", "587"),
+        "smtp_tls": ini_read("mail", "smtp_tls", "starttls"),
+        "smtp_user": ini_read("mail", "smtp_user"),
+        "imap_host": ini_read("mail", "imap_host"),
+        "imap_port": ini_read("mail", "imap_port", "993"),
+        "imap_tls": ini_read("mail", "imap_tls", "ssl"),
+        "imap_folder": ini_read("mail", "imap_folder", "INBOX"),
+        "imap_user": ini_read("mail", "imap_user"),
+        "mail_user": ini_read("mail", "mail_user"),
+        "mail_from": ini_read("mail", "mail_from"),
+        "mail_pass_set": bool(ini_read("mail", "mail_pass")),
+        "smtp_pass_set": bool(ini_read("mail", "smtp_pass")),
+        "imap_pass_set": bool(ini_read("mail", "imap_pass")),
+    }
+
+
+def do_mailconfig_post(payload):
+    """Saves the [mail] section. Empty password fields keep the stored
+    passwords; every other field is written exactly as submitted (empty
+    removes the value - the ini default takes over again)."""
+    updates = {}
+    for key in MAIL_KEYS:
+        if key not in payload:
+            continue
+        value = str(payload.get(key) or "").strip()
+        if key in ("mail_pass", "smtp_pass", "imap_pass") and not value:
+            continue
+        if key.endswith("_port") and value and not (
+                value.isdigit() and 1 <= int(value) <= 65535):
+            return {"error": "invalid port for %s (1-65535)" % key}
+        if key == "smtp_tls" and value not in ("", "starttls", "ssl", "none"):
+            return {"error": "smtp_tls must be starttls, ssl or none"}
+        if key == "imap_tls" and value not in ("", "ssl", "starttls", "none"):
+            return {"error": "imap_tls must be ssl, starttls or none"}
+        updates[key] = value
+    if not mail_write(updates):
+        return {"error": "could not write setup.ini"}
+    if updates:
+        LOG("Mail account settings saved (%s)" % ", ".join(
+            sorted(k for k in updates if not k.endswith("_pass"))))
+    return do_mailconfig_get()
+
+
+def do_mailtest():
+    """Sends a test mail to the login address via SMTP and, if an IMAP
+    host is configured, checks login and folder. IMAP is reserved for
+    the later option to fetch invoices directly from the mailbox -
+    checking it now catches typos while the user is looking at it."""
+    a = load_auth()
+    cfg = mail_config()
+    if not cfg["smtp_host"]:
+        return {"error": "mail account not configured (smtp_host)"}
+    if not a:
+        return {"error": "no login account - unknown recipient"}
+    res = {"smtp": "", "imap": ""}
+    try:
+        smtp_send(cfg, a["email"], "PaperLedger test mail",
+                  "This is a test mail from your PaperLedger setup page.\n"
+                  "If you can read this, the mail account works.")
+        res["smtp"] = "ok: test mail sent to %s" % a["email"]
+        LOG("Mail test: test mail sent to %s" % a["email"])
+    except Exception as exc:
+        res["smtp"] = "failed: %s" % exc
+        LOG("Mail test failed (SMTP): %s" % exc)
+    if cfg["imap_host"]:
+        try:
+            import imaplib
+            port = int(cfg["imap_port"] or 993)
+            mode = cfg["imap_tls"] or "ssl"
+            if mode == "ssl":
+                im = imaplib.IMAP4_SSL(cfg["imap_host"], port, timeout=20)
+            else:
+                im = imaplib.IMAP4(cfg["imap_host"], port, timeout=20)
+                if mode == "starttls":
+                    im.starttls()
+            try:
+                im.login(cfg["imap_user"], cfg["imap_pass"])
+                typ, data = im.select(cfg["imap_folder"] or "INBOX", readonly=True)
+                folder = cfg["imap_folder"] or "INBOX"
+                if typ != "OK":
+                    res["imap"] = "failed: folder '%s' not selectable" % folder
+                else:
+                    res["imap"] = "ok: login works, folder '%s' exists (%s mails)" % (
+                        folder, (data[0] or b"0").decode("ascii", "replace"))
+            finally:
+                try:
+                    im.logout()
+                except Exception:
+                    pass
+        except Exception as exc:
+            res["imap"] = "failed: %s" % exc
+    else:
+        res["imap"] = "skipped: no imap_host configured"
+    res["ok"] = res["smtp"].startswith("ok")
+    return res
 
 
 def app_version():
@@ -1362,6 +1523,48 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <span id="verOut" class="mono"></span></div>
   </div>
   <div class="hint" id="verRes"></div>
+  <hr>
+  <div class="row">
+    <div><label id="lblMailSec"></label><br>
+      <button class="sec" id="mailToggle" style="margin-top:6px"></button></div>
+  </div>
+  <div class="hint" id="mailHint"></div>
+  <div class="hidden" id="mailBox">
+    <div class="row">
+      <div><label id="lblMailUser"></label><input type="text" id="mMailUser" autocomplete="off"></div>
+      <div><label id="lblMailFrom"></label><input type="text" id="mMailFrom" autocomplete="off"></div>
+    </div>
+    <div class="row">
+      <div><label id="lblMailPass"></label><input type="password" id="mMailPass" autocomplete="new-password"></div>
+    </div>
+    <h3 id="lblSmtpHdr"></h3>
+    <div class="row">
+      <div><label id="lblSmtpHost"></label><input type="text" id="mSmtpHost" autocomplete="off"></div>
+      <div><label id="lblSmtpPort"></label><input type="text" id="mSmtpPort" style="max-width:110px"></div>
+      <div><label id="lblSmtpTls"></label><select id="mSmtpTls"><option value="starttls">STARTTLS</option><option value="ssl">SSL/TLS</option><option value="none">OFF</option></select></div>
+    </div>
+    <div class="row">
+      <div><label id="lblSmtpUser"></label><input type="text" id="mSmtpUser" autocomplete="off"></div>
+      <div><label id="lblSmtpPass"></label><input type="password" id="mSmtpPass" autocomplete="new-password"></div>
+    </div>
+    <h3 id="lblImapHdr"></h3>
+    <div class="row">
+      <div><label id="lblImapHost"></label><input type="text" id="mImapHost" autocomplete="off"></div>
+      <div><label id="lblImapPort"></label><input type="text" id="mImapPort" style="max-width:110px"></div>
+      <div><label id="lblImapTls"></label><select id="mImapTls"><option value="ssl">SSL/TLS</option><option value="starttls">STARTTLS</option><option value="none">OFF</option></select></div>
+    </div>
+    <div class="row">
+      <div><label id="lblImapFolder"></label><input type="text" id="mImapFolder" autocomplete="off"></div>
+      <div><label id="lblImapUser"></label><input type="text" id="mImapUser" autocomplete="off"></div>
+      <div><label id="lblImapPass"></label><input type="password" id="mImapPass" autocomplete="new-password"></div>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <div><button class="sec" id="mailSave"></button></div>
+      <div><button class="sec" id="mailTest"></button></div>
+    </div>
+    <div class="hint" id="mailTo"></div>
+    <div class="status" id="mailStatus"></div>
+  </div>
   <div class="modal hidden" id="dgModal">
     <div class="mcard">
       <h2 id="dgTitle"></h2>
@@ -1520,6 +1723,31 @@ de: {
   log_none: "Noch keine Eintr\u00e4ge - der Dienst hat bisher keine Vorg\u00e4nge protokolliert.",
   log_dry: "Achtung: Der Dienst l\u00e4uft im Dry-Run - es werden keine Buchungen erzeugt.",
   log_cols: ["Zeit", "Vorgang"],
+  mail_section: "Mail-Konto",
+  mail_open: "\u00d6ffnen",
+  mail_close: "Schlie\u00dfen",
+  mail_hint: "SMTP versendet Mails (u. a. den sp\u00e4teren Passwort-Reset). IMAP ist f\u00fcr die sp\u00e4tere Option reserviert, Rechnungen direkt aus dem Postfach zu laden - jetzt konfigurierbar, gelesen wird es noch nicht. Alternativ l\u00e4sst sich die [mail]-Sektion der setup.ini von Hand bearbeiten.",
+  mail_user: "Postfach-Login (gemeinsam)",
+  mail_pass: "Postfach-Passwort",
+  mail_from: "Absender-Adresse (Standard: Postfach-Login)",
+  smtp_hdr: "SMTP (Senden)",
+  smtp_host: "Server",
+  smtp_port: "Port",
+  smtp_tls: "Verschl\u00fcsselung",
+  smtp_user: "Benutzer (optional, Standard: gemeinsam)",
+  smtp_pass: "Passwort (optional, Standard: gemeinsam)",
+  imap_hdr: "IMAP (Lesen - reserviert)",
+  imap_host: "Server",
+  imap_port: "Port",
+  imap_tls: "Verschl\u00fcsselung",
+  imap_folder: "Ordner",
+  imap_user: "Benutzer (optional, Standard: gemeinsam)",
+  imap_pass: "Passwort (optional, Standard: gemeinsam)",
+  mail_save: "Mail-Konto speichern",
+  mail_test: "Testmail senden + IMAP pr\u00fcfen",
+  mail_saved: "Gespeichert.",
+  mail_err: "Fehler beim Speichern des Mail-Kontos",
+  mail_to: "Die Testmail geht an die Login-Adresse des PaperLedger-Kontos.",
   log_hint: "Zeigt ausschlie\u00dflich die Meldungen des eigenen Dienstes inklusive Update-L\u00e4ufen (journalctl) - keine Daten aus Paperless-ngx oder ezBookkeeping."
 },
 en: {
@@ -1650,6 +1878,31 @@ en: {
   log_none: "No entries yet - the service has not logged any activity so far.",
   log_dry: "Note: the service runs in dry-run mode - no bookings are created.",
   log_cols: ["Time", "Event"],
+  mail_section: "Mail account",
+  mail_open: "Open",
+  mail_close: "Close",
+  mail_hint: "SMTP sends mails (including the later password reset). IMAP is reserved for the later option to fetch invoices directly from the mailbox - configurable now, nothing reads it yet. Alternatively edit the [mail] section of setup.ini by hand.",
+  mail_user: "Mailbox login (shared)",
+  mail_pass: "Mailbox password",
+  mail_from: "Sender address (default: mailbox login)",
+  smtp_hdr: "SMTP (sending)",
+  smtp_host: "Server",
+  smtp_port: "Port",
+  smtp_tls: "Encryption",
+  smtp_user: "User (optional, default: shared)",
+  smtp_pass: "Password (optional, default: shared)",
+  imap_hdr: "IMAP (reading - reserved)",
+  imap_host: "Server",
+  imap_port: "Port",
+  imap_tls: "Encryption",
+  imap_folder: "Folder",
+  imap_user: "User (optional, default: shared)",
+  imap_pass: "Password (optional, default: shared)",
+  mail_save: "Save mail account",
+  mail_test: "Send test mail + check IMAP",
+  mail_saved: "Saved.",
+  mail_err: "Could not save the mail account",
+  mail_to: "The test mail goes to the login address of the PaperLedger account.",
   log_hint: "Shows only the messages of the paperledger service itself, including update runs (journalctl) - no data from Paperless-ngx or ezBookkeeping."
 }};
 
@@ -1710,11 +1963,111 @@ function applyI18n(){
   document.getElementById("updClose").textContent = t("upd_close");
   document.getElementById("updGo").textContent = t("upd_start");
   document.getElementById("verChgTitle").textContent = t("ver_latest");
+  document.getElementById("lblMailSec").textContent = t("mail_section");
+  document.getElementById("mailToggle").textContent =
+    document.getElementById("mailBox").classList.contains("hidden") ? t("mail_open") : t("mail_close");
+  document.getElementById("mailHint").textContent = t("mail_hint");
+  document.getElementById("lblMailUser").textContent = t("mail_user");
+  document.getElementById("lblMailFrom").textContent = t("mail_from");
+  document.getElementById("lblMailPass").textContent = t("mail_pass");
+  document.getElementById("lblSmtpHdr").textContent = t("smtp_hdr");
+  document.getElementById("lblSmtpHost").textContent = t("smtp_host");
+  document.getElementById("lblSmtpPort").textContent = t("smtp_port");
+  document.getElementById("lblSmtpTls").textContent = t("smtp_tls");
+  document.getElementById("lblSmtpUser").textContent = t("smtp_user");
+  document.getElementById("lblSmtpPass").textContent = t("smtp_pass");
+  document.getElementById("lblImapHdr").textContent = t("imap_hdr");
+  document.getElementById("lblImapHost").textContent = t("imap_host");
+  document.getElementById("lblImapPort").textContent = t("imap_port");
+  document.getElementById("lblImapTls").textContent = t("imap_tls");
+  document.getElementById("lblImapFolder").textContent = t("imap_folder");
+  document.getElementById("lblImapUser").textContent = t("imap_user");
+  document.getElementById("lblImapPass").textContent = t("imap_pass");
+  document.getElementById("mailSave").textContent = t("mail_save");
+  document.getElementById("mailTest").textContent = t("mail_test");
+  document.getElementById("mailTo").textContent = t("mail_to");
 }
 
-document.getElementById("settingsBtn").onclick = () => {
-  document.getElementById("settingsCard").classList.toggle("hidden");
+let mailLoaded = false;
+function fillMail(r){
+  const set = (id, v) => { document.getElementById(id).value = v == null ? "" : v; };
+  set("mMailUser", r.mail_user); set("mMailFrom", r.mail_from);
+  set("mSmtpHost", r.smtp_host); set("mSmtpPort", r.smtp_port);
+  set("mSmtpUser", r.smtp_user);
+  set("mImapHost", r.imap_host); set("mImapPort", r.imap_port);
+  set("mImapFolder", r.imap_folder); set("mImapUser", r.imap_user);
+  document.getElementById("mSmtpTls").value = r.smtp_tls || "starttls";
+  document.getElementById("mImapTls").value = r.imap_tls || "ssl";
+  set("mMailPass", ""); set("mSmtpPass", ""); set("mImapPass", "");
+  document.getElementById("mMailPass").placeholder = r.mail_pass_set ? t("tok_kept") : "";
+  document.getElementById("mSmtpPass").placeholder = r.smtp_pass_set ? t("tok_kept") : "";
+  document.getElementById("mImapPass").placeholder = r.imap_pass_set ? t("tok_kept") : "";
+}
+async function loadMail(force){
+  if (mailLoaded && !force) return;
+  try {
+    const r = await api("/api/mailconfig");
+    if (!r.error){ fillMail(r); mailLoaded = true; }
+  } catch (e) { /* Login-Fehler zeigt api() */ }
+}
+function mailFields(){
+  return {
+    mail_user: document.getElementById("mMailUser").value.trim(),
+    mail_from: document.getElementById("mMailFrom").value.trim(),
+    mail_pass: document.getElementById("mMailPass").value,
+    smtp_host: document.getElementById("mSmtpHost").value.trim(),
+    smtp_port: document.getElementById("mSmtpPort").value.trim(),
+    smtp_tls: document.getElementById("mSmtpTls").value,
+    smtp_user: document.getElementById("mSmtpUser").value.trim(),
+    smtp_pass: document.getElementById("mSmtpPass").value,
+    imap_host: document.getElementById("mImapHost").value.trim(),
+    imap_port: document.getElementById("mImapPort").value.trim(),
+    imap_tls: document.getElementById("mImapTls").value,
+    imap_folder: document.getElementById("mImapFolder").value.trim(),
+    imap_user: document.getElementById("mImapUser").value.trim(),
+    imap_pass: document.getElementById("mImapPass").value
+  };
+}
+async function saveMail(){
+  const st = document.getElementById("mailStatus");
+  const b = document.getElementById("mailSave");
+  if (b.disabled) return;
+  b.disabled = true;
+  st.className = "status"; st.textContent = t("testing");
+  try {
+    const r = await api("/api/mailconfig", mailFields());
+    if (r.error){ st.className = "status err"; st.textContent = t("mail_err") + ": " + r.error; return; }
+    fillMail(r);
+    st.className = "status ok"; st.textContent = t("mail_saved");
+  } finally { b.disabled = false; }
+}
+async function testMail(){
+  const st = document.getElementById("mailStatus");
+  const b = document.getElementById("mailTest");
+  if (b.disabled) return;
+  b.disabled = true;
+  st.className = "status"; st.textContent = t("testing");
+  try {
+    const r = await api("/api/mailtest", {});
+    if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
+    st.className = "status " + (r.ok ? "ok" : "err");
+    st.textContent = "SMTP: " + r.smtp + (r.imap ? " | IMAP: " + r.imap : "");
+  } finally { b.disabled = false; }
+}
+
+document.getElementById("settingsBtn").onclick = function(){
+  const card = document.getElementById("settingsCard");
+  const open = !card.classList.toggle("hidden");
+  if (open && data.logged) loadMail(false);
 };
+document.getElementById("mailToggle").onclick = async function(){
+  const box = document.getElementById("mailBox");
+  const open = !box.classList.toggle("hidden");
+  this.textContent = t(open ? "mail_close" : "mail_open");
+  if (open) await loadMail(false);
+};
+document.getElementById("mailSave").onclick = saveMail;
+document.getElementById("mailTest").onclick = testMail;
 document.getElementById("selLang").onchange = function(){
   localStorage.setItem("pl_lang", this.value); LANG = this.value;
   applyI18n();
@@ -2589,6 +2942,11 @@ class Handler(BaseHTTPRequestHandler):
                              "config": config,
                              "webhook_url": "http://%s:%d/webhook/paperless"
                                             % (container_ip(), BRIDGE_PORT)})
+        elif self.path == "/api/mailconfig":
+            if not self._authed():
+                self._json(401, {"error": "not logged in"})
+                return
+            self._json(200, do_mailconfig_get())
         else:
             self._json(404, {"error": "not found"})
 
@@ -2697,6 +3055,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, {"ok": True, "channel": ch})
             else:
                 self._json(500, {"error": "could not write the .env"})
+        elif self.path == "/api/mailconfig":
+            self._json(200, do_mailconfig_post(payload))
+        elif self.path == "/api/mailtest":
+            self._json(200, do_mailtest())
         elif self.path == "/api/updatecheck":
             # lang waehlt die Changelog-Sprache (CHANGELOG_DE.md / CHANGELOG.md)
             self._json(200, do_updatecheck(payload.get("lang", "en")))
