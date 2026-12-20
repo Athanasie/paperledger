@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0d"
+VERSION="0.1.0e"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -1312,13 +1312,17 @@ _PDFTOPPM_MISSING_LOGGED = False
 
 
 def pdf_to_png_pages(pdf_bytes: bytes, max_pages: int = 3,
-                     dpi: int = 120):
-    """Konvertiert die ersten Seiten eines PDF in PNG-Bytes [(name, bytes)].
+                     dpi: int = 110):
+    """Konvertiert die ersten Seiten eines PDF in JPEG-Bytes [(name, bytes)].
 
     ezBookkeeping akzeptiert fuer Buchungsbelege nur Bilder - PDFs werden
-    darum im Container per poppler-utils (pdftoppm) gerendert. Fehlt das
-    Werkzeug oder schlaegt die Konvertierung fehl, wird [] geliefert: die
-    Buchung laeuft dann ohne Beleg weiter (Best effort, nie blockierend)."""
+    darum im Container per poppler-utils (pdftoppm) gerendert. JPEG statt
+    PNG: gescannte Seiten werden damit 5-10x kleiner - grosse Request-
+    Bodies lassen manche Reverse Proxys (nginx: client_max_body_size,
+    Standard 1 MB) die Verbindung mitten im Upload abbrechen, was sich
+    clientseitig als SSL-EOF-Fehler tarnt. Fehlt das Werkzeug oder
+    schlaegt die Konvertierung fehl, wird [] geliefert: die Buchung
+    laeuft dann ohne Beleg weiter (Best effort, nie blockierend)."""
     global _PDFTOPPM_MISSING_LOGGED
     if not pdf_bytes:
         return []
@@ -1336,18 +1340,30 @@ def pdf_to_png_pages(pdf_bytes: bytes, max_pages: int = 3,
             in_path = os.path.join(tmp, "beleg.pdf")
             with open(in_path, "wb") as fh:
                 fh.write(pdf_bytes)
-            subprocess.run(
-                ["pdftoppm", "-png", "-r", str(dpi), "-l", str(max_pages),
-                 in_path, os.path.join(tmp, "seite")],
-                check=True, capture_output=True, timeout=120)
+            # -jpegopt gibt es erst in neueren poppler-Versionen: ohne
+            # die Option noch einmal versuchen (dann Standardqualitaet).
+            last_exc = None
+            for extra in (["-jpegopt", "quality=85"], []):
+                try:
+                    subprocess.run(
+                        ["pdftoppm", "-jpeg", "-r", str(dpi),
+                         "-l", str(max_pages)] + extra +
+                        [in_path, os.path.join(tmp, "seite")],
+                        check=True, capture_output=True, timeout=120)
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+            if last_exc is not None:
+                raise last_exc
             for i in range(1, max_pages + 1):
-                p = os.path.join(tmp, "seite-%d.png" % i)
+                p = os.path.join(tmp, "seite-%d.jpg" % i)
                 if not os.path.exists(p):
                     break
                 with open(p, "rb") as fh:
-                    out.append(("seite-%d.png" % i, fh.read()))
+                    out.append(("seite-%d.jpg" % i, fh.read()))
     except Exception as exc:
-        LOG.warning("Buchungsbelege: PDF konnte nicht zu PNG konvertiert "
+        LOG.warning("Buchungsbelege: PDF konnte nicht zu JPEG konvertiert "
                     "werden (%s) - die Buchung erhaelt keinen Beleg.", exc)
         return []
     return out
@@ -1449,25 +1465,39 @@ def mail_to_pdf_bytes(subject: str, from_addr: str, date_s: str,
 
 
 def ebk_attach_pictures(cfg: "Config", backends: dict, pages: list) -> list:
-    """Laedt PNG-Seiten als ezBookkeeping-Bilder hoch und liefert die
+    """Laedt die Bild-Seiten als ezBookkeeping-Bilder hoch und liefert die
     pictureIds - Best effort: bei einem Fehler wird ohne (vollstaendigen)
     Beleg weitergebucht, die Buchung selbst bleibt unberuehrt."""
     if not (cfg.ebk_attachments and pages and "ebk" in backends):
         return []
     ids = []
-    for name, png in pages:
+    for name, img in pages:
+        size_kb = max(1, len(img) // 1024)
         try:
-            pid = backends["ebk"].upload_picture(png, name)
+            pid = backends["ebk"].upload_picture(img, name)
             if pid:
                 ids.append(pid)
             else:
                 LOG.warning("Buchungsbelege: ezBookkeeping lieferte zu "
                             "'%s' keine Bild-ID - Bild wird uebersprungen "
                             "(alte ezBookkeeping-Version?).", name)
+        except HTTPError as exc:
+            # z.B. 413: Request-Body zu gross (Reverse Proxy /
+            # client_max_body_size oder EBK-Gruppenlimit)
+            LOG.warning("Buchungsbelege: Bild '%s' (%d KB) wurde von "
+                        "ezBookkeeping abgewiesen (HTTP %s) - die Buchung "
+                        "erfolgt ohne (vollstaendigen) Beleg. Bei 413: "
+                        "Body-Limit des Reverse Proxys pruefen "
+                        "(nginx: client_max_body_size).",
+                        name, size_kb, exc.code)
         except Exception as exc:
-            LOG.warning("Buchungsbelege: Bild '%s' konnte nicht zu "
-                        "ezBookkeeping hochgeladen werden (%s) - die Buchung "
-                        "erfolgt ohne (vollstaendigen) Beleg.", name, exc)
+            LOG.warning("Buchungsbelege: Bild '%s' (%d KB) konnte nicht zu "
+                        "ezBookkeeping hochgeladen werden (%s: %s) - die "
+                        "Buchung erfolgt ohne (vollstaendigen) Beleg. "
+                        "Abgebrochene Verbindungen mitten im Upload "
+                        "deuten auf ein Body-Limit des Reverse Proxys "
+                        "(nginx: client_max_body_size).",
+                        name, size_kb, type(exc).__name__, exc)
     return ids
 
 
@@ -1570,13 +1600,13 @@ class EzBookkeeping:
         return str(tx_id) if tx_id else ""
 
     def upload_picture(self, image_bytes: bytes, filename: str) -> str:
-        """Laedt ein Bild (PNG) als Buchungsbeleg hoch und liefert die
+        """Laedt ein Bild (JPEG) als Buchungsbeleg hoch und liefert die
         pictureId zurueck (multipart/form-data, Feld 'picture' - siehe
         ezBookkeeping-API 'transactions/pictures/upload.json'). ezBookkeeping
         akzeptiert nur Bildformate (jpg/png/gif/webp), keine PDFs."""
         boundary = "----paperledger" + uuid.uuid4().hex
         head = ("--%s\r\nContent-Disposition: form-data; name=\"picture\"; "
-                "filename=\"%s\"\r\nContent-Type: image/png\r\n\r\n"
+                "filename=\"%s\"\r\nContent-Type: image/jpeg\r\n\r\n"
                 % (boundary, filename)).encode("ascii")
         tail = ("\r\n--%s--\r\n" % boundary).encode("ascii")
         req = urlreq.Request(
@@ -3396,10 +3426,10 @@ def selftest() -> int:
           long_pdf.count(b"/Type /Page ") > 1, True)
 
     if shutil.which("pdftoppm"):
-        pngs = pdf_to_png_pages(mail_pdf, max_pages=2)
-        check("Belege: pdftoppm liefert PNG", len(pngs) >= 1, True)
-        if pngs:
-            check("Belege: PNG-Signatur", pngs[0][1][:4], b"\x89PNG")
+        pics = pdf_to_png_pages(mail_pdf, max_pages=2)
+        check("Belege: pdftoppm liefert JPEG", len(pics) >= 1, True)
+        if pics:
+            check("Belege: JPEG-Signatur (SOI)", pics[0][1][:3], b"\xff\xd8\xff")
     else:
         print("SKIP  Belege: pdftoppm nicht vorhanden (Container-Test)")
 
@@ -7105,7 +7135,7 @@ de: {
   max_lbl: "Maximalbetrag pro Buchung (EUR, 0 = aus)",
   max_hint: "Buchungen über diesem Betrag werden NICHT gebucht, sondern nur protokolliert - als Rückhalter gegen falsch erkannte Beträge.",
   att_lbl: "Belege an ezBookkeeping-Buchungen anhängen",
-  att_hint: "Lädt das Rechnungs-PDF (Dokumente und Mail-Anhänge, bis zu 3 Seiten als PNG) bzw. ein Rendering der Mail (Betreff, Absender, Datum, Text) als Bild zur Buchung hoch. Benötigt poppler-utils im Container (Installer/update installieren es mit) und funktioniert NUR mit https-Adresse von ezBookkeeping - unverschlüsselt werden keine Belege versendet. Bei Fehlern wird ohne Beleg gebucht.",
+  att_hint: "Lädt das Rechnungs-PDF (Dokumente und Mail-Anhänge, bis zu 3 Seiten als JPG) bzw. ein Rendering der Mail (Betreff, Absender, Datum, Text) als Bild zur Buchung hoch. Benötigt poppler-utils im Container (Installer/update installieren es mit) und funktioniert NUR mit https-Adresse von ezBookkeeping - unverschlüsselt werden keine Belege versendet. Bei Fehlern wird ohne Beleg gebucht.",
   stat_line: "Buchungen gesamt: {n} (davon aus Mails: {m}) | Summe: {sum} EUR | Letzte: {last}",
   stat_disk: "Wenig Speicher: nur noch {g} GB frei.",
   save_btn: "Speichern und Br\u00fcckendienst starten",
@@ -7447,7 +7477,7 @@ en: {
   max_lbl: "Maximum per booking (EUR, 0 = off)",
   max_hint: "Bookings above this amount are NOT booked, only logged - a safety net against wrongly detected amounts.",
   att_lbl: "Attach receipts to ezBookkeeping bookings",
-  att_hint: "Uploads the invoice PDF (documents and mail attachments, up to 3 pages as PNG) or a rendering of the mail (subject, sender, date, text) as a picture with the booking. Requires poppler-utils in the container (installer/update install it) and works ONLY with an https ezBookkeeping address - receipts are never sent unencrypted. On errors the booking goes through without a receipt.",
+  att_hint: "Uploads the invoice PDF (documents and mail attachments, up to 3 pages as JPG) or a rendering of the mail (subject, sender, date, text) as a picture with the booking. Requires poppler-utils in the container (installer/update install it) and works ONLY with an https ezBookkeeping address - receipts are never sent unencrypted. On errors the booking goes through without a receipt.",
   stat_line: "Bookings total: {n} (from mails: {m}) | Sum: {sum} EUR | Last: {last}",
   stat_disk: "Low disk space: only {g} GB free.",
   save_btn: "Save and start the bridge service",
@@ -10783,7 +10813,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0d' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0e' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

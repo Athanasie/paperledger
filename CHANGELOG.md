@@ -31,6 +31,15 @@ and this project adheres to
   the installer header/summary mention both booking targets.
 
 ### Fixed
+- Receipt uploads failed on proxies with a small request body limit:
+  scanned pages rendered as 120 DPI PNGs are easily larger than 1 MB
+  (the nginx default client_max_body_size) - the proxy then drops the
+  connection mid-upload, which shows up client-side as a misleading
+  SSL EOF error. Receipts are now rendered as JPEGs (quality 85,
+  110 DPI), typically 5-10x smaller; the warning logs the picture
+  size and the HTTP status code (a 413 is named explicitly with the
+  client_max_body_size hint).
+
 ### Fixed
 - Receipt bootstrap: the update command installs poppler-utils on EVERY
   run now - including 'Already up to date'. The installation shipped

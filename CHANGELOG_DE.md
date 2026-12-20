@@ -33,6 +33,15 @@ und dieses Projekt folgt
   Installer-Kopf und -Zusammenfassung nennen beide Buchungsziele.
 
 ### Behoben
+- Beleg-Uploads scheiterten an Proxys mit kleinem Body-Limit: Als
+  120-DPI-PNGs sind gescannte Seiten schnell groesser als 1 MB (nginx-
+  Standard client_max_body_size) - der Proxy bricht die Verbindung
+  mitten im Upload ab, was clientseitig als irrefuehrender SSL-EOF-
+  Fehler erscheint. Belege werden jetzt als JPEG gerendert (Qualitaet
+  85, 110 DPI), typischerweise 5-10x kleiner; die Warnung loggt die
+  Bildgroesse und den HTTP-Status (eine 413 wird mit dem Hinweis auf
+  client_max_body_size ausdruecklich benannt).
+
 ### Behoben
 - Belege-Bootstrap: Der update-Befehl installiert poppler-utils jetzt
   bei JEDEM Aufruf - auch bei 'Already up to date'. Die mit 0.1.0c
