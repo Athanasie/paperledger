@@ -19,6 +19,11 @@ and this project adheres to
   describes itself as "automatic bookings (documents and mails)" and
   the installer header/summary mention both booking targets.
 
+### Fixed
+- Backups: the "created" column showed the container time (UTC) -
+  the timestamps are now formatted in the configured timezone
+  (EBK_TIMEZONE, like the auto-update timer) and match the local time.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added

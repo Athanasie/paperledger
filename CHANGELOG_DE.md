@@ -21,6 +21,13 @@ und dieses Projekt folgt
   beschreibt sich als "automatic bookings (documents and mails)" und
   Installer-Kopf und -Zusammenfassung nennen beide Buchungsziele.
 
+### Behoben
+- Backups: Die Spalte "Erstellt" zeigte die Container-Zeit (UTC) - die
+  Zeitstempel werden jetzt in der konfigurierten Zeitzone formatiert
+  (EBK_TIMEZONE, wie beim Auto-Update-Timer) und entsprechen der
+  lokalen Zeit.
+
+
 ## [0.1.0] - 2026-12-20
 
 ### Hinzugefügt

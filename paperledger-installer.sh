@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0a"
+VERSION="0.1.0b"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -4780,7 +4780,16 @@ def _backup_create():
 
 def _backup_list(limit=10):
     """Die letzten Backups, neueste zuerst (Sortierung nach Aenderungszeit,
-    damit umbenannte Backups ihre Position behalten)."""
+    damit umbenannte Backups ihre Position behalten). 'created' wird in der
+    konfigurierten Zeitzone formatiert (EBK_TIMEZONE, wie beim Auto-Update-
+    Timer): Debian-LXC laufen standardmaessig auf UTC, der Nutzer sieht
+    sonst eine um Stunden verschobene Zeit."""
+    zone = None
+    try:
+        from zoneinfo import ZoneInfo
+        zone = ZoneInfo(env_read("EBK_TIMEZONE") or "Europe/Berlin")
+    except Exception:
+        zone = None
     out = []
     try:
         names = [n for n in os.listdir(BACKUP_DIR) if n.endswith(".tar.gz")]
@@ -4795,8 +4804,13 @@ def _backup_list(limit=10):
             continue
     entries.sort(reverse=True)
     for mt, n, sz in entries[:max(1, limit)]:
+        if zone is not None:
+            from datetime import datetime
+            created = datetime.fromtimestamp(mt, zone).strftime("%Y-%m-%d %H:%M")
+        else:
+            created = time.strftime("%Y-%m-%d %H:%M", time.localtime(mt))
         out.append({"name": n,
-                    "created": time.strftime("%Y-%m-%d %H:%M", time.localtime(mt)),
+                    "created": created,
                     "size": sz})
     return out
 
@@ -10432,7 +10446,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0a' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0b' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by
