@@ -38,6 +38,21 @@ ezBookkeeping (Ausgangsbuchung mit Tag "Paperless")
 - Alle automatisch erzeugten Buchungen erhalten ein Tag (Standard: "Paperless")
   und einen Kommentar mit Referenz auf das Paperless-Dokument
 
+## Screenshots
+
+**Einrichtung: Kategorie je Absender mit Top-5-Vorschlägen - statt das
+CATEGORY_MAP-JSON von Hand zu schreiben**
+![Kategorie je Absender mit Vorschlägen](docs/img/booking-categories.png)
+
+**Workflow-Anleitung für Paperless-ngx (Schritt 4 der Einrichtung, mit
+kopierfertigen Platzhaltern)**
+![Workflow-Anleitung für Paperless-ngx](docs/img/workflow-instructions.png)
+
+**Aktivitätsprotokoll: empfangene Webhooks, verarbeitete Dokumente,
+Buchungen und Update-Läufe - ohne Daten aus Paperless-ngx oder
+ezBookkeeping auszulesen**
+![Aktivitätsprotokoll](docs/img/activity-log.png)
+
 ## Referenz für die Einrichtung
 
 **Vor der Installation muss nichts vorbereitet werden.** Der LXC-Installer

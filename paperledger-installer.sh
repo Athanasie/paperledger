@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.8b"
+VERSION="0.0.8c"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -4371,7 +4371,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.8b' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.8c' > "$TMP/stage/VERSION"
 
 
 cat > "$TMP/stage/update" <<'UPDATE_EOF'

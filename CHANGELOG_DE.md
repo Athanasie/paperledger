@@ -16,6 +16,11 @@ und dieses Projekt folgt
   geändert und warum, verlinktes Issue und eine Checkliste
   (Nightly-Branch, beide Changelogs, Syntax-Prüfungen, keine Secrets,
   Projekt-Scope, End-to-End-Installation).
+- README (EN/DE): Screenshot-Abschnitte mit der Einrichtungsseite
+  (Live-Validierung), dem Options-/Update-Bereich und dem
+  Aktivitätsprotokoll (EN) sowie der Kategorie-Zuordnung je Absender,
+  der Workflow-Anleitung für Paperless-ngx und dem Aktivitätsprotokoll
+  (DE).
 - Aktivitätsprotokoll: das Journal der transienten Update-Unit
   (paperledger-update) fließt in das Brückendienst-Protokoll mit ein -
   Update-Läufe (Downloads, Health-Check, „Update complete") erscheinen

@@ -37,6 +37,20 @@ ezBookkeeping (expense with tag "Paperless")
 - All automatically created bookings carry a tag (default: "Paperless")
   and a comment referencing the Paperless document
 
+## Screenshots
+
+**Setup page: URLs and API tokens are validated live, with hints on
+where to find each token**
+![Setup page: services step with live validation](docs/img/setup-services.png)
+
+**Options: update channel, "Latest changes" and the one-click update
+(including the switch back to the latest Main release)**
+![Options: update channel, latest changes, perform update](docs/img/options-update.png)
+
+**Activity log: webhooks received, documents processed, bookings and
+update runs - nothing is read from Paperless-ngx or ezBookkeeping**
+![Activity log](docs/img/activity-log.png)
+
 ## Setup reference
 
 **Nothing has to be prepared before the installation.** The LXC installer

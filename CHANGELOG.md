@@ -14,6 +14,10 @@ and this project adheres to
   changed and why, linked issue, and a checklist (nightly branch,
   both changelogs, syntax checks, no secrets, project scope,
   end-to-end install).
+- README (EN/DE): screenshots section with the setup page (live
+  validation), the options/update section and the activity log (EN)
+  and the per-correspondent category assignment, the Paperless-ngx
+  workflow instructions and the activity log (DE).
 - Activity log: the journal of the transient update unit
   (paperledger-update) is merged into the bridge service log, so
   update runs (downloads, health check, "Update complete") show up
