@@ -204,6 +204,335 @@ def auth_save(a):
     os.chmod(AUTH_PATH, 0o600)
 
 
+# ---------------------------------------------------------------------------
+# QR code (byte mode, ECC M, versions 1-10) - pure stdlib encoder.
+# Structure follows ISO/IEC 18004; verified module-by-module against
+# the reference implementation (pip package "qrcode") - the reference
+# is a local verification tool only, NOT part of the product.
+# ---------------------------------------------------------------------------
+
+QR_BLOCKS = {
+    # version: [(anzahl_bloecke, datencodeworte, ecc_laenge), ...]
+    1: [(1, 16, 10)],
+    2: [(1, 28, 16)],
+    3: [(1, 44, 26)],
+    4: [(2, 32, 18)],
+    5: [(2, 43, 24)],
+    6: [(4, 27, 16)],
+    7: [(4, 31, 18)],
+    8: [(2, 38, 22), (2, 39, 22)],
+    9: [(3, 36, 22), (2, 37, 22)],
+    10: [(4, 43, 26), (1, 44, 26)],
+}
+QR_ALIGN = {
+    1: [], 2: [6, 18], 3: [6, 22], 4: [6, 26], 5: [6, 30], 6: [6, 34],
+    7: [6, 22, 38], 8: [6, 24, 42], 9: [6, 26, 46], 10: [6, 28, 50],
+}
+
+# ---- GF(256), Generatorpolynom 0x11d (QR-Standard) ----
+GF_EXP = [0] * 512
+GF_LOG = [0] * 256
+_x = 1
+for _i in range(255):
+    GF_EXP[_i] = _x
+    GF_LOG[_x] = _i
+    _x <<= 1
+    if _x & 0x100:
+        _x ^= 0x11D
+for _i in range(255, 512):
+    GF_EXP[_i] = GF_EXP[_i - 255]
+
+
+def gf_mul(a, b):
+    if a == 0 or b == 0:
+        return 0
+    return GF_EXP[GF_LOG[a] + GF_LOG[b]]
+
+
+def rs_generator(degree):
+    """Generatorpolynom (fallende Koeffizienten, g[0] == 1)."""
+    g = [1]
+    for i in range(degree):
+        a = GF_EXP[i]
+        ng = [0] * (len(g) + 1)
+        for j in range(len(g)):
+            ng[j] ^= g[j]                 # x * g (hoehere Potenz)
+            ng[j + 1] ^= gf_mul(g[j], a)  # a^i * g
+        g = ng
+    return g
+
+
+def rs_ecc(data, degree):
+    g = rs_generator(degree)
+    res = list(data) + [0] * degree
+    for i in range(len(data)):
+        coef = res[i]
+        if coef:
+            for j in range(1, len(g)):
+                res[i + j] ^= gf_mul(g[j], coef)
+    return res[len(data):]
+
+
+def _bitstream(data, version, dcount):
+    """Modus 0100 (Byte), Laengenfeld, Daten, Terminator, Padbytes."""
+    bits = []
+    def add(val, n):
+        for k in range(n - 1, -1, -1):
+            bits.append((val >> k) & 1)
+    add(4, 4)
+    add(len(data), 8 if version <= 9 else 16)
+    for b in data:
+        add(b, 8)
+    add(0, min(4, dcount * 8 - len(bits)))
+    while len(bits) % 8:
+        bits.append(0)
+    out = bytearray()
+    for i in range(0, len(bits), 8):
+        v = 0
+        for b in bits[i:i + 8]:
+            v = (v << 1) | b
+        out.append(v)
+    pad = 0xEC
+    while len(out) < dcount:
+        out.append(pad)
+        pad = 0x11 if pad == 0xEC else 0xEC
+    return list(out)
+
+
+def _codewords(data, version):
+    blocks = []
+    pos = 0
+    for count, dlen, elen in QR_BLOCKS[version]:
+        for _ in range(count):
+            blocks.append((data[pos:pos + dlen], elen))
+            pos += dlen
+    assert pos == len(data), "Daten passen nicht in die Bloecke"
+    maxlen = max(len(b[0]) for b in blocks)
+    maxecc = max(b[1] for b in blocks)
+    out = []
+    for i in range(maxlen):
+        for data_blk, _ in blocks:
+            if i < len(data_blk):
+                out.append(data_blk[i])
+    eccs = [rs_ecc(d, e) for d, e in blocks]
+    for i in range(maxecc):
+        for e in eccs:
+            if i < len(e):
+                out.append(e[i])
+    return out
+
+
+def qr_build(text, mask=None):
+    """Liefert (matrix, version, gewaehlte_maske). matrix: 0/1-Listen."""
+    data = text.encode("utf-8")
+    version = None
+    for v in range(1, 11):
+        dcount = sum(cnt * dlen for cnt, dlen, _ in QR_BLOCKS[v])
+        need = 4 + (8 if v <= 9 else 16) + 8 * len(data)
+        if need <= dcount * 8:
+            version = v
+            break
+    if version is None:
+        raise ValueError("text too long for QR versions 1-10 (max. ~210 bytes)")
+    dcount = sum(cnt * dlen for cnt, dlen, _ in QR_BLOCKS[version])
+    stream = _bitstream(data, version, dcount)
+    codewords = _codewords(stream, version)
+    size = 17 + 4 * version
+
+    def fresh():
+        m = [[None] * size for _ in range(size)]
+        f = [[False] * size for _ in range(size)]
+        return m, f
+
+    def reserve_patterns(m, f):
+        # Finder + Separatoren
+        for (r0, c0) in ((0, 0), (0, size - 7), (size - 7, 0)):
+            for dr in range(-1, 8):
+                for dc in range(-1, 8):
+                    r, c = r0 + dr, c0 + dc
+                    if 0 <= r < size and 0 <= c < size:
+                        dark = 0 <= dr <= 6 and 0 <= dc <= 6 and (
+                            dr in (0, 6) or dc in (0, 6) or
+                            (2 <= dr <= 4 and 2 <= dc <= 4))
+                        m[r][c] = 1 if dark else 0
+                        f[r][c] = True
+        # Timing
+        for i in range(size):
+            if not f[6][i]:
+                m[6][i] = 1 if i % 2 == 0 else 0
+                f[6][i] = True
+            if not f[i][6]:
+                m[i][6] = 1 if i % 2 == 0 else 0
+                f[i][6] = True
+        # Alignment (ohne Ueberlappung mit Findern)
+        for r in QR_ALIGN[version]:
+            for c in QR_ALIGN[version]:
+                if (r <= 8 and c <= 8) or (r <= 8 and c >= size - 9) or \
+                   (r >= size - 9 and c <= 8):
+                    continue
+                for dr in range(-2, 3):
+                    for dc in range(-2, 3):
+                        m[r + dr][c + dc] = 1 if (abs(dr) == 2 or abs(dc) == 2
+                                                  or (dr == 0 and dc == 0)) else 0
+                        f[r + dr][c + dc] = True
+        # Dunkelmodul
+        m[size - 8][8] = 1
+        f[size - 8][8] = True
+        # Formatbereiche reservieren (inkl. (8,8) - dort sitzt Bit 7)
+        for i in range(9):
+            f[8][i] = True
+            f[i][8] = True
+        for i in range(8):
+            f[8][size - 1 - i] = True
+            f[size - 1 - i][8] = True
+
+    def place_data(m, f):
+        bits = []
+        for cw in codewords:
+            for k in range(7, -1, -1):
+                bits.append((cw >> k) & 1)
+        idx = 0
+        col = size - 1
+        up = True
+        while col > 0:
+            if col == 6:
+                col -= 1
+                continue
+            rows = range(size - 1, -1, -1) if up else range(size)
+            for r in rows:
+                for dc in (0, -1):
+                    c = col + dc
+                    if not f[r][c]:
+                        m[r][c] = bits[idx] if idx < len(bits) else 0
+                        idx += 1
+            col -= 2
+            up = not up
+
+    def format_bits(msk):
+        d = (0 << 3) | msk            # ECC M = 00, dann Maske
+        v = d << 10
+        for i in range(4, -1, -1):
+            if (v >> (i + 10)) & 1:
+                v ^= 0x537 << i
+        return ((d << 10) | v) ^ 0x5412
+
+    def place_format(m, f, msk):
+        fv = format_bits(msk)
+        b = [(fv >> k) & 1 for k in range(14, -1, -1)]   # b[0]=MSB
+        for i in range(6):
+            m[8][i] = b[i]
+            f[8][i] = True
+        m[8][7] = b[6]
+        m[8][8] = b[7]
+        m[7][8] = b[8]
+        for i in range(6):
+            m[5 - i][8] = b[9 + i]
+        for i in range(7):
+            m[size - 1 - i][8] = b[i]
+        for i in range(8):
+            m[8][size - 8 + i] = b[7 + i]
+
+    def place_version(m, f):
+        if version < 7:
+            return
+        d = version << 12
+        for i in range(5, -1, -1):
+            if (d >> (i + 12)) & 1:
+                d ^= 0x1F25 << i
+        v = (version << 12) | (d & 0xFFF)
+        vb = [(v >> k) & 1 for k in range(18)]   # LSB zuerst (wie die Platzierung)
+        for i in range(18):
+            r, c = i // 3, size - 11 + (i % 3)
+            m[r][c] = vb[i]
+            f[r][c] = True
+            r2, c2 = size - 11 + (i % 3), i // 3
+            m[r2][c2] = vb[i]
+            f[r2][c2] = True
+
+    MASKS = [
+        lambda i, j: (i + j) % 2 == 0,
+        lambda i, j: i % 2 == 0,
+        lambda i, j: j % 3 == 0,
+        lambda i, j: (i + j) % 3 == 0,
+        lambda i, j: (i // 2 + j // 3) % 2 == 0,
+        lambda i, j: (i * j) % 2 + (i * j) % 3 == 0,
+        lambda i, j: ((i * j) % 2 + (i * j) % 3) % 2 == 0,
+        lambda i, j: ((i * j) % 3 + (i + j) % 2) % 2 == 0,
+    ]
+
+    def penalty(m):
+        score = 0
+        cols = [[m[r][c] for r in range(size)] for c in range(size)]
+        for grid in (m, cols):
+            for row in grid:
+                run = 1
+                for i in range(1, len(row)):
+                    if row[i] == row[i - 1]:
+                        run += 1
+                    else:
+                        if run >= 5:
+                            score += 3 + (run - 5)
+                        run = 1
+                if run >= 5:
+                    score += 3 + (run - 5)
+        for r in range(size - 1):
+            for c in range(size - 1):
+                v = m[r][c]
+                if m[r][c + 1] == v and m[r + 1][c] == v and m[r + 1][c + 1] == v:
+                    score += 3
+        pat1 = [1, 0, 1, 1, 1, 0, 1, 0, 0, 0, 0]
+        pat2 = [0, 0, 0, 0, 1, 0, 1, 1, 1, 0, 1]
+        for grid in (m, cols):
+            for row in grid:
+                for i in range(len(row) - 10):
+                    seg = row[i:i + 11]
+                    if seg == pat1 or seg == pat2:
+                        score += 40
+        dark = sum(sum(r) for r in m)
+        pct = dark * 100.0 / (size * size)
+        prev = int(abs(pct - 50) / 5) * 10
+        # ISO definiert k * 10 mit k = floor(|prozent-50| / 5), aber mit
+        # Abrunden auf ganze 5%-Schritte - der Standard nutzt floor:
+        score += prev
+        return score
+
+    best = None
+    for msk in (range(8) if mask is None else [mask]):
+        m, f = fresh()
+        reserve_patterns(m, f)
+        place_version(m, f)
+        place_data(m, f)
+        place_format(m, f, msk)
+        fn = MASKS[msk]
+        for r in range(size):
+            for c in range(size):
+                if not f[r][c] and fn(r, c):
+                    m[r][c] = 1 - m[r][c]
+        if mask is not None:
+            return m, version, msk
+        p = penalty(m)
+        if best is None or p < best[0]:
+            best = (p, m, msk)
+    return best[1], version, best[2]
+
+
+def qr_svg(text, border=4):
+    """QR als SVG (weisser Rand, ein Pfad fuer die dunklen Module)."""
+    m, version, msk = qr_build(text)
+    size = len(m)
+    total = size + 2 * border
+    parts = []
+    for r in range(size):
+        for c in range(size):
+            if m[r][c]:
+                parts.append("M%d %dh1v1h-1z" % (c + border, r + border))
+    return ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" '
+            'width="%d" height="%d" shape-rendering="crispEdges">'
+            '<rect width="%d" height="%d" fill="#fff"/>'
+            '<path d="%s"/></svg>'
+            % (total, total, total * 4, total * 4, total, total, "".join(parts)))
+
+
 def create_session():
     tok = secrets.token_hex(32)
     now = time.time()
@@ -1580,6 +1909,7 @@ border-radius:8px;padding:10px 14px;color:var(--dim);font-size:13px;margin-top:8
 .updbtns .sec{width:100%}
 .updchg{flex:1 1 320px;min-width:260px}
 .updchg .chg{max-height:17em}
+#totpQr svg{background:#fff;border-radius:6px;padding:6px;display:block;max-width:200px;height:auto}
 .tag{display:inline-block;background:var(--tag);border-radius:6px;padding:2px 8px;
 margin:2px 4px 2px 0;font-size:13px;cursor:pointer}
 .tag:hover{background:var(--acc);color:#fff}
@@ -1667,6 +1997,7 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
   </div>
   <div class="hidden" id="totpBox">
     <div class="hint" id="totpHint"></div>
+    <div id="totpQr" style="margin:10px 0"></div>
     <div class="mono" id="totpSecret" style="word-break:break-all"></div>
     <div class="row" style="margin-top:10px">
       <div><label id="lblTotpCode"></label><input type="text" id="totpCode" inputmode="numeric" maxlength="6" style="max-width:140px"></div>
@@ -2265,6 +2596,7 @@ async function totpStart(){
   const r = await api("/api/totpstart", {});
   if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
   totpMode = "enable";
+  document.getElementById("totpQr").innerHTML = r.qr || "";
   document.getElementById("totpSecret").textContent = r.secret;
   document.getElementById("totpHint").textContent = t("totp_hint_on");
   document.getElementById("lblTotpCode").textContent = t("totp_code");
@@ -2275,6 +2607,7 @@ async function totpStart(){
 }
 function totpAskOff(){
   totpMode = "disable";
+  document.getElementById("totpQr").innerHTML = "";
   document.getElementById("totpSecret").textContent = "";
   document.getElementById("totpHint").textContent = t("totp_hint_off");
   document.getElementById("lblTotpCode").textContent = t("totp_code");
@@ -3540,7 +3873,8 @@ class Handler(BaseHTTPRequestHandler):
                 for k in [k for k, v in TOTP_PENDING.items() if v[1] < now]:
                     del TOTP_PENDING[k]
                 TOTP_PENDING[tok] = [secret, now + TOTP_PENDING_TTL]
-            self._json(200, {"secret": secret, "uri": totp_uri(secret, a["email"])})
+            uri = totp_uri(secret, a["email"])
+            self._json(200, {"secret": secret, "uri": uri, "qr": qr_svg(uri)})
         elif self.path == "/api/totpverify":
             # activate 2FA (pending start) or - with mode="disable" -
             # disable it; both need a valid current code.

@@ -78,6 +78,12 @@ und dieses Projekt folgt
   Einmalcode ab, solange 2FA aktiv ist. Konsolen-Fallback bei
   verlorenem Authenticator: --disable-2fa (entfernt nur das
   2FA-Geheimnis; ein Passwort-Reset behält 2FA).
+- 2FA-Aktivierung: die Einrichtungsseite zeigt die otpauth-URI jetzt
+  als QR-Code neben dem Geheimschlüssel - direkt in die
+  Authenticator-App scannen. Der QR-Encoder ist Teil des Projekts
+  (reine Standardbibliothek, Byte-Modus, ECC-Stufe M, Versionen 1-10)
+  und wurde Modul für Modul gegen eine Referenz-Implementierung
+  geprüft; im Produkt steckt kein Drittanbieter-Code.
 
 ## [0.0.8] - 2026-12-20
 

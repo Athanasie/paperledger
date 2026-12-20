@@ -71,6 +71,12 @@ and this project adheres to
   login form asks for the one-time code while 2FA is active.
   Console fallback for a lost authenticator: --disable-2fa
   (removes only the 2FA secret; a password reset keeps 2FA).
+- 2FA activation: the setup page now shows the otpauth URI as a QR
+  code next to the secret - scan it directly into the authenticator
+  app. The QR encoder is part of the project (pure standard library,
+  byte mode, ECC level M, versions 1-10) and was verified
+  module-by-module against a reference implementation; no
+  third-party code ships in the product.
 
 ## [0.0.8] - 2026-12-20
 
