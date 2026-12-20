@@ -186,6 +186,16 @@ install -m 0644 "$TMP/paperledger.py" "$APP_DIR/paperledger.py"
 install -m 0644 "$TMP/setup_server.py" "$APP_DIR/setup_server.py"
 install -m 0644 "$TMP/VERSION" "$APP_DIR/VERSION"
 
+# poppler-utils nachziehen (pdftoppm rendert Rechnungs-PDFs zu PNG fuer
+# die Buchungsbelege bei ezBookkeeping - EBK nimmt nur Bilder). Best effort:
+# schlaegt es fehl, bucht die Bruecke weiterhin, nur ohne Beleg.
+if ! command -v pdftoppm >/dev/null 2>&1; then
+  echo "  installing poppler-utils (receipt rendering) ..."
+  apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq poppler-utils >/dev/null 2>&1 \
+    && echo "  poppler-utils installed." \
+    || echo "  NOTE: poppler-utils could not be installed - bookings work, but no receipts are attached to ezBookkeeping bookings."
+fi
+
 echo "  restarting services ..."
 systemctl daemon-reload 2>/dev/null || true
 systemctl restart paperledger || { rollback; echo "ERROR: service restart failed - rolled back to $LOCAL_VER."; exit 1; }

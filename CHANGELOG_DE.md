@@ -10,6 +10,17 @@ und dieses Projekt folgt
 
 ## [Unreleased]
 
+### Hinzugefügt
+- Belege an ezBookkeeping-Buchungen: Das Rechnungs-PDF (Dokumente und
+  Mail-Anhänge, bis zu 3 Seiten) bzw. ein Rendering der Mail (Betreff,
+  Absender, Datum, Text) wird als Bild hochgeladen und an die Buchung
+  angehängt (EBK nimmt nur Bilder - PDFs werden im Container per
+  poppler-utils/pdftoppm zu PNG gerendert; Installer und update-Befehl
+  installieren es mit). Schalter auf der Einstellungs-Seite 'Buchung';
+  erfordert eine https-Adresse von ezBookkeeping - unverschlüsselt
+  werden keine Belege versendet. Best effort: bei jedem Fehler wird
+  ohne Beleg gebucht.
+
 ### Geändert
 - Formulierungen generalisiert: Texte, die nur von Paperless-ngx und
   ezBookkeeping sprachen, nennen SparkyBudget jetzt gleichberechtigt mit -
@@ -26,7 +37,6 @@ und dieses Projekt folgt
   Zeitstempel werden jetzt in der konfigurierten Zeitzone formatiert
   (EBK_TIMEZONE, wie beim Auto-Update-Timer) und entsprechen der
   lokalen Zeit.
-
 
 ## [0.1.0] - 2026-12-20
 

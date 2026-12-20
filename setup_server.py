@@ -1558,6 +1558,11 @@ def _mailimport_cfg():
     except ValueError:
         cfg.max_booking_eur = 0.0
     cfg.max_booking_cents = int(round(cfg.max_booking_eur * 100))
+    # Buchungsbelege (Bilder an ezBookkeeping-Buchungen). Wirkt nur mit
+    # https-EBK-URL - das prueft die Bruecke zur Laufzeit selbst.
+    cfg.ebk_attachments = (
+        (env_read("EBK_ATTACHMENTS") or "false").lower()
+        in ("1", "true", "yes", "on"))
     return cfg
 
 
@@ -2113,6 +2118,7 @@ def env_write(cfg):
         "DRY_RUN=%s" % ("true" if cfg["dry_run"] else "false"),
         "AMOUNT_STRICT=%s" % ("true" if cfg["amount_strict"] else "false"),
         "MAX_BOOKING_EUR=%s" % (str(cfg.get("max_booking_eur") or "0").strip() or "0"),
+        "EBK_ATTACHMENTS=%s" % ("true" if cfg.get("ebk_attachments") else "false"),
         "",
         "# --- Mail-Import (Regeln bleiben beim Speichern erhalten) ---",
         "MAILIMPORT_ENABLED=%s" % ("true" if cfg["mailimport_enabled"] else "false"),
@@ -2799,6 +2805,15 @@ def do_save(cfg):
                    (env_read("MAILIMPORT_UNSEEN_ONLY") or "true").lower() in ("1", "true", "yes", "on"))
     cfg.setdefault("mailimport_mode", env_read("MAILIMPORT_MODE") or "auto")
     cfg.setdefault("mailimport_since_days", env_read("MAILIMPORT_SINCE_DAYS") or "7")
+    # Buchungsbelege (Bilder an ezBookkeeping-Buchungen): kommt mit dem
+    # Booking-Reiter/Assistent mit oder bleibt unveraendert. Wirkt nur
+    # mit https-EBK-URL - das prueft der Brueckendienst zur Laufzeit
+    # selbst (unverschlusselt werden keine Belege versendet).
+    cfg.setdefault("ebk_attachments",
+                   (env_read("EBK_ATTACHMENTS") or "false").lower()
+                   in ("1", "true", "yes", "on"))
+    cfg["ebk_attachments"] = str(cfg.get("ebk_attachments")).lower() in (
+        "1", "true", "yes", "on")
     # Auto-Update-Einstellungen bleiben beim Speichern der Dienste-
     # Konfiguration unveraendert (aktuellen .env-Stand uebernehmen;
     # geaendert werden sie ueber /api/autoupdate).
@@ -3642,6 +3657,8 @@ de: {
   strict_lbl: "AMOUNT_STRICT (nur an Schl\u00fcsselw\u00f6rter gebundene Betr\u00e4ge)",
   max_lbl: "Maximalbetrag pro Buchung (EUR, 0 = aus)",
   max_hint: "Buchungen über diesem Betrag werden NICHT gebucht, sondern nur protokolliert - als Rückhalter gegen falsch erkannte Beträge.",
+  att_lbl: "Belege an ezBookkeeping-Buchungen anhängen",
+  att_hint: "Lädt das Rechnungs-PDF (Dokumente und Mail-Anhänge, bis zu 3 Seiten als PNG) bzw. ein Rendering der Mail (Betreff, Absender, Datum, Text) als Bild zur Buchung hoch. Benötigt poppler-utils im Container (Installer/update installieren es mit) und funktioniert NUR mit https-Adresse von ezBookkeeping - unverschlüsselt werden keine Belege versendet. Bei Fehlern wird ohne Beleg gebucht.",
   stat_line: "Buchungen gesamt: {n} (davon aus Mails: {m}) | Summe: {sum} EUR | Letzte: {last}",
   stat_disk: "Wenig Speicher: nur noch {g} GB frei.",
   save_btn: "Speichern und Br\u00fcckendienst starten",
@@ -3982,6 +3999,8 @@ en: {
   strict_lbl: "AMOUNT_STRICT (only keyword-bound amounts)",
   max_lbl: "Maximum per booking (EUR, 0 = off)",
   max_hint: "Bookings above this amount are NOT booked, only logged - a safety net against wrongly detected amounts.",
+  att_lbl: "Attach receipts to ezBookkeeping bookings",
+  att_hint: "Uploads the invoice PDF (documents and mail attachments, up to 3 pages as PNG) or a rendering of the mail (subject, sender, date, text) as a picture with the booking. Requires poppler-utils in the container (installer/update install it) and works ONLY with an https ezBookkeeping address - receipts are never sent unencrypted. On errors the booking goes through without a receipt.",
   stat_line: "Bookings total: {n} (from mails: {m}) | Sum: {sum} EUR | Last: {last}",
   stat_disk: "Low disk space: only {g} GB free.",
   save_btn: "Save and start the bridge service",
@@ -5120,15 +5139,22 @@ function wtokHtml(){
    '<button class="sec" id="wgen">' + t("wgen") + '</button>';
 }
 
+function attHtml(){
+  return '<div class="check"><input type="checkbox" id="ebkAtt"><label style="margin:0" for="ebkAtt">' + t("att_lbl") + '</label></div>' +
+   '<div class="hint">' + t("att_hint") + '</div>';
+}
+
 function maxHtml(){
   return '<div class="row"><div><label>' + t("max_lbl") + '</label><input type="text" id="maxEur" placeholder="0"></div></div>' +
-   '<div class="hint">' + t("max_hint") + '</div>';
+   '<div class="hint">' + t("max_hint") + '</div>' +
+   attHtml();
 }
 
 function wtokMaxHtml(){
   return '<div class="row"><div><label>' + t("wtok_lbl") + '</label><input type="text" id="wtok"></div>' +
    '<div><label>' + t("max_lbl") + '</label><input type="text" id="maxEur" placeholder="0"></div></div>' +
    '<div class="hint">' + t("max_hint") + '</div>' +
+   attHtml() +
    '<button class="sec" id="wgen">' + t("wgen") + '</button>';
 }
 
@@ -5167,7 +5193,7 @@ function rerenderWizard(){
     const el = document.getElementById(id);
     if (el) keep[id] = el.value;
   });
-  ["dry","strict"].forEach(id => {
+  ["dry","strict","ebkAtt"].forEach(id => {
     const el = document.getElementById(id);
     if (el) keep[id] = el.checked;
   });
@@ -5750,6 +5776,7 @@ function cfg(){
     dry_run: chk("dry", true),
     amount_strict: chk("strict", true),
     max_booking_eur: g("maxEur").trim() || "0",
+    ebk_attachments: chk("ebkAtt", false),
     update_channel: g("selChan") || "main",
     booking_target: bookingTarget(),
     sparky_url: g("spUrl").trim(),
@@ -6240,6 +6267,8 @@ function prefillForm(){
   if (c.sparky_user) setVal("spUser", c.sparky_user);
   if (typeof c.max_booking_eur !== "undefined")
     setVal("maxEur", c.max_booking_eur || "0");
+  if (typeof c.ebk_attachments !== "undefined")
+    setChk("ebkAtt", c.ebk_attachments);
   setVal("tag", c.tag_name || "Paperless");
   setVal("reqtype", c.required_document_type || "");
   setVal("tz", c.timezone || "Europe/Berlin");
@@ -6660,6 +6689,8 @@ class Handler(BaseHTTPRequestHandler):
                     "timezone": env_read("EBK_TIMEZONE") or "Europe/Berlin",
                     "amount_strict": (env_read("AMOUNT_STRICT") or "true").lower() != "false",
                     "max_booking_eur": (env_read("MAX_BOOKING_EUR") or "0").strip() or "0",
+                    "ebk_attachments": (env_read("EBK_ATTACHMENTS") or "false").lower()
+                    in ("1", "true", "yes", "on"),
                     "update_channel": env_read("UPDATE_CHANNEL") or "main",
                     "auto_update": (env_read("AUTO_UPDATE") or "false").lower() in ("1", "true", "yes", "on"),
                     "auto_update_freq": env_read("AUTO_UPDATE_FREQ") or "daily",

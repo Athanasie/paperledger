@@ -8,6 +8,17 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+- Receipts on ezBookkeeping bookings: the invoice PDF (documents and
+  mail attachments, up to 3 pages) or a rendering of the mail
+  (subject, sender, date, text) is uploaded as a picture and attached
+  to the booking (EBK accepts images only - PDFs are rendered to PNG
+  in the container via poppler-utils/pdftoppm; the installer and the
+  update command install it). Switch on the 'Booking' settings page;
+  requires an https ezBookkeeping address - receipts are never sent
+  unencrypted. Best effort: on any error the booking goes through
+  without a receipt.
+
 ### Changed
 - Wording generalized: texts that spoke only of Paperless-ngx and
   ezBookkeeping now cover SparkyBudget as an equal booking target -

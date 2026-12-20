@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0b"
+VERSION="0.1.0c"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -988,11 +988,19 @@ fi
 msg_info "Installing python3 in the container (waiting for network)..."
 APT_OK=""
 for i in $(seq 1 6); do
-  if run_capture pct exec "$CTID" -- sh -c 'apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq python3'; then APT_OK=1; break; fi
+  if run_capture pct exec "$CTID" -- sh -c 'apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq python3 poppler-utils'; then APT_OK=1; break; fi
   msg_info "apt not ready yet, waiting..."; sleep 10
 done
 [ -n "$APT_OK" ] || die "python3 installation in the container failed."
 msg_ok "python3 ready in the container."
+# poppler-utils (pdftoppm): rendert Rechnungs-PDFs zu PNG, damit sie als
+# Buchungsbeleg an ezBookkeeping angehaengt werden koennen (EBK nimmt nur
+# Bilder). Fehlt es, bucht die Bruecke trotzdem - nur ohne Beleg.
+if run_capture pct exec "$CTID" -- sh -c 'command -v pdftoppm >/dev/null'; then
+  msg_ok "poppler-utils (pdftoppm) ready in the container."
+else
+  msg_info "WARNING: poppler-utils could not be installed - bookings will work, but no receipts can be attached to ezBookkeeping bookings."
+fi
 
 # ---------------------------------------------------------------------------
 # 5) Stage all files
@@ -1036,10 +1044,14 @@ import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
+import subprocess
 import sys
+import tempfile
 import threading
 import time
+import uuid
 from datetime import datetime, date, timedelta
 from datetime import time as dtime
 from email import message_from_bytes
@@ -1151,6 +1163,16 @@ class Config:
                 (os.environ.get("MAX_BOOKING_EUR") or "0").strip().replace(",", "."))
         except ValueError:
             self.max_booking_eur = 0.0
+        # Buchungsbelege: das Rechnungs-PDF (bzw. eine Rendering der Mail)
+        # wird als PNG an die ezBookkeeping-Buchung angehaengt. ezBookkeeping
+        # nimmt nur Bilder - PDFs werden im Container per poppler-utils
+        # (pdftoppm) konvertiert. Bedingung: die EBK-Instanz muss per
+        # https erreichbar sein - unverschlusselt werden keine Belege
+        # versendet (auch nicht im eigenen LAN).
+        self.ebk_attachments = (
+            os.environ.get("EBK_ATTACHMENTS", "false").strip().lower()
+            in ("1", "true", "yes", "on")
+            and self.ebk_url.lower().startswith("https://"))
         self.max_booking_cents = int(round(self.max_booking_eur * 100))
 
     @staticmethod
@@ -1283,6 +1305,173 @@ def http_json(method: str, url: str, headers=None, payload=None, timeout: int = 
 
 
 # ---------------------------------------------------------------------------
+# Buchungsbelege: PDF -> PNG und Mail -> PDF (pure Standardbibliothek)
+# ---------------------------------------------------------------------------
+
+_PDFTOPPM_MISSING_LOGGED = False
+
+
+def pdf_to_png_pages(pdf_bytes: bytes, max_pages: int = 3,
+                     dpi: int = 120):
+    """Konvertiert die ersten Seiten eines PDF in PNG-Bytes [(name, bytes)].
+
+    ezBookkeeping akzeptiert fuer Buchungsbelege nur Bilder - PDFs werden
+    darum im Container per poppler-utils (pdftoppm) gerendert. Fehlt das
+    Werkzeug oder schlaegt die Konvertierung fehl, wird [] geliefert: die
+    Buchung laeuft dann ohne Beleg weiter (Best effort, nie blockierend)."""
+    global _PDFTOPPM_MISSING_LOGGED
+    if not pdf_bytes:
+        return []
+    if shutil.which("pdftoppm") is None:
+        if not _PDFTOPPM_MISSING_LOGGED:
+            _PDFTOPPM_MISSING_LOGGED = True
+            LOG.warning("Buchungsbelege: 'pdftoppm' (poppler-utils) fehlt im "
+                        "Container - an ezBookkeeping werden keine Belege "
+                        "angehaengt. Installation: apt-get install "
+                        "poppler-utils")
+        return []
+    out = []
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            in_path = os.path.join(tmp, "beleg.pdf")
+            with open(in_path, "wb") as fh:
+                fh.write(pdf_bytes)
+            subprocess.run(
+                ["pdftoppm", "-png", "-r", str(dpi), "-l", str(max_pages),
+                 in_path, os.path.join(tmp, "seite")],
+                check=True, capture_output=True, timeout=120)
+            for i in range(1, max_pages + 1):
+                p = os.path.join(tmp, "seite-%d.png" % i)
+                if not os.path.exists(p):
+                    break
+                with open(p, "rb") as fh:
+                    out.append(("seite-%d.png" % i, fh.read()))
+    except Exception as exc:
+        LOG.warning("Buchungsbelege: PDF konnte nicht zu PNG konvertiert "
+                    "werden (%s) - die Buchung erhaelt keinen Beleg.", exc)
+        return []
+    return out
+
+
+def _pdf_text_bytes(text: str) -> bytes:
+    """Text als PDF-Literalstring: cp1252 (WinAnsiEncoding deckt Umlaute
+    ab), Sonderzeichen als Oktal-Escape, Klammern/Backslash maskiert."""
+    out = bytearray()
+    for ch in text.encode("cp1252", "replace"):
+        if ch in (0x28, 0x29, 0x5C):          # ( ) und Backslash
+            out += b"\\" + bytes([ch])
+        elif ch < 0x20 or ch > 0x7E:          # Steuer- und High-Bytes
+            out += ("\\%03o" % ch).encode("ascii")
+        else:
+            out.append(ch)
+    return bytes(out)
+
+
+def mail_to_pdf_bytes(subject: str, from_addr: str, date_s: str,
+                      body_text: str) -> bytes:
+    """Rendert eine Mail als einfaches mehrseitiges PDF (A4, Helvetica,
+    Kopf mit Betreff/Absender/Datum, darunter der Mailtext) - die
+    'Screenshot'-Grundlage fuer den Mail-Buchungsbeleg. Nur Standard-
+    bibliothek: das PDF ist unkomprimiert und wird anschliessend per
+    pdftoppm zu PNG konvertiert."""
+    import textwrap
+    subj = (subject or "(ohne Betreff)")[:95]
+    head_lines = [
+        ("F2", 12, "Betreff:  " + subj),
+        ("F1", 9, "Absender: " + (from_addr or "unbekannt")),
+        ("F1", 9, "Datum:    " + (date_s or "")),
+    ]
+    # Zeilenumbruch fuer den Mailtext (Helvetica 10pt, ~95 Zeichen je Zeile)
+    body_lines = []
+    for raw in (body_text or "").splitlines():
+        body_lines.extend(textwrap.wrap(raw, width=95,
+                                        break_long_words=True) or [""])
+    page_w, page_h, margin = 595.0, 842.0, 50.0
+    leading, per_page = 14.0, 48
+    pages = [body_lines[i:i + per_page]
+             for i in range(0, len(body_lines), per_page)] or [[""]]
+    objects = {}     # Objektnummer -> Bytes
+    kids = []
+    # 1: Catalog, 2: Pages, 3: Helvetica, 4: Helvetica-Bold
+    page_no = 5
+    content_ids = []
+    for idx, lines in enumerate(pages):
+        parts = ["q"]
+        y = page_h - margin - 12
+        for font, size, line in head_lines:
+            parts.append("BT /%s %s Tf 1 0 0 1 %.1f %.1f Tm (%s) Tj ET"
+                         % (font, size, margin, y, _pdf_text_bytes(line)
+                            .decode("latin-1")))
+            y -= size + 5
+        y -= 4
+        parts.append("%.1f %.1f %.1f 0.8 re S" % (margin, y, page_w - 2 * margin))
+        y -= 22
+        parts.append("BT /F1 10 Tf %.1f TL 1 0 0 1 %.1f %.1f Tm"
+                     % (leading, margin, y))
+        for line in lines:
+            parts.append("(%s) Tj T*" % _pdf_text_bytes(line)
+                         .decode("latin-1"))
+        parts.append("ET Q")
+        stream = "\n".join(parts).encode("latin-1")
+        objects[page_no] = (b"<< /Type /Page /Parent 2 0 R /MediaBox "
+                            b"[0 0 595 842] /Resources << /Font << /F1 3 0 R "
+                            b"/F2 4 0 R >> >> /Contents %d 0 R >>"
+                            % (page_no + 1))
+        objects[page_no + 1] = (b"<< /Length %d >>\nstream\n" % len(stream)
+                                + stream + b"\nendstream")
+        kids.append("%d 0 R" % page_no)
+        content_ids.append(page_no)
+        page_no += 2
+    objects[1] = b"<< /Type /Catalog /Pages 2 0 R >>"
+    objects[2] = ("<< /Type /Pages /Kids [%s] /Count %d >>"
+                  % (" ".join(kids), len(pages))).encode("ascii")
+    objects[3] = (b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica "
+                  b"/Encoding /WinAnsiEncoding >>")
+    objects[4] = (b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold "
+                  b"/Encoding /WinAnsiEncoding >>")
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = {}
+    for num in sorted(objects):
+        offsets[num] = len(out)
+        out += ("%d 0 obj\n" % num).encode("ascii") + objects[num] + b"\nendobj\n"
+    xref_pos = len(out)
+    max_obj = max(objects)
+    out += ("xref\n0 %d\n" % (max_obj + 1)).encode("ascii")
+    out += b"0000000000 65535 f \n"
+    for num in range(1, max_obj + 1):
+        if num in offsets:
+            out += ("%010d 00000 n \n" % offsets[num]).encode("ascii")
+        else:
+            out += b"0000000000 65535 f \n"
+    out += ("trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n"
+            % (max_obj + 1, xref_pos)).encode("ascii")
+    return bytes(out)
+
+
+def ebk_attach_pictures(cfg: "Config", backends: dict, pages: list) -> list:
+    """Laedt PNG-Seiten als ezBookkeeping-Bilder hoch und liefert die
+    pictureIds - Best effort: bei einem Fehler wird ohne (vollstaendigen)
+    Beleg weitergebucht, die Buchung selbst bleibt unberuehrt."""
+    if not (cfg.ebk_attachments and pages and "ebk" in backends):
+        return []
+    ids = []
+    for name, png in pages:
+        try:
+            pid = backends["ebk"].upload_picture(png, name)
+            if pid:
+                ids.append(pid)
+            else:
+                LOG.warning("Buchungsbelege: ezBookkeeping lieferte zu "
+                            "'%s' keine Bild-ID - Bild wird uebersprungen "
+                            "(alte ezBookkeeping-Version?).", name)
+        except Exception as exc:
+            LOG.warning("Buchungsbelege: Bild '%s' konnte nicht zu "
+                        "ezBookkeeping hochgeladen werden (%s) - die Buchung "
+                        "erfolgt ohne (vollstaendigen) Beleg.", name, exc)
+    return ids
+
+
+# ---------------------------------------------------------------------------
 # ezBookkeeping-Client
 # ---------------------------------------------------------------------------
 
@@ -1357,7 +1546,8 @@ class EzBookkeeping:
         return str(tag_id)
 
     def add_expense(self, amount_cents: int, when: datetime, category_id: str,
-                    account_id: str, tag_ids, comment: str) -> str:
+                    account_id: str, tag_ids, comment: str,
+                    picture_ids=None) -> str:
         payload = {
             "type": 3,  # Expense
             "time": int(when.timestamp()),
@@ -1369,6 +1559,8 @@ class EzBookkeeping:
         }
         if tag_ids:
             payload["tagIds"] = [str(t) for t in tag_ids]
+        if picture_ids:
+            payload["pictureIds"] = [str(p) for p in picture_ids if p]
         result = self._post("transactions/add.json", payload)
         tx_id = None
         if isinstance(result, dict):
@@ -1376,6 +1568,33 @@ class EzBookkeeping:
             if isinstance(inner, dict):
                 tx_id = inner.get("id")
         return str(tx_id) if tx_id else ""
+
+    def upload_picture(self, image_bytes: bytes, filename: str) -> str:
+        """Laedt ein Bild (PNG) als Buchungsbeleg hoch und liefert die
+        pictureId zurueck (multipart/form-data, Feld 'picture' - siehe
+        ezBookkeeping-API 'transactions/pictures/upload.json'). ezBookkeeping
+        akzeptiert nur Bildformate (jpg/png/gif/webp), keine PDFs."""
+        boundary = "----paperledger" + uuid.uuid4().hex
+        head = ("--%s\r\nContent-Disposition: form-data; name=\"picture\"; "
+                "filename=\"%s\"\r\nContent-Type: image/png\r\n\r\n"
+                % (boundary, filename)).encode("ascii")
+        tail = ("\r\n--%s--\r\n" % boundary).encode("ascii")
+        req = urlreq.Request(
+            self.base + "/transactions/pictures/upload.json",
+            data=head + image_bytes + tail, method="POST")
+        req.add_header("Content-Type",
+                       "multipart/form-data; boundary=%s" % boundary)
+        for key, value in self._auth.items():
+            req.add_header(key, value)
+        with urlreq.urlopen(req, timeout=120) as resp:
+            body = resp.read().decode("utf-8", "replace")
+        parsed = json.loads(body or "{}")
+        inner = parsed.get("result") if isinstance(parsed, dict) else None
+        pid = None
+        if isinstance(inner, dict):
+            pid = (inner.get("pictureId") or inner.get("pictureID")
+                   or inner.get("id"))
+        return str(pid) if pid else ""
 
 
 # ---------------------------------------------------------------------------
@@ -1572,6 +1791,15 @@ class Paperless:
         with urlreq.urlopen(req, timeout=60) as resp:
             if resp.status not in (200, 201, 202):
                 raise RuntimeError("Paperless-Upload: HTTP %s" % resp.status)
+
+    def download_document(self, doc_id: int) -> bytes:
+        """Laedt die Original-Datei eines Dokuments (PDF) herunter - die
+        Grundlage fuer den Buchungsbeleg bei ezBookkeeping."""
+        req = urlreq.Request(
+            self.base + "/api/documents/%d/download/" % doc_id, method="GET")
+        req.add_header("Authorization", "Token %s" % self.cfg.paperless_token)
+        with urlreq.urlopen(req, timeout=120) as resp:
+            return resp.read()
 
 
 # ---------------------------------------------------------------------------
@@ -2047,6 +2275,22 @@ def process_document(cfg: Config, state: State, backends: dict,
 
     txids = dict(booked)
     booked_now = []
+    # Buchungsbelege (nur ezBookkeeping, nur mit https-EBK-URL): das
+    # Original-PDF des Dokuments wird zu PNG konvertiert und als Bild
+    # an die Buchung angehaengt - Best effort, nie blockierend.
+    picture_ids = []
+    if cfg.ebk_attachments and "ebk" in todo:
+        try:
+            pages = pdf_to_png_pages(paperless.download_document(doc_id))
+            picture_ids = ebk_attach_pictures(cfg, backends, pages)
+            if picture_ids:
+                LOG.info("Buchungsbelege: %d Seite(n) von Dokument %d an "
+                         "die ezBookkeeping-Buchung angehaengt.",
+                         len(picture_ids), doc_id)
+        except Exception as exc:
+            LOG.warning("Buchungsbelege: Dokument %d konnte nicht geladen "
+                        "werden (%s) - die Buchung erhaelt keinen Beleg.",
+                        doc_id, exc)
     try:
         for tgt in todo:
             category_name, account_id = booking_fields(cfg, rule, tgt)
@@ -2063,7 +2307,8 @@ def process_document(cfg: Config, state: State, backends: dict,
                 txids["ebk"] = backends["ebk"].add_expense(
                     amount_cents=amount_cents, when=when,
                     category_id=category_id, account_id=account_id,
-                    tag_ids=[tag_id], comment=comment)
+                    tag_ids=[tag_id], comment=comment,
+                    picture_ids=picture_ids)
             else:
                 if category_name and category_name.lower() not in \
                         backends["sparky"].subcategories():
@@ -2555,6 +2800,29 @@ def process_mail(cfg: Config, state: State, backends, msg,
                 "targets": todo}
     txids = dict(booked)
     booked_now = []
+    # Buchungsbelege (nur ezBookkeeping, nur mit https-EBK-URL): Mails mit
+    # PDF-Anhang liefern die PDF-Seiten, reine Text-Mails ein Rendering
+    # der Mail (Betreff/Absender/Datum/Text als PDF -> PNG). Best effort.
+    picture_ids = []
+    if cfg.ebk_attachments and "ebk" in todo:
+        try:
+            pdf = mail_pdf_attachment(msg)
+            if pdf:
+                pages = pdf_to_png_pages(pdf[1])
+            else:
+                pages = pdf_to_png_pages(
+                    mail_to_pdf_bytes(subject, from_addr,
+                                      when.strftime("%Y-%m-%d %H:%M"), text),
+                    max_pages=2)
+            picture_ids = ebk_attach_pictures(cfg, backends, pages)
+            if picture_ids:
+                LOG.info("Buchungsbelege: %d Seite(n) der Mail '%s' an die "
+                         "ezBookkeeping-Buchung angehaengt.",
+                         len(picture_ids), subject)
+        except Exception as exc:
+            LOG.warning("Buchungsbelege: Mail '%s' konnte nicht als Beleg "
+                        "aufbereitet werden (%s) - die Buchung erhaelt "
+                        "keinen Beleg.", subject, exc)
     try:
         for tgt in todo:
             category_name, account_id = booking_fields(cfg, rule, tgt)
@@ -2569,7 +2837,8 @@ def process_mail(cfg: Config, state: State, backends, msg,
                 txids["ebk"] = backends["ebk"].add_expense(
                     amount_cents=amount_cents, when=when,
                     category_id=category_id, account_id=account_id,
-                    tag_ids=[tag_id], comment=comment)
+                    tag_ids=[tag_id], comment=comment,
+                    picture_ids=picture_ids)
             else:
                 if category_name and category_name.lower() not in \
                         backends["sparky"].subcategories():
@@ -3096,6 +3365,43 @@ def selftest() -> int:
     check("Sparky: Startseite nicht als Login fehlinterpretiert",
           sparky_is_login_page('<table id="balanceTable"></table>'),
           False)
+
+    # Buchungsbelege: SSL-Bedingung, Mail-Rendering als PDF,
+    # PDF-Escapes und (falls pdftoppm vorhanden) die PNG-Konvertierung
+    for ebk_url, want in (("https://ebk.example", True),
+                          ("http://ebk.example", False)):
+        os.environ["EBK_URL"] = ebk_url
+        os.environ["EBK_ATTACHMENTS"] = "true"
+        check("Belege: SSL-Bedingung (%s)" % ebk_url.split(":")[0],
+              Config().ebk_attachments, want)
+    os.environ["EBK_URL"] = "https://ebk.example"
+    os.environ["EBK_ATTACHMENTS"] = "false"
+    check("Belege: Schalter aus bleibt aus", Config().ebk_attachments, False)
+    os.environ.pop("EBK_ATTACHMENTS", None)
+    os.environ["EBK_URL"] = "http://localhost"
+
+    check("Belege: PDF-Text-Escape (Klammern/Backslash)",
+          _pdf_text_bytes("a(b)\\c"), b"a\\(b\\)\\\\c")
+    check("Belege: PDF-Text-Escape (Umlaut als Oktal)",
+          _pdf_text_bytes("\u00e4"), b"\\344")
+    mail_pdf = mail_to_pdf_bytes(
+        "Ihre Rechnung \u00fcber 24,90 EUR", "rechnung@o2.example",
+        "2026-12-20 14:35", "Guten Tag,\n\nRechnungsbetrag: 24,90 EUR\n")
+    check("Belege: Mail-PDF hat Header", mail_pdf[:5], b"%PDF-")
+    check("Belege: Mail-PDF hat Umlaut (WinAnsi)",
+          b"Rechnungsbetrag: 24,90 EUR" in mail_pdf, True)
+    check("Belege: Mail-PDF hat xref", b"startxref" in mail_pdf, True)
+    long_pdf = mail_to_pdf_bytes("s", "x@y.z", "d", "Zeile\n" * 200)
+    check("Belege: lange Mail wird mehrseitig",
+          long_pdf.count(b"/Type /Page ") > 1, True)
+
+    if shutil.which("pdftoppm"):
+        pngs = pdf_to_png_pages(mail_pdf, max_pages=2)
+        check("Belege: pdftoppm liefert PNG", len(pngs) >= 1, True)
+        if pngs:
+            check("Belege: PNG-Signatur", pngs[0][1][:4], b"\x89PNG")
+    else:
+        print("SKIP  Belege: pdftoppm nicht vorhanden (Container-Test)")
 
     if failures:
         print("\n%d Test(s) fehlgeschlagen." % len(failures))
@@ -4699,6 +5005,11 @@ def _mailimport_cfg():
     except ValueError:
         cfg.max_booking_eur = 0.0
     cfg.max_booking_cents = int(round(cfg.max_booking_eur * 100))
+    # Buchungsbelege (Bilder an ezBookkeeping-Buchungen). Wirkt nur mit
+    # https-EBK-URL - das prueft die Bruecke zur Laufzeit selbst.
+    cfg.ebk_attachments = (
+        (env_read("EBK_ATTACHMENTS") or "false").lower()
+        in ("1", "true", "yes", "on"))
     return cfg
 
 
@@ -5254,6 +5565,7 @@ def env_write(cfg):
         "DRY_RUN=%s" % ("true" if cfg["dry_run"] else "false"),
         "AMOUNT_STRICT=%s" % ("true" if cfg["amount_strict"] else "false"),
         "MAX_BOOKING_EUR=%s" % (str(cfg.get("max_booking_eur") or "0").strip() or "0"),
+        "EBK_ATTACHMENTS=%s" % ("true" if cfg.get("ebk_attachments") else "false"),
         "",
         "# --- Mail-Import (Regeln bleiben beim Speichern erhalten) ---",
         "MAILIMPORT_ENABLED=%s" % ("true" if cfg["mailimport_enabled"] else "false"),
@@ -5940,6 +6252,15 @@ def do_save(cfg):
                    (env_read("MAILIMPORT_UNSEEN_ONLY") or "true").lower() in ("1", "true", "yes", "on"))
     cfg.setdefault("mailimport_mode", env_read("MAILIMPORT_MODE") or "auto")
     cfg.setdefault("mailimport_since_days", env_read("MAILIMPORT_SINCE_DAYS") or "7")
+    # Buchungsbelege (Bilder an ezBookkeeping-Buchungen): kommt mit dem
+    # Booking-Reiter/Assistent mit oder bleibt unveraendert. Wirkt nur
+    # mit https-EBK-URL - das prueft der Brueckendienst zur Laufzeit
+    # selbst (unverschlusselt werden keine Belege versendet).
+    cfg.setdefault("ebk_attachments",
+                   (env_read("EBK_ATTACHMENTS") or "false").lower()
+                   in ("1", "true", "yes", "on"))
+    cfg["ebk_attachments"] = str(cfg.get("ebk_attachments")).lower() in (
+        "1", "true", "yes", "on")
     # Auto-Update-Einstellungen bleiben beim Speichern der Dienste-
     # Konfiguration unveraendert (aktuellen .env-Stand uebernehmen;
     # geaendert werden sie ueber /api/autoupdate).
@@ -6783,6 +7104,8 @@ de: {
   strict_lbl: "AMOUNT_STRICT (nur an Schl\u00fcsselw\u00f6rter gebundene Betr\u00e4ge)",
   max_lbl: "Maximalbetrag pro Buchung (EUR, 0 = aus)",
   max_hint: "Buchungen über diesem Betrag werden NICHT gebucht, sondern nur protokolliert - als Rückhalter gegen falsch erkannte Beträge.",
+  att_lbl: "Belege an ezBookkeeping-Buchungen anhängen",
+  att_hint: "Lädt das Rechnungs-PDF (Dokumente und Mail-Anhänge, bis zu 3 Seiten als PNG) bzw. ein Rendering der Mail (Betreff, Absender, Datum, Text) als Bild zur Buchung hoch. Benötigt poppler-utils im Container (Installer/update installieren es mit) und funktioniert NUR mit https-Adresse von ezBookkeeping - unverschlüsselt werden keine Belege versendet. Bei Fehlern wird ohne Beleg gebucht.",
   stat_line: "Buchungen gesamt: {n} (davon aus Mails: {m}) | Summe: {sum} EUR | Letzte: {last}",
   stat_disk: "Wenig Speicher: nur noch {g} GB frei.",
   save_btn: "Speichern und Br\u00fcckendienst starten",
@@ -7123,6 +7446,8 @@ en: {
   strict_lbl: "AMOUNT_STRICT (only keyword-bound amounts)",
   max_lbl: "Maximum per booking (EUR, 0 = off)",
   max_hint: "Bookings above this amount are NOT booked, only logged - a safety net against wrongly detected amounts.",
+  att_lbl: "Attach receipts to ezBookkeeping bookings",
+  att_hint: "Uploads the invoice PDF (documents and mail attachments, up to 3 pages as PNG) or a rendering of the mail (subject, sender, date, text) as a picture with the booking. Requires poppler-utils in the container (installer/update install it) and works ONLY with an https ezBookkeeping address - receipts are never sent unencrypted. On errors the booking goes through without a receipt.",
   stat_line: "Bookings total: {n} (from mails: {m}) | Sum: {sum} EUR | Last: {last}",
   stat_disk: "Low disk space: only {g} GB free.",
   save_btn: "Save and start the bridge service",
@@ -8261,15 +8586,22 @@ function wtokHtml(){
    '<button class="sec" id="wgen">' + t("wgen") + '</button>';
 }
 
+function attHtml(){
+  return '<div class="check"><input type="checkbox" id="ebkAtt"><label style="margin:0" for="ebkAtt">' + t("att_lbl") + '</label></div>' +
+   '<div class="hint">' + t("att_hint") + '</div>';
+}
+
 function maxHtml(){
   return '<div class="row"><div><label>' + t("max_lbl") + '</label><input type="text" id="maxEur" placeholder="0"></div></div>' +
-   '<div class="hint">' + t("max_hint") + '</div>';
+   '<div class="hint">' + t("max_hint") + '</div>' +
+   attHtml();
 }
 
 function wtokMaxHtml(){
   return '<div class="row"><div><label>' + t("wtok_lbl") + '</label><input type="text" id="wtok"></div>' +
    '<div><label>' + t("max_lbl") + '</label><input type="text" id="maxEur" placeholder="0"></div></div>' +
    '<div class="hint">' + t("max_hint") + '</div>' +
+   attHtml() +
    '<button class="sec" id="wgen">' + t("wgen") + '</button>';
 }
 
@@ -8308,7 +8640,7 @@ function rerenderWizard(){
     const el = document.getElementById(id);
     if (el) keep[id] = el.value;
   });
-  ["dry","strict"].forEach(id => {
+  ["dry","strict","ebkAtt"].forEach(id => {
     const el = document.getElementById(id);
     if (el) keep[id] = el.checked;
   });
@@ -8891,6 +9223,7 @@ function cfg(){
     dry_run: chk("dry", true),
     amount_strict: chk("strict", true),
     max_booking_eur: g("maxEur").trim() || "0",
+    ebk_attachments: chk("ebkAtt", false),
     update_channel: g("selChan") || "main",
     booking_target: bookingTarget(),
     sparky_url: g("spUrl").trim(),
@@ -9381,6 +9714,8 @@ function prefillForm(){
   if (c.sparky_user) setVal("spUser", c.sparky_user);
   if (typeof c.max_booking_eur !== "undefined")
     setVal("maxEur", c.max_booking_eur || "0");
+  if (typeof c.ebk_attachments !== "undefined")
+    setChk("ebkAtt", c.ebk_attachments);
   setVal("tag", c.tag_name || "Paperless");
   setVal("reqtype", c.required_document_type || "");
   setVal("tz", c.timezone || "Europe/Berlin");
@@ -9801,6 +10136,8 @@ class Handler(BaseHTTPRequestHandler):
                     "timezone": env_read("EBK_TIMEZONE") or "Europe/Berlin",
                     "amount_strict": (env_read("AMOUNT_STRICT") or "true").lower() != "false",
                     "max_booking_eur": (env_read("MAX_BOOKING_EUR") or "0").strip() or "0",
+                    "ebk_attachments": (env_read("EBK_ATTACHMENTS") or "false").lower()
+                    in ("1", "true", "yes", "on"),
                     "update_channel": env_read("UPDATE_CHANNEL") or "main",
                     "auto_update": (env_read("AUTO_UPDATE") or "false").lower() in ("1", "true", "yes", "on"),
                     "auto_update_freq": env_read("AUTO_UPDATE_FREQ") or "daily",
@@ -10446,7 +10783,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0b' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0c' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by
@@ -10675,6 +11012,16 @@ echo "  installing ..."
 install -m 0644 "$TMP/paperledger.py" "$APP_DIR/paperledger.py"
 install -m 0644 "$TMP/setup_server.py" "$APP_DIR/setup_server.py"
 install -m 0644 "$TMP/VERSION" "$APP_DIR/VERSION"
+
+# poppler-utils nachziehen (pdftoppm rendert Rechnungs-PDFs zu PNG fuer
+# die Buchungsbelege bei ezBookkeeping - EBK nimmt nur Bilder). Best effort:
+# schlaegt es fehl, bucht die Bruecke weiterhin, nur ohne Beleg.
+if ! command -v pdftoppm >/dev/null 2>&1; then
+  echo "  installing poppler-utils (receipt rendering) ..."
+  apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq poppler-utils >/dev/null 2>&1 \
+    && echo "  poppler-utils installed." \
+    || echo "  NOTE: poppler-utils could not be installed - bookings work, but no receipts are attached to ezBookkeeping bookings."
+fi
 
 echo "  restarting services ..."
 systemctl daemon-reload 2>/dev/null || true
