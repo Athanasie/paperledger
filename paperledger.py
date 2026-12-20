@@ -96,12 +96,13 @@ class Config:
             self.paperless_token = os.environ.get("PAPERLESS_TOKEN", "").strip()
         self.booking_target = (os.environ.get("BOOKING_TARGET")
                                or "ebk").strip().lower()
-        if self.booking_target not in ("ebk", "sparky"):
-            raise ConfigError("BOOKING_TARGET muss 'ebk' oder 'sparky' sein.")
+        if self.booking_target not in ("ebk", "sparky", "both"):
+            raise ConfigError(
+                "BOOKING_TARGET muss 'ebk', 'sparky' oder 'both' sein.")
         # ezBookkeeping-Zugangsdaten sind nur Pflicht, wenn auch dorthin
         # gebucht wird - im Sparky-Modus bleiben vorhandene Werte erhalten
         # (Umschalten ohne Datenverlust).
-        if self.booking_target == "ebk":
+        if self.booking_target in ("ebk", "both"):
             self.ebk_url = self._req("EBK_URL").rstrip("/")
             self.ebk_token = self._req("EBK_TOKEN")
             self.ebk_account_id = self._req("EBK_ACCOUNT_ID")
@@ -117,7 +118,7 @@ class Config:
             "SPARKY_ACCOUNT_ID", "").strip()
         self.sparky_account_name = os.environ.get(
             "SPARKY_ACCOUNT_NAME", "").strip()
-        if self.booking_target == "sparky":
+        if self.booking_target in ("sparky", "both"):
             for name, value in (("SPARKY_URL", self.sparky_url),
                                 ("SPARKY_USER", self.sparky_user),
                                 ("SPARKY_PASS", self.sparky_pass),
@@ -125,7 +126,7 @@ class Config:
                 if not value:
                     raise ConfigError(
                         "Erforderliche Umgebungsvariable %s ist nicht "
-                        "gesetzt (Buchungsziel sparky)." % name)
+                        "gesetzt (Buchungsziel %s)." % (name, self.booking_target))
         self.default_category = os.environ.get("EBK_DEFAULT_CATEGORY", "").strip()
         self.tag_name = os.environ.get("EBK_TAG_NAME", "Paperless").strip() or "Paperless"
         self.required_document_type = os.environ.get("REQUIRED_DOCUMENT_TYPE", "").strip()
@@ -133,6 +134,10 @@ class Config:
         self.dry_run = os.environ.get("DRY_RUN", "").strip().lower() in ("1", "true", "yes", "on")
         self.strict_amount = os.environ.get("AMOUNT_STRICT", "true").strip().lower() not in ("0", "false", "no", "off")
         self.category_map = self._parse_category_map(os.environ.get("CATEGORY_MAP", "").strip())
+        # Standard-Unterkategorie fuer SparkyBudget: eigene Vorgabe, sonst
+        # die gleiche wie bei ezBookkeeping (Namen muessen dort existieren).
+        self.sparky_default_category = os.environ.get(
+            "SPARKY_DEFAULT_CATEGORY", "").strip() or self.default_category
         if not self.default_category and not self.category_map:
             raise ConfigError("Weder EBK_DEFAULT_CATEGORY noch CATEGORY_MAP konfiguriert.")
         # Betragsschranke: 0 = ausgeschaltet. Groessere Betraege werden
@@ -169,9 +174,20 @@ class Config:
                 matches = [matches]
             matches = [str(m).strip().lower() for m in matches if str(m).strip()]
             account_id = str(entry.get("account_id", "") or "").strip()
-            if category and matches:
-                rules.append({"category": category, "match": matches,
-                              "account_id": account_id})
+            sparky_category = str(
+                entry.get("sparky_category", "") or "").strip()
+            # Regel gilt, wenn ein Ziel versorgt wird: die EBK-Kategorie,
+            # die Sparky-Kategorie oder eine Ziel-Vorgabe ('target').
+            if matches and (category or sparky_category
+                            or str(entry.get("target", "")).strip()):
+                rules.append({
+                    "category": category, "match": matches,
+                    "account_id": account_id,
+                    "sparky_category": sparky_category,
+                    "sparky_account_id": str(
+                        entry.get("sparky_account_id", "") or "").strip(),
+                    "target": str(entry.get("target", "") or "").strip().lower(),
+                })
         return rules
 
     def match_rule(self, haystack: str) -> dict:
@@ -189,6 +205,56 @@ class Config:
     def match_account_id(self, haystack: str) -> str:
         """Konto je Absender aus der Regel oder '' (-> EBK_ACCOUNT_ID)."""
         return self.match_rule(haystack).get("account_id", "")
+
+
+def booking_targets(cfg, rule: dict) -> list:
+    """Aktive Buchungsziele: die Absender-Regel schlaegt das globale Ziel
+    (BOOKING_TARGET). 'both' bucht parallel in beide Systeme."""
+    t = str((rule or {}).get("target")
+            or getattr(cfg, "booking_target", "ebk") or "ebk").strip().lower()
+    if t == "both":
+        return ["ebk", "sparky"]
+    if t == "sparky":
+        return ["sparky"]
+    return ["ebk"]
+
+
+def booking_fields(cfg, rule: dict, target: str):
+    """(Kategorie, Konto) fuer ein Buchungsziel: Absender-Regel vor den
+    Standardwerten des jeweiligen Ziels."""
+    if target == "sparky":
+        category = (rule.get("sparky_category")
+                    or getattr(cfg, "sparky_default_category", "")
+                    or cfg.default_category) or ""
+        account = (rule.get("sparky_account_id")
+                   or cfg.sparky_account_id) or ""
+        return category, account
+    category = (rule.get("category") or cfg.default_category) or ""
+    account = (rule.get("account_id") or cfg.ebk_account_id) or ""
+    return category, account
+
+
+def pack_txids(txids) -> str:
+    """Buchungs-IDs mehrerer Ziele als String ('ebk:1|sparky:ab')."""
+    if isinstance(txids, dict):
+        return "|".join("%s:%s" % (k, txids[k]) for k in sorted(txids))
+    return str(txids or "")
+
+
+def unpack_txids(raw) -> dict:
+    """Rueckrichtung; aeltere Einzelbuchungen (nackte EBK-ID) zaehlen als
+    {'ebk': id}; Paperless-Uploads gelten fuer beide Ziele als erledigt."""
+    out = {}
+    for part in str(raw or "").split("|"):
+        if part == "paperless-upload":
+            return {"ebk": "paperless-upload", "sparky": "paperless-upload"}
+        if ":" in part:
+            k, _, v = part.partition(":")
+            if k in ("ebk", "sparky") and v:
+                out[k] = v
+    if not out and raw and ":" not in str(raw):
+        out = {"ebk": str(raw)}
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -718,15 +784,23 @@ class State:
             ).fetchone()
         return row is not None
 
-    def record(self, paperless_id: int, ebk_id: str, title: str,
+    def record(self, paperless_id: int, ebk_id, title: str,
                amount_cents: int, category: str) -> None:
         with self.lock:
             self.conn.execute(
                 "INSERT OR REPLACE INTO bookings VALUES (?, ?, ?, ?, ?, ?)",
-                (paperless_id, ebk_id, title, amount_cents, category,
-                 datetime.now().isoformat(timespec="seconds")),
+                (paperless_id, pack_txids(ebk_id), title, amount_cents,
+                 category, datetime.now().isoformat(timespec="seconds")),
             )
             self.conn.commit()
+
+    def booked_targets(self, paperless_id: int) -> dict:
+        """ Bereits gebuchte Ziele eines Dokuments: {'ebk': txid, ...}."""
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT ebk_transaction_id FROM bookings "
+                "WHERE paperless_id = ?", (paperless_id,)).fetchone()
+        return unpack_txids(row[0]) if row else {}
 
     def mail_already_booked(self, message_id: str) -> bool:
         with self.lock:
@@ -736,15 +810,24 @@ class State:
             ).fetchone()
         return row is not None
 
-    def mail_record(self, message_id: str, ebk_id: str, subject: str,
+    def mail_record(self, message_id: str, ebk_id, subject: str,
                     from_addr: str, amount_cents: int, category: str) -> None:
         with self.lock:
             self.conn.execute(
                 "INSERT OR REPLACE INTO mail_bookings VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (message_id, ebk_id, subject, from_addr, amount_cents, category,
+                (message_id, pack_txids(ebk_id), subject, from_addr,
+                 amount_cents, category,
                  datetime.now().isoformat(timespec="seconds")),
             )
             self.conn.commit()
+
+    def mail_booked_targets(self, message_id: str) -> dict:
+        """ Bereits gebuchte Ziele einer Mail: {'ebk': txid, ...}."""
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT ebk_transaction_id FROM mail_bookings "
+                "WHERE message_id = ?", (message_id,)).fetchone()
+        return unpack_txids(row[0]) if row else {}
 
     def similar_amount_recent(self, amount_cents: int, days: int = 3) -> str:
         """Datum (ISO, YYYY-MM-DD) der letzten Buchung mit identischem
@@ -837,11 +920,9 @@ class ProcessingError(Exception):
         self.http_status = http_status
 
 
-def process_document(cfg: Config, state: State, ebk: EzBookkeeping,
-                     paperless: Paperless, doc_id: int, doc_url: str = "") -> dict:
-    if state.already_booked(doc_id):
-        return {"status": "duplicate", "document_id": doc_id}
-
+def process_document(cfg: Config, state: State, backends: dict,
+                     paperless: Paperless, doc_id: int,
+                     doc_url: str = "") -> dict:
     doc = paperless.get_document(doc_id)
     title = str(doc.get("title") or "Dokument %d" % doc_id)
     content = str(doc.get("content") or "")
@@ -853,7 +934,8 @@ def process_document(cfg: Config, state: State, ebk: EzBookkeeping,
         if type_name.lower() != cfg.required_document_type.lower():
             LOG.info("Dokument %d uebersprungen: Dokumenttyp '%s' != '%s'.",
                      doc_id, type_name, cfg.required_document_type)
-            return {"status": "skipped", "document_id": doc_id, "reason": "document_type"}
+            return {"status": "skipped", "document_id": doc_id,
+                    "reason": "document_type"}
 
     correspondent = paperless.get_correspondent_name(doc.get("correspondent"))
 
@@ -904,46 +986,14 @@ def process_document(cfg: Config, state: State, ebk: EzBookkeeping,
                     use_time.second if use_time else 0,
                     tzinfo=ZoneInfo(cfg.ebk_timezone))
 
-    # Kategorie und Konto bestimmen (Konto je Absender, sonst Standardkonto)
-    category_name = cfg.match_category("%s %s" % (correspondent, title))
-    if not category_name:
-        category_name = cfg.default_category
-    account_id = cfg.match_account_id("%s %s" % (correspondent, title)) \
-        or (cfg.sparky_account_id
-            if cfg.booking_target == "sparky" else cfg.ebk_account_id)
-    if cfg.booking_target == "sparky":
-        # SparkyBudget: Kategorie direkt an der Buchung setzen (der
-        # CSV-Upload-Weg kennt keine Kategorien, /addTransaction schon).
-        # Unbekannte Unterkategorien werden nur vermerkt - SparkyBudget
-        # nimmt beliebige Namen an und laesst sich nachtraeglich
-        # korrigieren.
-        if category_name and category_name.lower() not in ebk.subcategories():
-            LOG.warning("Kategorie '%s' existiert (noch) nicht in "
-                        "SparkyBudget - die Buchung wird trotzdem "
-                        "angelegt.", category_name)
-        ebk_id = ebk.add_expense(
-            amount_cents=amount_cents, when=when,
-            payee=correspondent or "unbekannter Absender",
-            description=title, memo=comment, subcategory=category_name,
-            account_id=account_id, account_name=cfg.sparky_account_name)
-        state.record(doc_id, ebk_id, title, amount_cents, category_name)
-        LOG.info("Dokument %d gebucht: %.2f in Kategorie '%s' auf Konto "
-                 "'%s' (SparkyBudget-ID %s).",
-                 doc_id, amount_cents / 100.0, category_name, account_id,
-                 ebk_id[:12])
-        return {"status": "booked", "document_id": doc_id,
-                "transaction_id": ebk_id, "amount_cents": amount_cents,
-                "date": when.date().isoformat(),
-                "time": when.strftime("%H:%M:%S"),
-                "category": category_name, "account_id": account_id}
-    categories = ebk.categories()
-    category_id = categories.get(category_name.lower())
-    if not category_id:
-        raise ProcessingError(
-            "Kategorie '%s' existiert nicht in ezBookkeeping "
-            "(vorhanden: %s)." % (category_name, ", ".join(sorted(categories)) or "-"))
+    # Wohin wird gebucht? Die Absender-Regel schlaegt das globale Ziel.
+    rule = cfg.match_rule("%s %s" % (correspondent, title))
+    targets = booking_targets(cfg, rule)
+    booked = state.booked_targets(doc_id)
+    todo = [t for t in targets if t not in booked]
+    if not todo:
+        return {"status": "duplicate", "document_id": doc_id}
 
-    tag_id = ebk.ensure_tag(cfg.tag_name)
     comment = "Paperless #%d: %s | %s" % (
         doc_id, title, correspondent or "unbekannter Absender")
     if invoice_no:
@@ -954,28 +1004,76 @@ def process_document(cfg: Config, state: State, ebk: EzBookkeeping,
         comment += " | " + doc_url
 
     if cfg.dry_run:
-        LOG.info("[DRY-RUN] Wuerde buchen: %.2f am %s, Kategorie '%s', "
-                 "Konto '%s', Kommentar '%s'", amount_cents / 100.0,
-                 when.strftime("%Y-%m-%d %H:%M"), category_name, account_id,
-                 comment)
+        for tgt in todo:
+            category_name, account_id = booking_fields(cfg, rule, tgt)
+            LOG.info("[DRY-RUN] Wuerde in %s buchen: %.2f am %s, "
+                     "Kategorie '%s', Konto '%s', Kommentar '%s'",
+                     tgt, amount_cents / 100.0,
+                     when.strftime("%Y-%m-%d %H:%M"), category_name,
+                     account_id, comment)
+        first_cat, first_acc = booking_fields(cfg, rule, todo[0])
         return {"status": "dry_run", "document_id": doc_id,
-                "amount_cents": amount_cents, "date": when.date().isoformat(),
+                "amount_cents": amount_cents,
+                "date": when.date().isoformat(),
                 "time": when.strftime("%H:%M:%S"),
-                "category": category_name, "account_id": account_id}
+                "category": first_cat, "account_id": first_acc,
+                "targets": todo}
 
-    ebk_id = ebk.add_expense(
-        amount_cents=amount_cents, when=when, category_id=category_id,
-        account_id=account_id, tag_ids=[tag_id], comment=comment)
-    state.record(doc_id, ebk_id, title, amount_cents, category_name)
-    LOG.info("Dokument %d gebucht: %.2f in Kategorie '%s' auf Konto '%s' "
-             "(ezBookkeeping-ID %s).",
-             doc_id, amount_cents / 100.0, category_name, account_id,
-             ebk_id or "?")
+    txids = dict(booked)
+    booked_now = []
+    try:
+        for tgt in todo:
+            category_name, account_id = booking_fields(cfg, rule, tgt)
+            if tgt == "ebk":
+                categories = backends["ebk"].categories()
+                category_id = categories.get((category_name or "").lower())
+                if not category_id:
+                    raise ProcessingError(
+                        "Kategorie '%s' existiert nicht in ezBookkeeping "
+                        "(vorhanden: %s)." % (
+                            category_name,
+                            ", ".join(sorted(categories)) or "-"))
+                tag_id = backends["ebk"].ensure_tag(cfg.tag_name)
+                txids["ebk"] = backends["ebk"].add_expense(
+                    amount_cents=amount_cents, when=when,
+                    category_id=category_id, account_id=account_id,
+                    tag_ids=[tag_id], comment=comment)
+            else:
+                if category_name and category_name.lower() not in \
+                        backends["sparky"].subcategories():
+                    LOG.warning("Kategorie '%s' existiert (noch) nicht in "
+                                "SparkyBudget - die Buchung wird trotzdem "
+                                "angelegt.", category_name)
+                txids["sparky"] = backends["sparky"].add_expense(
+                    amount_cents=amount_cents, when=when,
+                    payee=correspondent or "unbekannter Absender",
+                    description=title, memo=comment,
+                    subcategory=category_name or "",
+                    account_id=account_id,
+                    account_name=cfg.sparky_account_name)
+            booked_now.append(tgt)
+    except Exception:
+        # Teilerfolg sichern: bereits gebuchte Ziele bleiben gebucht -
+        # der naechste Versuch bucht nur die fehlenden Ziele nach
+        # (keine Dubletten durch Wiederholung).
+        if booked_now:
+            cat0, _ = booking_fields(cfg, rule, booked_now[0])
+            state.record(doc_id, txids, title, amount_cents, cat0)
+        raise
+
+    first_cat, first_acc = booking_fields(cfg, rule, todo[0])
+    state.record(doc_id, txids, title, amount_cents, first_cat)
+    LOG.info("Dokument %d gebucht (%s): %.2f in Kategorie '%s' auf "
+             "Konto '%s' (IDs %s).",
+             doc_id, "+".join(booked_now), amount_cents / 100.0,
+             first_cat, first_acc, pack_txids(txids))
     return {"status": "booked", "document_id": doc_id,
-            "transaction_id": ebk_id, "amount_cents": amount_cents,
+            "transaction_id": pack_txids(txids),
+            "targets": booked_now,
+            "amount_cents": amount_cents,
             "date": when.date().isoformat(),
             "time": when.strftime("%H:%M:%S"),
-            "category": category_name, "account_id": account_id}
+            "category": first_cat, "account_id": first_acc}
 
 
 # ---------------------------------------------------------------------------
@@ -986,7 +1084,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
     server_version = "Paperledger/1.0"
     cfg = None       # wird von serve() gesetzt
     state = None
-    ebk = None
+    backends = None
     paperless = None
 
     def log_message(self, fmt, *args):  # noqa: A003
@@ -1062,7 +1160,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send(400, {"error": "invalid payload: %s" % exc})
             return
         try:
-            result = handle_webhook(self.cfg, self.state, self.ebk,
+            result = handle_webhook(self.cfg, self.state, self.backends,
                                     self.paperless, payload)
             self._send(200, result)
         except ProcessingError as exc:
@@ -1075,7 +1173,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send(502, {"status": "error", "error": str(exc)})
 
 
-def handle_webhook(cfg: Config, state: State, ebk: EzBookkeeping,
+def handle_webhook(cfg: Config, state: State, backends: dict,
                    paperless: Paperless, payload: dict) -> dict:
     doc_id = payload.get("id", payload.get("document_id"))
     try:
@@ -1085,7 +1183,7 @@ def handle_webhook(cfg: Config, state: State, ebk: EzBookkeeping,
                               http_status=400)
     LOG.info("Webhook fuer Dokument %d empfangen (event=%s).",
              doc_id, payload.get("event", "?"))
-    return process_document(cfg, state, ebk, paperless, doc_id,
+    return process_document(cfg, state, backends, paperless, doc_id,
                             doc_url=str(payload.get("doc_url") or ""))
 
 
@@ -1297,7 +1395,8 @@ def mail_pdf_attachment(msg):
     return None
 
 
-def process_mail(cfg: Config, state: State, ebk, msg, dry=None, mode="auto") -> dict:
+def process_mail(cfg: Config, state: State, backends, msg,
+                dry=None, mode="auto") -> dict:
     """Analysiert EINE Mail und bucht sie gemaess den Regeln. `dry`
     erzwingt den Probelauf unabhaengig von DRY_RUN; Modus 'auto':
     PDF-Anhang -> Paperless-Upload, sonst Mailtext-Direktbuchung."""
@@ -1306,7 +1405,13 @@ def process_mail(cfg: Config, state: State, ebk, msg, dry=None, mode="auto") -> 
     from_addr = email_utils.parseaddr(str(msg.get("From") or ""))[1]
     subject = re.sub(r"[\r\n]+", " ", str(msg.get("Subject") or "")).strip()
     message_id = mail_message_id(msg)
-    if not dry and state.mail_already_booked(message_id):
+    # Wohin wird gebucht? Absender-Regel vor dem globalen Ziel.
+    haystack = "%s %s" % (from_addr, subject)
+    rule = cfg.match_rule(haystack)
+    targets = booking_targets(cfg, rule)
+    booked = {} if dry else state.mail_booked_targets(message_id)
+    todo = [t for t in targets if t not in booked]
+    if not dry and not todo:
         return {"status": "duplicate", "subject": subject, "from": from_addr}
     # Phase 2: PDF-Anhang -> Paperless (OCR + Workflow uebernehmen die
     # Buchung). Pro Message-ID genau EIN Weg; Modus 'pdf' verlangt
@@ -1359,11 +1464,6 @@ def process_mail(cfg: Config, state: State, ebk, msg, dry=None, mode="auto") -> 
         LOG.warning("Hinweis Mail '%s': identischer Betrag (%.2f) wurde am "
                     "%s bereits gebucht - moegliche Doppelbuchung.",
                     subject, amount_cents / 100.0, dup_hint)
-    haystack = "%s %s" % (from_addr, subject)
-    category_name = cfg.match_category(haystack) or cfg.default_category
-    account_id = cfg.match_account_id(haystack) or (
-        cfg.sparky_account_id if cfg.booking_target == "sparky"
-        else cfg.ebk_account_id)
     when = datetime(use_date.year, use_date.month, use_date.day,
                     use_time.hour if use_time else 0,
                     use_time.minute if use_time else 0,
@@ -1375,53 +1475,71 @@ def process_mail(cfg: Config, state: State, ebk, msg, dry=None, mode="auto") -> 
     if dup_hint:
         comment += " | identischer Betrag bereits am %s" % dup_hint
     if dry:
-        # Trockenlauf/Analyse: absichtlich OHNE ezBookkeeping-Zugriff -
+        # Trockenlauf/Analyse: absichtlich OHNE Buchhaltungszugriff -
         # die Analyse-Ansicht der Einrichtungsseite funktioniert auch
-        # ohne laufende EBK-Verbindung.
-        LOG.info("[DRY-RUN] Wuerde Mail buchen: %.2f am %s, Kategorie '%s', "
-                 "Konto '%s', '%s'", amount_cents / 100.0,
-                 when.strftime("%Y-%m-%d %H:%M"), category_name, account_id,
-                 comment)
+        # ohne laufende Dienste.
+        for tgt in todo:
+            category_name, account_id = booking_fields(cfg, rule, tgt)
+            LOG.info("[DRY-RUN] Wuerde Mail in %s buchen: %.2f am %s, "
+                     "Kategorie '%s', Konto '%s', '%s'",
+                     tgt, amount_cents / 100.0,
+                     when.strftime("%Y-%m-%d %H:%M"), category_name,
+                     account_id, comment)
+        first_cat, first_acc = booking_fields(cfg, rule, todo[0])
         return {"status": "dry_run", "subject": subject, "from": from_addr,
-                "amount_cents": amount_cents, "date": when.date().isoformat(),
-                "time": when.strftime("%H:%M:%S"), "category": category_name,
-                "account_id": account_id}
-    if cfg.booking_target == "sparky":
-        if category_name and category_name.lower() not in ebk.subcategories():
-            LOG.warning("Kategorie '%s' existiert (noch) nicht in "
-                        "SparkyBudget - die Mail wird trotzdem gebucht.",
-                        category_name)
-        ebk_id = ebk.add_expense(
-            amount_cents=amount_cents, when=when,
-            payee=from_addr or subject or "unbekannter Absender",
-            description=subject or "(ohne Betreff)", memo=comment,
-            subcategory=category_name, account_id=account_id,
-            account_name=cfg.sparky_account_name)
-        state.mail_record(message_id, ebk_id, subject, from_addr,
-                          amount_cents, category_name)
-        LOG.info("Mail gebucht: %.2f '%s' von %s (SparkyBudget-ID %s).",
-                 amount_cents / 100.0, subject, from_addr, ebk_id[:12])
-        return {"status": "booked", "subject": subject, "from": from_addr,
-                "amount_cents": amount_cents, "date": when.date().isoformat(),
-                "time": when.strftime("%H:%M:%S"), "category": category_name,
-                "account_id": account_id, "transaction_id": ebk_id}
-    category_id = ebk.categories().get(category_name.lower())
-    if not category_id:
-        raise ProcessingError(
-            "Kategorie '%s' existiert nicht in ezBookkeeping." % category_name,
-            http_status=500)
-    tag_id = ebk.ensure_tag(cfg.tag_name)
-    ebk_id = ebk.add_expense(amount_cents=amount_cents, when=when,
-                             category_id=category_id, account_id=account_id,
-                             tag_ids=[tag_id], comment=comment)
-    state.mail_record(message_id, ebk_id, subject, from_addr, amount_cents,
-                      category_name)
-    LOG.info("Mail gebucht: %.2f '%s' von %s (ezBookkeeping-ID %s).",
-             amount_cents / 100.0, subject, from_addr, ebk_id or "?")
+                "amount_cents": amount_cents,
+                "date": when.date().isoformat(),
+                "time": when.strftime("%H:%M:%S"),
+                "category": first_cat, "account_id": first_acc,
+                "targets": todo}
+    txids = dict(booked)
+    booked_now = []
+    try:
+        for tgt in todo:
+            category_name, account_id = booking_fields(cfg, rule, tgt)
+            if tgt == "ebk":
+                categories = backends["ebk"].categories()
+                category_id = categories.get((category_name or "").lower())
+                if not category_id:
+                    raise ProcessingError(
+                        "Kategorie '%s' existiert nicht in ezBookkeeping."
+                        % category_name, http_status=500)
+                tag_id = backends["ebk"].ensure_tag(cfg.tag_name)
+                txids["ebk"] = backends["ebk"].add_expense(
+                    amount_cents=amount_cents, when=when,
+                    category_id=category_id, account_id=account_id,
+                    tag_ids=[tag_id], comment=comment)
+            else:
+                if category_name and category_name.lower() not in \
+                        backends["sparky"].subcategories():
+                    LOG.warning("Kategorie '%s' existiert (noch) nicht in "
+                                "SparkyBudget - die Mail wird trotzdem "
+                                "gebucht.", category_name)
+                txids["sparky"] = backends["sparky"].add_expense(
+                    amount_cents=amount_cents, when=when,
+                    payee=from_addr or subject or "unbekannter Absender",
+                    description=subject or "(ohne Betreff)", memo=comment,
+                    subcategory=category_name or "",
+                    account_id=account_id,
+                    account_name=cfg.sparky_account_name)
+            booked_now.append(tgt)
+    except Exception:
+        if booked_now:
+            cat0, _ = booking_fields(cfg, rule, booked_now[0])
+            state.mail_record(message_id, txids, subject, from_addr,
+                              amount_cents, cat0)
+        raise
+    first_cat, first_acc = booking_fields(cfg, rule, todo[0])
+    state.mail_record(message_id, txids, subject, from_addr,
+                      amount_cents, first_cat)
+    LOG.info("Mail gebucht (%s): %.2f '%s' von %s (IDs %s).",
+             "+".join(booked_now), amount_cents / 100.0, subject, from_addr,
+             pack_txids(txids))
     return {"status": "booked", "subject": subject, "from": from_addr,
             "amount_cents": amount_cents, "date": when.date().isoformat(),
-            "time": when.strftime("%H:%M:%S"), "category": category_name,
-            "account_id": account_id, "transaction_id": ebk_id}
+            "time": when.strftime("%H:%M:%S"), "category": first_cat,
+            "account_id": first_acc,
+            "transaction_id": pack_txids(txids), "targets": booked_now}
 
 
 def mail_connect(mc: MailImportConfig):
@@ -1433,7 +1551,7 @@ def mail_connect(mc: MailImportConfig):
     return im
 
 
-def mail_run_once(cfg: Config, state: State, ebk, mark_seen: bool = True,
+def mail_run_once(cfg: Config, state: State, backends, mark_seen: bool = True,
                   dry: bool = False, readonly: bool = False, limit: int = 0) -> dict:
     """Ein Abruf: Mails im Postfach pruefen, passende buchen.
     Test-Modus: readonly, nichts buchen (dry), nichts markieren."""
@@ -1470,7 +1588,7 @@ def mail_run_once(cfg: Config, state: State, ebk, mark_seen: bool = True,
                                 "from": from_addr})
                 continue
             try:
-                r = process_mail(cfg, state, ebk, msg, dry=dry,
+                r = process_mail(cfg, state, backends, msg, dry=dry,
                                  mode=mc.mode)
             except Exception as exc:
                 LOG.exception("Mail-Import: Fehler bei '%s': %s", subject, exc)
@@ -1492,7 +1610,7 @@ def mail_run_once(cfg: Config, state: State, ebk, mark_seen: bool = True,
             pass
 
 
-def mail_loop(cfg: Config, state: State, ebk) -> None:
+def mail_loop(cfg: Config, state: State, backends) -> None:
     """Endlosschleife des Mail-Imports; Konfiguration wird je Runde
     neu gelesen (.env/setup.ini), der Dienst startet einmalig sofort.
     Die gesamte Runde - inklusive der Ruhephasen - liegt im
@@ -1505,7 +1623,7 @@ def mail_loop(cfg: Config, state: State, ebk) -> None:
             mc = MailImportConfig()
             if mc.enabled and mc.ready:
                 try:
-                    r = mail_run_once(cfg, state, ebk, mark_seen=True)
+                    r = mail_run_once(cfg, state, backends, mark_seen=True)
                     if r.get("error"):
                         LOG.warning("Mail-Import fehlgeschlagen: %s", r["error"])
                     else:
@@ -1532,26 +1650,26 @@ def mail_loop(cfg: Config, state: State, ebk) -> None:
 
 def serve(cfg: Config) -> None:
     state = State(cfg.state_db)
-    if cfg.booking_target == "sparky":
-        ebk = SparkyBudget(cfg)
-    else:
-        ebk = EzBookkeeping(cfg)
+    backends = {
+        "ebk": EzBookkeeping(cfg) if cfg.booking_target != "sparky" else None,
+        "sparky": SparkyBudget(cfg) if cfg.booking_target != "ebk" else None,
+    }
     paperless = Paperless(cfg)
     BridgeHandler.cfg = cfg
     BridgeHandler.state = state
-    BridgeHandler.ebk = ebk
+    BridgeHandler.backends = backends
     BridgeHandler.paperless = paperless
     httpd = ThreadingHTTPServer((cfg.host, cfg.port), BridgeHandler)
     LOG.info("Brueckendienst laeuft auf %s:%d (Dry-Run: %s).",
              cfg.host, cfg.port, cfg.dry_run)
-    LOG.info("Paperless: %s | Buchungsziel: %s (%s) | Zeitzone: %s",
-             cfg.paperless_url or "(deaktiviert)", cfg.booking_target,
-             cfg.sparky_url if cfg.booking_target == "sparky"
-             else cfg.ebk_url, cfg.ebk_timezone)
+    LOG.info("Paperless: %s | Buchungsziel: %s | Zeitzone: %s",
+             cfg.paperless_url or "(deaktiviert)",
+             "+".join(t for t, c in backends.items() if c) or "-",
+             cfg.ebk_timezone)
     mc = MailImportConfig()
     if mc.enabled:
         if mc.ready:
-            threading.Thread(target=mail_loop, args=(cfg, state, ebk),
+            threading.Thread(target=mail_loop, args=(cfg, state, backends),
                              daemon=True).start()
             LOG.info("Mail-Import aktiv: alle %d s, Ordner '%s', Modus '%s'.",
                      mc.interval, mc.folder, mc.mode)
@@ -1803,6 +1921,25 @@ def selftest() -> int:
         check("Verlauf: Limit greift", len(st.recent(1)), 1)
         st.conn.close()
 
+    import types
+    _c1 = types.SimpleNamespace(booking_target="both")
+    check("Ziele: both (Standard)", booking_targets(_c1, {}),
+          ["ebk", "sparky"])
+    check("Ziele: Absender-Regel ueberschreibt",
+          booking_targets(_c1, {"target": "sparky"}), ["sparky"])
+    check("Ziele: ebk-Standard",
+          booking_targets(types.SimpleNamespace(booking_target="ebk"), {}),
+          ["ebk"])
+    check("Ziele: ungueltige Regel -> ebk",
+          booking_targets(types.SimpleNamespace(booking_target=None), {}),
+          ["ebk"])
+    check("TxID: Roundtrip",
+          unpack_txids(pack_txids({"ebk": "1", "sparky": "ab"})),
+          {"ebk": "1", "sparky": "ab"})
+    check("TxID: Legacy-EBK-ID", unpack_txids("12345"), {"ebk": "12345"})
+    check("TxID: Upload zaehlt beide Ziele",
+          unpack_txids("paperless-upload"),
+          {"ebk": "paperless-upload", "sparky": "paperless-upload"})
     check("Sparky: Ausgaben negativ (Bankkonvention)",
           SparkyBudget.expense_amount(14387), -143.87)
     check("Sparky: kleiner Betrag", SparkyBudget.expense_amount(1), -0.01)

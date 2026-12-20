@@ -10,6 +10,16 @@ and this project adheres to
 
 ### Added
 
+- Parallel booking into BOTH services: the booking target is now
+  ezBookkeeping, SparkyBudget or both. The wizard and the 'Booking'
+  tab ask for the account and default category of each active target;
+  per correspondent you pick where the booking goes (like default /
+  ezBookkeeping / SparkyBudget / both) alongside the per-target
+  category. The correspondent list grows by itself - besides the
+  Paperless correspondents it includes every sender already processed
+  by the mail import (works without Paperless too). If one service
+  fails mid-booking, the other booking is kept and a retry only books
+  the missing target - no duplicates from retries.
 - SparkyBudget as an alternative booking target: the booking target
   (ezBookkeeping or SparkyBudget) is selectable in the first-run wizard
   and on the new "Booking" settings tab - switching keeps the
@@ -164,6 +174,11 @@ and this project adheres to
 
 ### Fixed
 
+- Switching the booking target no longer clears other services'
+  credentials: empty service fields now always mean "keep the stored
+  value" (previously an empty Paperless URL could wipe the stored URL
+  when saving from another tab), and the page re-fills all fields
+  after switching the target instead of showing them blank.
 - Update popup after all: the version-tracker fallback had a second
   bootstrap gap - if the version change happened before the page ever
   saw a version (auto-update ran with a pre-0.0.9o update command that

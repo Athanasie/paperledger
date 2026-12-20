@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.9u"
+VERSION="0.0.9v"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -1099,12 +1099,13 @@ class Config:
             self.paperless_token = os.environ.get("PAPERLESS_TOKEN", "").strip()
         self.booking_target = (os.environ.get("BOOKING_TARGET")
                                or "ebk").strip().lower()
-        if self.booking_target not in ("ebk", "sparky"):
-            raise ConfigError("BOOKING_TARGET muss 'ebk' oder 'sparky' sein.")
+        if self.booking_target not in ("ebk", "sparky", "both"):
+            raise ConfigError(
+                "BOOKING_TARGET muss 'ebk', 'sparky' oder 'both' sein.")
         # ezBookkeeping-Zugangsdaten sind nur Pflicht, wenn auch dorthin
         # gebucht wird - im Sparky-Modus bleiben vorhandene Werte erhalten
         # (Umschalten ohne Datenverlust).
-        if self.booking_target == "ebk":
+        if self.booking_target in ("ebk", "both"):
             self.ebk_url = self._req("EBK_URL").rstrip("/")
             self.ebk_token = self._req("EBK_TOKEN")
             self.ebk_account_id = self._req("EBK_ACCOUNT_ID")
@@ -1120,7 +1121,7 @@ class Config:
             "SPARKY_ACCOUNT_ID", "").strip()
         self.sparky_account_name = os.environ.get(
             "SPARKY_ACCOUNT_NAME", "").strip()
-        if self.booking_target == "sparky":
+        if self.booking_target in ("sparky", "both"):
             for name, value in (("SPARKY_URL", self.sparky_url),
                                 ("SPARKY_USER", self.sparky_user),
                                 ("SPARKY_PASS", self.sparky_pass),
@@ -1128,7 +1129,7 @@ class Config:
                 if not value:
                     raise ConfigError(
                         "Erforderliche Umgebungsvariable %s ist nicht "
-                        "gesetzt (Buchungsziel sparky)." % name)
+                        "gesetzt (Buchungsziel %s)." % (name, self.booking_target))
         self.default_category = os.environ.get("EBK_DEFAULT_CATEGORY", "").strip()
         self.tag_name = os.environ.get("EBK_TAG_NAME", "Paperless").strip() or "Paperless"
         self.required_document_type = os.environ.get("REQUIRED_DOCUMENT_TYPE", "").strip()
@@ -1136,6 +1137,10 @@ class Config:
         self.dry_run = os.environ.get("DRY_RUN", "").strip().lower() in ("1", "true", "yes", "on")
         self.strict_amount = os.environ.get("AMOUNT_STRICT", "true").strip().lower() not in ("0", "false", "no", "off")
         self.category_map = self._parse_category_map(os.environ.get("CATEGORY_MAP", "").strip())
+        # Standard-Unterkategorie fuer SparkyBudget: eigene Vorgabe, sonst
+        # die gleiche wie bei ezBookkeeping (Namen muessen dort existieren).
+        self.sparky_default_category = os.environ.get(
+            "SPARKY_DEFAULT_CATEGORY", "").strip() or self.default_category
         if not self.default_category and not self.category_map:
             raise ConfigError("Weder EBK_DEFAULT_CATEGORY noch CATEGORY_MAP konfiguriert.")
         # Betragsschranke: 0 = ausgeschaltet. Groessere Betraege werden
@@ -1172,9 +1177,20 @@ class Config:
                 matches = [matches]
             matches = [str(m).strip().lower() for m in matches if str(m).strip()]
             account_id = str(entry.get("account_id", "") or "").strip()
-            if category and matches:
-                rules.append({"category": category, "match": matches,
-                              "account_id": account_id})
+            sparky_category = str(
+                entry.get("sparky_category", "") or "").strip()
+            # Regel gilt, wenn ein Ziel versorgt wird: die EBK-Kategorie,
+            # die Sparky-Kategorie oder eine Ziel-Vorgabe ('target').
+            if matches and (category or sparky_category
+                            or str(entry.get("target", "")).strip()):
+                rules.append({
+                    "category": category, "match": matches,
+                    "account_id": account_id,
+                    "sparky_category": sparky_category,
+                    "sparky_account_id": str(
+                        entry.get("sparky_account_id", "") or "").strip(),
+                    "target": str(entry.get("target", "") or "").strip().lower(),
+                })
         return rules
 
     def match_rule(self, haystack: str) -> dict:
@@ -1192,6 +1208,56 @@ class Config:
     def match_account_id(self, haystack: str) -> str:
         """Konto je Absender aus der Regel oder '' (-> EBK_ACCOUNT_ID)."""
         return self.match_rule(haystack).get("account_id", "")
+
+
+def booking_targets(cfg, rule: dict) -> list:
+    """Aktive Buchungsziele: die Absender-Regel schlaegt das globale Ziel
+    (BOOKING_TARGET). 'both' bucht parallel in beide Systeme."""
+    t = str((rule or {}).get("target")
+            or getattr(cfg, "booking_target", "ebk") or "ebk").strip().lower()
+    if t == "both":
+        return ["ebk", "sparky"]
+    if t == "sparky":
+        return ["sparky"]
+    return ["ebk"]
+
+
+def booking_fields(cfg, rule: dict, target: str):
+    """(Kategorie, Konto) fuer ein Buchungsziel: Absender-Regel vor den
+    Standardwerten des jeweiligen Ziels."""
+    if target == "sparky":
+        category = (rule.get("sparky_category")
+                    or getattr(cfg, "sparky_default_category", "")
+                    or cfg.default_category) or ""
+        account = (rule.get("sparky_account_id")
+                   or cfg.sparky_account_id) or ""
+        return category, account
+    category = (rule.get("category") or cfg.default_category) or ""
+    account = (rule.get("account_id") or cfg.ebk_account_id) or ""
+    return category, account
+
+
+def pack_txids(txids) -> str:
+    """Buchungs-IDs mehrerer Ziele als String ('ebk:1|sparky:ab')."""
+    if isinstance(txids, dict):
+        return "|".join("%s:%s" % (k, txids[k]) for k in sorted(txids))
+    return str(txids or "")
+
+
+def unpack_txids(raw) -> dict:
+    """Rueckrichtung; aeltere Einzelbuchungen (nackte EBK-ID) zaehlen als
+    {'ebk': id}; Paperless-Uploads gelten fuer beide Ziele als erledigt."""
+    out = {}
+    for part in str(raw or "").split("|"):
+        if part == "paperless-upload":
+            return {"ebk": "paperless-upload", "sparky": "paperless-upload"}
+        if ":" in part:
+            k, _, v = part.partition(":")
+            if k in ("ebk", "sparky") and v:
+                out[k] = v
+    if not out and raw and ":" not in str(raw):
+        out = {"ebk": str(raw)}
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1721,15 +1787,23 @@ class State:
             ).fetchone()
         return row is not None
 
-    def record(self, paperless_id: int, ebk_id: str, title: str,
+    def record(self, paperless_id: int, ebk_id, title: str,
                amount_cents: int, category: str) -> None:
         with self.lock:
             self.conn.execute(
                 "INSERT OR REPLACE INTO bookings VALUES (?, ?, ?, ?, ?, ?)",
-                (paperless_id, ebk_id, title, amount_cents, category,
-                 datetime.now().isoformat(timespec="seconds")),
+                (paperless_id, pack_txids(ebk_id), title, amount_cents,
+                 category, datetime.now().isoformat(timespec="seconds")),
             )
             self.conn.commit()
+
+    def booked_targets(self, paperless_id: int) -> dict:
+        """ Bereits gebuchte Ziele eines Dokuments: {'ebk': txid, ...}."""
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT ebk_transaction_id FROM bookings "
+                "WHERE paperless_id = ?", (paperless_id,)).fetchone()
+        return unpack_txids(row[0]) if row else {}
 
     def mail_already_booked(self, message_id: str) -> bool:
         with self.lock:
@@ -1739,15 +1813,24 @@ class State:
             ).fetchone()
         return row is not None
 
-    def mail_record(self, message_id: str, ebk_id: str, subject: str,
+    def mail_record(self, message_id: str, ebk_id, subject: str,
                     from_addr: str, amount_cents: int, category: str) -> None:
         with self.lock:
             self.conn.execute(
                 "INSERT OR REPLACE INTO mail_bookings VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (message_id, ebk_id, subject, from_addr, amount_cents, category,
+                (message_id, pack_txids(ebk_id), subject, from_addr,
+                 amount_cents, category,
                  datetime.now().isoformat(timespec="seconds")),
             )
             self.conn.commit()
+
+    def mail_booked_targets(self, message_id: str) -> dict:
+        """ Bereits gebuchte Ziele einer Mail: {'ebk': txid, ...}."""
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT ebk_transaction_id FROM mail_bookings "
+                "WHERE message_id = ?", (message_id,)).fetchone()
+        return unpack_txids(row[0]) if row else {}
 
     def similar_amount_recent(self, amount_cents: int, days: int = 3) -> str:
         """Datum (ISO, YYYY-MM-DD) der letzten Buchung mit identischem
@@ -1840,11 +1923,9 @@ class ProcessingError(Exception):
         self.http_status = http_status
 
 
-def process_document(cfg: Config, state: State, ebk: EzBookkeeping,
-                     paperless: Paperless, doc_id: int, doc_url: str = "") -> dict:
-    if state.already_booked(doc_id):
-        return {"status": "duplicate", "document_id": doc_id}
-
+def process_document(cfg: Config, state: State, backends: dict,
+                     paperless: Paperless, doc_id: int,
+                     doc_url: str = "") -> dict:
     doc = paperless.get_document(doc_id)
     title = str(doc.get("title") or "Dokument %d" % doc_id)
     content = str(doc.get("content") or "")
@@ -1856,7 +1937,8 @@ def process_document(cfg: Config, state: State, ebk: EzBookkeeping,
         if type_name.lower() != cfg.required_document_type.lower():
             LOG.info("Dokument %d uebersprungen: Dokumenttyp '%s' != '%s'.",
                      doc_id, type_name, cfg.required_document_type)
-            return {"status": "skipped", "document_id": doc_id, "reason": "document_type"}
+            return {"status": "skipped", "document_id": doc_id,
+                    "reason": "document_type"}
 
     correspondent = paperless.get_correspondent_name(doc.get("correspondent"))
 
@@ -1907,46 +1989,14 @@ def process_document(cfg: Config, state: State, ebk: EzBookkeeping,
                     use_time.second if use_time else 0,
                     tzinfo=ZoneInfo(cfg.ebk_timezone))
 
-    # Kategorie und Konto bestimmen (Konto je Absender, sonst Standardkonto)
-    category_name = cfg.match_category("%s %s" % (correspondent, title))
-    if not category_name:
-        category_name = cfg.default_category
-    account_id = cfg.match_account_id("%s %s" % (correspondent, title)) \
-        or (cfg.sparky_account_id
-            if cfg.booking_target == "sparky" else cfg.ebk_account_id)
-    if cfg.booking_target == "sparky":
-        # SparkyBudget: Kategorie direkt an der Buchung setzen (der
-        # CSV-Upload-Weg kennt keine Kategorien, /addTransaction schon).
-        # Unbekannte Unterkategorien werden nur vermerkt - SparkyBudget
-        # nimmt beliebige Namen an und laesst sich nachtraeglich
-        # korrigieren.
-        if category_name and category_name.lower() not in ebk.subcategories():
-            LOG.warning("Kategorie '%s' existiert (noch) nicht in "
-                        "SparkyBudget - die Buchung wird trotzdem "
-                        "angelegt.", category_name)
-        ebk_id = ebk.add_expense(
-            amount_cents=amount_cents, when=when,
-            payee=correspondent or "unbekannter Absender",
-            description=title, memo=comment, subcategory=category_name,
-            account_id=account_id, account_name=cfg.sparky_account_name)
-        state.record(doc_id, ebk_id, title, amount_cents, category_name)
-        LOG.info("Dokument %d gebucht: %.2f in Kategorie '%s' auf Konto "
-                 "'%s' (SparkyBudget-ID %s).",
-                 doc_id, amount_cents / 100.0, category_name, account_id,
-                 ebk_id[:12])
-        return {"status": "booked", "document_id": doc_id,
-                "transaction_id": ebk_id, "amount_cents": amount_cents,
-                "date": when.date().isoformat(),
-                "time": when.strftime("%H:%M:%S"),
-                "category": category_name, "account_id": account_id}
-    categories = ebk.categories()
-    category_id = categories.get(category_name.lower())
-    if not category_id:
-        raise ProcessingError(
-            "Kategorie '%s' existiert nicht in ezBookkeeping "
-            "(vorhanden: %s)." % (category_name, ", ".join(sorted(categories)) or "-"))
+    # Wohin wird gebucht? Die Absender-Regel schlaegt das globale Ziel.
+    rule = cfg.match_rule("%s %s" % (correspondent, title))
+    targets = booking_targets(cfg, rule)
+    booked = state.booked_targets(doc_id)
+    todo = [t for t in targets if t not in booked]
+    if not todo:
+        return {"status": "duplicate", "document_id": doc_id}
 
-    tag_id = ebk.ensure_tag(cfg.tag_name)
     comment = "Paperless #%d: %s | %s" % (
         doc_id, title, correspondent or "unbekannter Absender")
     if invoice_no:
@@ -1957,28 +2007,76 @@ def process_document(cfg: Config, state: State, ebk: EzBookkeeping,
         comment += " | " + doc_url
 
     if cfg.dry_run:
-        LOG.info("[DRY-RUN] Wuerde buchen: %.2f am %s, Kategorie '%s', "
-                 "Konto '%s', Kommentar '%s'", amount_cents / 100.0,
-                 when.strftime("%Y-%m-%d %H:%M"), category_name, account_id,
-                 comment)
+        for tgt in todo:
+            category_name, account_id = booking_fields(cfg, rule, tgt)
+            LOG.info("[DRY-RUN] Wuerde in %s buchen: %.2f am %s, "
+                     "Kategorie '%s', Konto '%s', Kommentar '%s'",
+                     tgt, amount_cents / 100.0,
+                     when.strftime("%Y-%m-%d %H:%M"), category_name,
+                     account_id, comment)
+        first_cat, first_acc = booking_fields(cfg, rule, todo[0])
         return {"status": "dry_run", "document_id": doc_id,
-                "amount_cents": amount_cents, "date": when.date().isoformat(),
+                "amount_cents": amount_cents,
+                "date": when.date().isoformat(),
                 "time": when.strftime("%H:%M:%S"),
-                "category": category_name, "account_id": account_id}
+                "category": first_cat, "account_id": first_acc,
+                "targets": todo}
 
-    ebk_id = ebk.add_expense(
-        amount_cents=amount_cents, when=when, category_id=category_id,
-        account_id=account_id, tag_ids=[tag_id], comment=comment)
-    state.record(doc_id, ebk_id, title, amount_cents, category_name)
-    LOG.info("Dokument %d gebucht: %.2f in Kategorie '%s' auf Konto '%s' "
-             "(ezBookkeeping-ID %s).",
-             doc_id, amount_cents / 100.0, category_name, account_id,
-             ebk_id or "?")
+    txids = dict(booked)
+    booked_now = []
+    try:
+        for tgt in todo:
+            category_name, account_id = booking_fields(cfg, rule, tgt)
+            if tgt == "ebk":
+                categories = backends["ebk"].categories()
+                category_id = categories.get((category_name or "").lower())
+                if not category_id:
+                    raise ProcessingError(
+                        "Kategorie '%s' existiert nicht in ezBookkeeping "
+                        "(vorhanden: %s)." % (
+                            category_name,
+                            ", ".join(sorted(categories)) or "-"))
+                tag_id = backends["ebk"].ensure_tag(cfg.tag_name)
+                txids["ebk"] = backends["ebk"].add_expense(
+                    amount_cents=amount_cents, when=when,
+                    category_id=category_id, account_id=account_id,
+                    tag_ids=[tag_id], comment=comment)
+            else:
+                if category_name and category_name.lower() not in \
+                        backends["sparky"].subcategories():
+                    LOG.warning("Kategorie '%s' existiert (noch) nicht in "
+                                "SparkyBudget - die Buchung wird trotzdem "
+                                "angelegt.", category_name)
+                txids["sparky"] = backends["sparky"].add_expense(
+                    amount_cents=amount_cents, when=when,
+                    payee=correspondent or "unbekannter Absender",
+                    description=title, memo=comment,
+                    subcategory=category_name or "",
+                    account_id=account_id,
+                    account_name=cfg.sparky_account_name)
+            booked_now.append(tgt)
+    except Exception:
+        # Teilerfolg sichern: bereits gebuchte Ziele bleiben gebucht -
+        # der naechste Versuch bucht nur die fehlenden Ziele nach
+        # (keine Dubletten durch Wiederholung).
+        if booked_now:
+            cat0, _ = booking_fields(cfg, rule, booked_now[0])
+            state.record(doc_id, txids, title, amount_cents, cat0)
+        raise
+
+    first_cat, first_acc = booking_fields(cfg, rule, todo[0])
+    state.record(doc_id, txids, title, amount_cents, first_cat)
+    LOG.info("Dokument %d gebucht (%s): %.2f in Kategorie '%s' auf "
+             "Konto '%s' (IDs %s).",
+             doc_id, "+".join(booked_now), amount_cents / 100.0,
+             first_cat, first_acc, pack_txids(txids))
     return {"status": "booked", "document_id": doc_id,
-            "transaction_id": ebk_id, "amount_cents": amount_cents,
+            "transaction_id": pack_txids(txids),
+            "targets": booked_now,
+            "amount_cents": amount_cents,
             "date": when.date().isoformat(),
             "time": when.strftime("%H:%M:%S"),
-            "category": category_name, "account_id": account_id}
+            "category": first_cat, "account_id": first_acc}
 
 
 # ---------------------------------------------------------------------------
@@ -1989,7 +2087,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
     server_version = "Paperledger/1.0"
     cfg = None       # wird von serve() gesetzt
     state = None
-    ebk = None
+    backends = None
     paperless = None
 
     def log_message(self, fmt, *args):  # noqa: A003
@@ -2065,7 +2163,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send(400, {"error": "invalid payload: %s" % exc})
             return
         try:
-            result = handle_webhook(self.cfg, self.state, self.ebk,
+            result = handle_webhook(self.cfg, self.state, self.backends,
                                     self.paperless, payload)
             self._send(200, result)
         except ProcessingError as exc:
@@ -2078,7 +2176,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send(502, {"status": "error", "error": str(exc)})
 
 
-def handle_webhook(cfg: Config, state: State, ebk: EzBookkeeping,
+def handle_webhook(cfg: Config, state: State, backends: dict,
                    paperless: Paperless, payload: dict) -> dict:
     doc_id = payload.get("id", payload.get("document_id"))
     try:
@@ -2088,7 +2186,7 @@ def handle_webhook(cfg: Config, state: State, ebk: EzBookkeeping,
                               http_status=400)
     LOG.info("Webhook fuer Dokument %d empfangen (event=%s).",
              doc_id, payload.get("event", "?"))
-    return process_document(cfg, state, ebk, paperless, doc_id,
+    return process_document(cfg, state, backends, paperless, doc_id,
                             doc_url=str(payload.get("doc_url") or ""))
 
 
@@ -2300,7 +2398,8 @@ def mail_pdf_attachment(msg):
     return None
 
 
-def process_mail(cfg: Config, state: State, ebk, msg, dry=None, mode="auto") -> dict:
+def process_mail(cfg: Config, state: State, backends, msg,
+                dry=None, mode="auto") -> dict:
     """Analysiert EINE Mail und bucht sie gemaess den Regeln. `dry`
     erzwingt den Probelauf unabhaengig von DRY_RUN; Modus 'auto':
     PDF-Anhang -> Paperless-Upload, sonst Mailtext-Direktbuchung."""
@@ -2309,7 +2408,13 @@ def process_mail(cfg: Config, state: State, ebk, msg, dry=None, mode="auto") -> 
     from_addr = email_utils.parseaddr(str(msg.get("From") or ""))[1]
     subject = re.sub(r"[\r\n]+", " ", str(msg.get("Subject") or "")).strip()
     message_id = mail_message_id(msg)
-    if not dry and state.mail_already_booked(message_id):
+    # Wohin wird gebucht? Absender-Regel vor dem globalen Ziel.
+    haystack = "%s %s" % (from_addr, subject)
+    rule = cfg.match_rule(haystack)
+    targets = booking_targets(cfg, rule)
+    booked = {} if dry else state.mail_booked_targets(message_id)
+    todo = [t for t in targets if t not in booked]
+    if not dry and not todo:
         return {"status": "duplicate", "subject": subject, "from": from_addr}
     # Phase 2: PDF-Anhang -> Paperless (OCR + Workflow uebernehmen die
     # Buchung). Pro Message-ID genau EIN Weg; Modus 'pdf' verlangt
@@ -2362,11 +2467,6 @@ def process_mail(cfg: Config, state: State, ebk, msg, dry=None, mode="auto") -> 
         LOG.warning("Hinweis Mail '%s': identischer Betrag (%.2f) wurde am "
                     "%s bereits gebucht - moegliche Doppelbuchung.",
                     subject, amount_cents / 100.0, dup_hint)
-    haystack = "%s %s" % (from_addr, subject)
-    category_name = cfg.match_category(haystack) or cfg.default_category
-    account_id = cfg.match_account_id(haystack) or (
-        cfg.sparky_account_id if cfg.booking_target == "sparky"
-        else cfg.ebk_account_id)
     when = datetime(use_date.year, use_date.month, use_date.day,
                     use_time.hour if use_time else 0,
                     use_time.minute if use_time else 0,
@@ -2378,53 +2478,71 @@ def process_mail(cfg: Config, state: State, ebk, msg, dry=None, mode="auto") -> 
     if dup_hint:
         comment += " | identischer Betrag bereits am %s" % dup_hint
     if dry:
-        # Trockenlauf/Analyse: absichtlich OHNE ezBookkeeping-Zugriff -
+        # Trockenlauf/Analyse: absichtlich OHNE Buchhaltungszugriff -
         # die Analyse-Ansicht der Einrichtungsseite funktioniert auch
-        # ohne laufende EBK-Verbindung.
-        LOG.info("[DRY-RUN] Wuerde Mail buchen: %.2f am %s, Kategorie '%s', "
-                 "Konto '%s', '%s'", amount_cents / 100.0,
-                 when.strftime("%Y-%m-%d %H:%M"), category_name, account_id,
-                 comment)
+        # ohne laufende Dienste.
+        for tgt in todo:
+            category_name, account_id = booking_fields(cfg, rule, tgt)
+            LOG.info("[DRY-RUN] Wuerde Mail in %s buchen: %.2f am %s, "
+                     "Kategorie '%s', Konto '%s', '%s'",
+                     tgt, amount_cents / 100.0,
+                     when.strftime("%Y-%m-%d %H:%M"), category_name,
+                     account_id, comment)
+        first_cat, first_acc = booking_fields(cfg, rule, todo[0])
         return {"status": "dry_run", "subject": subject, "from": from_addr,
-                "amount_cents": amount_cents, "date": when.date().isoformat(),
-                "time": when.strftime("%H:%M:%S"), "category": category_name,
-                "account_id": account_id}
-    if cfg.booking_target == "sparky":
-        if category_name and category_name.lower() not in ebk.subcategories():
-            LOG.warning("Kategorie '%s' existiert (noch) nicht in "
-                        "SparkyBudget - die Mail wird trotzdem gebucht.",
-                        category_name)
-        ebk_id = ebk.add_expense(
-            amount_cents=amount_cents, when=when,
-            payee=from_addr or subject or "unbekannter Absender",
-            description=subject or "(ohne Betreff)", memo=comment,
-            subcategory=category_name, account_id=account_id,
-            account_name=cfg.sparky_account_name)
-        state.mail_record(message_id, ebk_id, subject, from_addr,
-                          amount_cents, category_name)
-        LOG.info("Mail gebucht: %.2f '%s' von %s (SparkyBudget-ID %s).",
-                 amount_cents / 100.0, subject, from_addr, ebk_id[:12])
-        return {"status": "booked", "subject": subject, "from": from_addr,
-                "amount_cents": amount_cents, "date": when.date().isoformat(),
-                "time": when.strftime("%H:%M:%S"), "category": category_name,
-                "account_id": account_id, "transaction_id": ebk_id}
-    category_id = ebk.categories().get(category_name.lower())
-    if not category_id:
-        raise ProcessingError(
-            "Kategorie '%s' existiert nicht in ezBookkeeping." % category_name,
-            http_status=500)
-    tag_id = ebk.ensure_tag(cfg.tag_name)
-    ebk_id = ebk.add_expense(amount_cents=amount_cents, when=when,
-                             category_id=category_id, account_id=account_id,
-                             tag_ids=[tag_id], comment=comment)
-    state.mail_record(message_id, ebk_id, subject, from_addr, amount_cents,
-                      category_name)
-    LOG.info("Mail gebucht: %.2f '%s' von %s (ezBookkeeping-ID %s).",
-             amount_cents / 100.0, subject, from_addr, ebk_id or "?")
+                "amount_cents": amount_cents,
+                "date": when.date().isoformat(),
+                "time": when.strftime("%H:%M:%S"),
+                "category": first_cat, "account_id": first_acc,
+                "targets": todo}
+    txids = dict(booked)
+    booked_now = []
+    try:
+        for tgt in todo:
+            category_name, account_id = booking_fields(cfg, rule, tgt)
+            if tgt == "ebk":
+                categories = backends["ebk"].categories()
+                category_id = categories.get((category_name or "").lower())
+                if not category_id:
+                    raise ProcessingError(
+                        "Kategorie '%s' existiert nicht in ezBookkeeping."
+                        % category_name, http_status=500)
+                tag_id = backends["ebk"].ensure_tag(cfg.tag_name)
+                txids["ebk"] = backends["ebk"].add_expense(
+                    amount_cents=amount_cents, when=when,
+                    category_id=category_id, account_id=account_id,
+                    tag_ids=[tag_id], comment=comment)
+            else:
+                if category_name and category_name.lower() not in \
+                        backends["sparky"].subcategories():
+                    LOG.warning("Kategorie '%s' existiert (noch) nicht in "
+                                "SparkyBudget - die Mail wird trotzdem "
+                                "gebucht.", category_name)
+                txids["sparky"] = backends["sparky"].add_expense(
+                    amount_cents=amount_cents, when=when,
+                    payee=from_addr or subject or "unbekannter Absender",
+                    description=subject or "(ohne Betreff)", memo=comment,
+                    subcategory=category_name or "",
+                    account_id=account_id,
+                    account_name=cfg.sparky_account_name)
+            booked_now.append(tgt)
+    except Exception:
+        if booked_now:
+            cat0, _ = booking_fields(cfg, rule, booked_now[0])
+            state.mail_record(message_id, txids, subject, from_addr,
+                              amount_cents, cat0)
+        raise
+    first_cat, first_acc = booking_fields(cfg, rule, todo[0])
+    state.mail_record(message_id, txids, subject, from_addr,
+                      amount_cents, first_cat)
+    LOG.info("Mail gebucht (%s): %.2f '%s' von %s (IDs %s).",
+             "+".join(booked_now), amount_cents / 100.0, subject, from_addr,
+             pack_txids(txids))
     return {"status": "booked", "subject": subject, "from": from_addr,
             "amount_cents": amount_cents, "date": when.date().isoformat(),
-            "time": when.strftime("%H:%M:%S"), "category": category_name,
-            "account_id": account_id, "transaction_id": ebk_id}
+            "time": when.strftime("%H:%M:%S"), "category": first_cat,
+            "account_id": first_acc,
+            "transaction_id": pack_txids(txids), "targets": booked_now}
 
 
 def mail_connect(mc: MailImportConfig):
@@ -2436,7 +2554,7 @@ def mail_connect(mc: MailImportConfig):
     return im
 
 
-def mail_run_once(cfg: Config, state: State, ebk, mark_seen: bool = True,
+def mail_run_once(cfg: Config, state: State, backends, mark_seen: bool = True,
                   dry: bool = False, readonly: bool = False, limit: int = 0) -> dict:
     """Ein Abruf: Mails im Postfach pruefen, passende buchen.
     Test-Modus: readonly, nichts buchen (dry), nichts markieren."""
@@ -2473,7 +2591,7 @@ def mail_run_once(cfg: Config, state: State, ebk, mark_seen: bool = True,
                                 "from": from_addr})
                 continue
             try:
-                r = process_mail(cfg, state, ebk, msg, dry=dry,
+                r = process_mail(cfg, state, backends, msg, dry=dry,
                                  mode=mc.mode)
             except Exception as exc:
                 LOG.exception("Mail-Import: Fehler bei '%s': %s", subject, exc)
@@ -2495,7 +2613,7 @@ def mail_run_once(cfg: Config, state: State, ebk, mark_seen: bool = True,
             pass
 
 
-def mail_loop(cfg: Config, state: State, ebk) -> None:
+def mail_loop(cfg: Config, state: State, backends) -> None:
     """Endlosschleife des Mail-Imports; Konfiguration wird je Runde
     neu gelesen (.env/setup.ini), der Dienst startet einmalig sofort.
     Die gesamte Runde - inklusive der Ruhephasen - liegt im
@@ -2508,7 +2626,7 @@ def mail_loop(cfg: Config, state: State, ebk) -> None:
             mc = MailImportConfig()
             if mc.enabled and mc.ready:
                 try:
-                    r = mail_run_once(cfg, state, ebk, mark_seen=True)
+                    r = mail_run_once(cfg, state, backends, mark_seen=True)
                     if r.get("error"):
                         LOG.warning("Mail-Import fehlgeschlagen: %s", r["error"])
                     else:
@@ -2535,26 +2653,26 @@ def mail_loop(cfg: Config, state: State, ebk) -> None:
 
 def serve(cfg: Config) -> None:
     state = State(cfg.state_db)
-    if cfg.booking_target == "sparky":
-        ebk = SparkyBudget(cfg)
-    else:
-        ebk = EzBookkeeping(cfg)
+    backends = {
+        "ebk": EzBookkeeping(cfg) if cfg.booking_target != "sparky" else None,
+        "sparky": SparkyBudget(cfg) if cfg.booking_target != "ebk" else None,
+    }
     paperless = Paperless(cfg)
     BridgeHandler.cfg = cfg
     BridgeHandler.state = state
-    BridgeHandler.ebk = ebk
+    BridgeHandler.backends = backends
     BridgeHandler.paperless = paperless
     httpd = ThreadingHTTPServer((cfg.host, cfg.port), BridgeHandler)
     LOG.info("Brueckendienst laeuft auf %s:%d (Dry-Run: %s).",
              cfg.host, cfg.port, cfg.dry_run)
-    LOG.info("Paperless: %s | Buchungsziel: %s (%s) | Zeitzone: %s",
-             cfg.paperless_url or "(deaktiviert)", cfg.booking_target,
-             cfg.sparky_url if cfg.booking_target == "sparky"
-             else cfg.ebk_url, cfg.ebk_timezone)
+    LOG.info("Paperless: %s | Buchungsziel: %s | Zeitzone: %s",
+             cfg.paperless_url or "(deaktiviert)",
+             "+".join(t for t, c in backends.items() if c) or "-",
+             cfg.ebk_timezone)
     mc = MailImportConfig()
     if mc.enabled:
         if mc.ready:
-            threading.Thread(target=mail_loop, args=(cfg, state, ebk),
+            threading.Thread(target=mail_loop, args=(cfg, state, backends),
                              daemon=True).start()
             LOG.info("Mail-Import aktiv: alle %d s, Ordner '%s', Modus '%s'.",
                      mc.interval, mc.folder, mc.mode)
@@ -2806,6 +2924,25 @@ def selftest() -> int:
         check("Verlauf: Limit greift", len(st.recent(1)), 1)
         st.conn.close()
 
+    import types
+    _c1 = types.SimpleNamespace(booking_target="both")
+    check("Ziele: both (Standard)", booking_targets(_c1, {}),
+          ["ebk", "sparky"])
+    check("Ziele: Absender-Regel ueberschreibt",
+          booking_targets(_c1, {"target": "sparky"}), ["sparky"])
+    check("Ziele: ebk-Standard",
+          booking_targets(types.SimpleNamespace(booking_target="ebk"), {}),
+          ["ebk"])
+    check("Ziele: ungueltige Regel -> ebk",
+          booking_targets(types.SimpleNamespace(booking_target=None), {}),
+          ["ebk"])
+    check("TxID: Roundtrip",
+          unpack_txids(pack_txids({"ebk": "1", "sparky": "ab"})),
+          {"ebk": "1", "sparky": "ab"})
+    check("TxID: Legacy-EBK-ID", unpack_txids("12345"), {"ebk": "12345"})
+    check("TxID: Upload zaehlt beide Ziele",
+          unpack_txids("paperless-upload"),
+          {"ebk": "paperless-upload", "sparky": "paperless-upload"})
     check("Sparky: Ausgaben negativ (Bankkonvention)",
           SparkyBudget.expense_amount(14387), -143.87)
     check("Sparky: kleiner Betrag", SparkyBudget.expense_amount(1), -0.01)
@@ -2950,6 +3087,7 @@ import secrets
 import shutil
 import smtplib
 import socket
+import sqlite3
 import ssl
 import struct
 import subprocess
@@ -4363,7 +4501,12 @@ def _mailimport_cfg():
     cfg.strict_amount = (env_read("AMOUNT_STRICT") or "true").lower() != "false"
     cfg.ebk_timezone = env_read("EBK_TIMEZONE") or "Europe/Berlin"
     cfg.ebk_account_id = env_read("EBK_ACCOUNT_ID") or ""
+    cfg.booking_target = (env_read("BOOKING_TARGET") or "ebk").strip().lower()
+    cfg.sparky_account_id = env_read("SPARKY_ACCOUNT_ID") or ""
+    cfg.sparky_account_name = env_read("SPARKY_ACCOUNT_NAME") or ""
     cfg.default_category = (env_read("EBK_DEFAULT_CATEGORY") or "").strip()
+    cfg.sparky_default_category = (env_read("SPARKY_DEFAULT_CATEGORY")
+                                   or cfg.default_category or "").strip()
     cfg.tag_name = (env_read("EBK_TAG_NAME") or "Paperless").strip() or "Paperless"
     cfg.category_map = pl.Config._parse_category_map(env_read("CATEGORY_MAP") or "[]")
     cfg.dry_run = True
@@ -4814,6 +4957,7 @@ def env_write(cfg):
         "SPARKY_PASS=%s" % (cfg.get("sparky_pass") or ""),
         "SPARKY_ACCOUNT_ID=%s" % (cfg.get("sparky_account_id") or ""),
         "SPARKY_ACCOUNT_NAME=%s" % (cfg.get("account_name") or ""),
+        "SPARKY_DEFAULT_CATEGORY=%s" % (cfg.get("sparky_default_category") or ""),
         "",
         "# --- booking ---",
         "EBK_TAG_NAME=%s" % cfg["tag_name"],
@@ -5093,8 +5237,12 @@ def do_correspondents(url="", token=""):
         url = env_read("PAPERLESS_URL")
     if not token:
         token = env_read("PAPERLESS_TOKEN")
-    if not url or not token:
-        return {"ok": False, "error": "not configured yet"}
+    pp_enabled = (env_read("PAPERLESS_ENABLED") or "true").strip().lower()         not in ("0", "false", "no", "off")
+    if not url or not token or not pp_enabled:
+        # Ohne Paperless-ngx gibt es trotzdem Absender: die bereits
+        # verarbeiteten Mail-Absender aus der state.db der Bruecke.
+        return {"ok": True, "notes": [], "mail_only": True,
+                "items": _mail_senders()}
     url, notes = resolve_tls(url.rstrip("/"))
     items = []
     page = 1
@@ -5118,8 +5266,34 @@ def do_correspondents(url="", token=""):
         if not body.get("next"):
             break
         page += 1
+    known = {str(i["name"]).lower() for i in items}
+    for sender in _mail_senders():
+        if sender["name"].lower() not in known:
+            items.append({"id": "", "name": sender["name"], "source": "mail"})
+            known.add(sender["name"].lower())
     items.sort(key=lambda x: x["name"].lower())
     return {"ok": True, "notes": notes, "items": items}
+
+
+def _mail_senders():
+    """Bereits verarbeitete Mail-Absender aus der state.db der Bruecke -
+    die Absender-Liste ergaenzt sich so aus dem Mail-Import."""
+    out = []
+    try:
+        sdb = os.path.join(APP_DIR, env_read("STATE_DB") or "state.db")
+        if os.path.exists(sdb):
+            conn = sqlite3.connect(sdb)
+            rows = conn.execute(
+                "SELECT DISTINCT from_addr FROM mail_bookings "
+                "WHERE from_addr != ''").fetchall()
+            conn.close()
+            for (sender,) in rows:
+                sender = str(sender).strip()
+                if sender:
+                    out.append({"id": "", "name": sender, "source": "mail"})
+    except Exception:
+        pass
+    return out
 
 
 def do_check_ebk(url, token):
@@ -5277,7 +5451,8 @@ def do_test_sparky(result, keep):
     pw = env_read("SPARKY_PASS")
     acc = env_read("SPARKY_ACCOUNT_ID")
     acc_name = env_read("SPARKY_ACCOUNT_NAME")
-    def_cat = env_read("EBK_DEFAULT_CATEGORY")
+    def_cat = (env_read("SPARKY_DEFAULT_CATEGORY")
+               or env_read("EBK_DEFAULT_CATEGORY"))
     if not url:
         result["error"] = "SparkyBudget is not configured (SPARKY_URL)"
         return result
@@ -5341,11 +5516,11 @@ def do_test_sparky(result, keep):
     if not body.get("success"):
         result["error"] = "Test booking failed: %s" % body.get("error", body)
         return result
-    result["booked_id"] = hashlib.md5(
+    result["sparky_booked_id"] = hashlib.md5(
         ("%s%s%s%s%s" % (acc, payload["payee"], payload["description"],
                          payload["transactionDate"], payload["amount"]))
         .encode("utf-8")).hexdigest()
-    result["deleted"] = False
+    result["sparky_deleted"] = False
     result["no_delete"] = True
     return result
 
@@ -5353,13 +5528,25 @@ def do_test_sparky(result, keep):
 def do_save(cfg):
     # Leere Token-Felder: gespeicherte Werte aus der .env uebernehmen
     # (Seiten-Reload - Geheimnisse kommen nie zurueck ins Formular).
+    # Datenverlust-Schutz: Die Einstellungs-Reiter zeigen immer nur die
+    # Felder des eigenen Diensts. Leere Felder bedeuten deshalb NIE
+    # "loeschen", sondern "gespeicherten Wert behalten" - fuer ALLE
+    # Dienst-Felder (nicht nur Geheimnisse). Nur wenn wirklich ein neuer
+    # Wert getippt wird, wird er uebernommen.
     if os.path.exists(ENV_PATH):
-        for key, envkey in (("paperless_token", "PAPERLESS_TOKEN"),
-                            ("ebk_token", "EBK_TOKEN"),
-                            ("sparky_pass", "SPARKY_PASS"),
-                            ("account_name", "SPARKY_ACCOUNT_NAME"),
-                            ("webhook_token", "WEBHOOK_TOKEN"),
-                            ("account_id", "EBK_ACCOUNT_ID")):
+        for key, envkey in (
+                ("paperless_url", "PAPERLESS_URL"),
+                ("paperless_token", "PAPERLESS_TOKEN"),
+                ("ebk_url", "EBK_URL"),
+                ("ebk_token", "EBK_TOKEN"),
+                ("sparky_url", "SPARKY_URL"),
+                ("sparky_user", "SPARKY_USER"),
+                ("sparky_pass", "SPARKY_PASS"),
+                ("account_name", "SPARKY_ACCOUNT_NAME"),
+                ("webhook_token", "WEBHOOK_TOKEN"),
+                ("account_id", "EBK_ACCOUNT_ID"),
+                ("sparky_account_id", "SPARKY_ACCOUNT_ID"),
+                ("sparky_default_category", "SPARKY_DEFAULT_CATEGORY")):
             if not cfg.get(key):
                 cfg[key] = env_read(envkey) or ""
     # Paperless ist optional: ohne Paperless laeuft die Bruecke als
@@ -5384,32 +5571,20 @@ def do_save(cfg):
     # geschrieben.
     target = str(cfg.get("booking_target")
                  or env_read("BOOKING_TARGET") or "ebk").strip().lower()
-    if target not in ("ebk", "sparky"):
-        return {"ok": False, "error": "booking_target must be 'ebk' or 'sparky'"}
+    if target not in ("ebk", "sparky", "both"):
+        return {"ok": False,
+                "error": "booking_target must be 'ebk', 'sparky' or 'both'"}
     cfg["booking_target"] = target
-    if target == "sparky":
-        required = ["sparky_url", "sparky_user", "sparky_pass",
-                    "account_id", "webhook_token"]
-        cfg["sparky_account_id"] = cfg.get("account_id", "") or ""
-        cfg["ebk_account_id"] = (env_read("EBK_ACCOUNT_ID")
-                                 if os.path.exists(ENV_PATH) else "") or ""
-        cfg["ebk_url"] = (env_read("EBK_URL")
-                          if os.path.exists(ENV_PATH) else "") or ""
-        cfg["ebk_token"] = (env_read("EBK_TOKEN")
-                            if os.path.exists(ENV_PATH) else "") or ""
-    else:
-        required = ["ebk_url", "ebk_token", "account_id", "webhook_token"]
-        cfg["ebk_account_id"] = cfg.get("account_id", "") or ""
-        cfg["sparky_account_id"] = (env_read("SPARKY_ACCOUNT_ID")
-                                    if os.path.exists(ENV_PATH) else "") or ""
-        cfg["sparky_url"] = (env_read("SPARKY_URL")
-                             if os.path.exists(ENV_PATH) else "") or ""
-        cfg["sparky_user"] = (env_read("SPARKY_USER")
-                              if os.path.exists(ENV_PATH) else "") or ""
-        cfg["sparky_pass"] = (env_read("SPARKY_PASS")
-                              if os.path.exists(ENV_PATH) else "") or ""
-        cfg["sparky_account_name"] = (env_read("SPARKY_ACCOUNT_NAME")
-                                      if os.path.exists(ENV_PATH) else "") or ""
+    # Konten je Ziel: 'account_id' = ezBookkeeping, 'sparky_account_id' =
+    # SparkyBudget. Der Fallback oben hat beide aus der .env uebernommen,
+    # wenn die Seite sie nicht schickt - Umschalten ohne Datenverlust.
+    cfg["ebk_account_id"] = cfg.get("account_id", "") or ""
+    required = ["webhook_token"]
+    if target in ("ebk", "both"):
+        required = ["ebk_url", "ebk_token", "ebk_account_id"] + required
+    if target in ("sparky", "both"):
+        required = (["sparky_url", "sparky_user", "sparky_pass",
+                     "sparky_account_id"] + required)
     if use_pp:
         required = ["paperless_url", "paperless_token"] + required
     for key in required:
@@ -5430,7 +5605,7 @@ def do_save(cfg):
     if use_pp:
         cfg["paperless_url"] = cfg["paperless_url"].rstrip("/")
     cfg["ebk_url"] = cfg["ebk_url"].rstrip("/")
-    if target == "sparky":
+    if target != "ebk":
         if not cfg["sparky_url"].startswith("http"):
             cfg["sparky_url"] = "http://" + cfg["sparky_url"]
         cfg["sparky_url"] = cfg["sparky_url"].rstrip("/")
@@ -5448,13 +5623,15 @@ def do_save(cfg):
     if more:
         notes.extend(more)
     cfg["ebk_url"] = fixed_url
-    if target == "sparky" and cfg["sparky_url"]:
+    if target != "ebk" and cfg["sparky_url"]:
         fixed_url, more = resolve_tls(cfg["sparky_url"])
         if more:
             notes.extend(more)
         cfg["sparky_url"] = fixed_url
     cfg.setdefault("tag_name", "Paperless")
     cfg.setdefault("default_category", "")
+    cfg.setdefault("sparky_default_category",
+                   env_read("SPARKY_DEFAULT_CATEGORY") or "")
     cfg.setdefault("category_map", "[]")
     cfg.setdefault("required_document_type", "")
     cfg.setdefault("timezone", "Europe/Berlin")
@@ -5520,11 +5697,6 @@ def do_save(cfg):
 def do_test(keep):
     pp_url = env_read("PAPERLESS_URL")
     pp_tok = env_read("PAPERLESS_TOKEN")
-    ebk_url = env_read("EBK_URL")
-    ebk_tok = env_read("EBK_TOKEN")
-    acc = env_read("EBK_ACCOUNT_ID")
-    def_cat = env_read("EBK_DEFAULT_CATEGORY")
-    tz = env_read("EBK_TIMEZONE") or "Europe/Berlin"
     result = {}
     pp_enabled = (env_read("PAPERLESS_ENABLED") or "true").strip().lower() \
         not in ("0", "false", "no", "off")
@@ -5537,8 +5709,23 @@ def do_test(keep):
             return result
     else:
         result["paperless_read"] = None
-    if (env_read("BOOKING_TARGET") or "ebk").strip().lower() == "sparky":
+    target = (env_read("BOOKING_TARGET") or "ebk").strip().lower()
+    if target == "sparky":
         return do_test_sparky(result, keep)
+    if target == "both":
+        result = do_test_ebk(result, keep)
+        if not result.get("error"):
+            result = do_test_sparky(result, keep)
+        return result
+    return do_test_ebk(result, keep)
+
+
+def do_test_ebk(result, keep):
+    ebk_url = env_read("EBK_URL")
+    ebk_tok = env_read("EBK_TOKEN")
+    acc = env_read("EBK_ACCOUNT_ID")
+    def_cat = env_read("EBK_DEFAULT_CATEGORY")
+    tz = env_read("EBK_TIMEZONE") or "Europe/Berlin"
     auth = {"Authorization": "Bearer " + ebk_tok, "X-Timezone-Name": tz}
     cat_id = None
     st, body = call_api("GET", ebk_url + "/api/v1/transaction/categories/list.json", auth)
@@ -6175,6 +6362,12 @@ de: {
   tgt_lbl: "Buchungsziel",
   tgt_ebk: "ezBookkeeping (API-Token)",
   tgt_sparky: "SparkyBudget (Web-Login)",
+  tgt_both: "beide (parallel buchen)",
+  tgt_std: "wie Standard",
+  tgt_col: "Ziel",
+  sp_cat_col: "Kategorie (SparkyBudget)",
+  sp_acc_lbl: "Konto f\u00fcr Ausgaben (SPARKY_ACCOUNT_ID)",
+  sp_defcat_lbl: "Standard-Unterkategorie (SparkyBudget)",
   sparky: "SparkyBudget",
   sp_user: "Benutzername",
   sp_pass: "Passwort (SparkyBudget)",
@@ -6492,6 +6685,12 @@ en: {
   tgt_lbl: "Booking target",
   tgt_ebk: "ezBookkeeping (API token)",
   tgt_sparky: "SparkyBudget (web login)",
+  tgt_both: "both (book in parallel)",
+  tgt_std: "like default",
+  tgt_col: "Target",
+  sp_cat_col: "Category (SparkyBudget)",
+  sp_acc_lbl: "Account for expenses (SPARKY_ACCOUNT_ID)",
+  sp_defcat_lbl: "Default sub-category (SparkyBudget)",
   sparky: "SparkyBudget",
   sp_user: "Username",
   sp_pass: "Password (SparkyBudget)",
@@ -7629,7 +7828,8 @@ function svcSelectCard(){
    '<div class="check"><input type="checkbox" id="useMi"' + (data.useMi ? " checked" : "") + '><label style="margin:0" for="useMi">' + t("use_mi_lbl") + '</label></div>' +
    '<div style="margin-top:10px"><label>' + t("tgt_lbl") + '</label>' +
    '<div class="check"><input type="radio" name="btarget" id="tgtEbk" value="ebk"' + (bookingTarget() !== "sparky" ? ' checked' : '') + '><label style="margin:0" for="tgtEbk">' + t("tgt_ebk") + '</label></div>' +
-   '<div class="check"><input type="radio" name="btarget" id="tgtSparky" value="sparky"' + (bookingTarget() === "sparky" ? ' checked' : '') + '><label style="margin:0" for="tgtSparky">' + t("tgt_sparky") + '</label></div></div>' +
+   '<div class="check"><input type="radio" name="btarget" id="tgtSparky" value="sparky"' + (bookingTarget() === "sparky" ? ' checked' : '') + '><label style="margin:0" for="tgtSparky">' + t("tgt_sparky") + '</label></div>' +
+   '<div class="check"><input type="radio" name="btarget" id="tgtBoth" value="both"' + (bookingTarget() === "both" ? ' checked' : '') + '><label style="margin:0" for="tgtBoth">' + t("tgt_both") + '</label></div></div>' +
    '<div class="hint">' + t("use_tgt_note") + '</div>' +
    '<div class="hint' + (data.useMi ? "" : " hidden") + '" id="useMiNote">' + t("use_mi_note") + '</div>' +
    '</div>';
@@ -7647,6 +7847,9 @@ function bookingTarget(){
   if (data.target) return data.target;
   return (((data.state || {}).config || {}).booking_target) || "ebk";
 }
+
+function activeEbk(){ return bookingTarget() !== "sparky"; }
+function activeSparky(){ return bookingTarget() !== "ebk"; }
 
 function sparkySectionHtml(){
   return '<h3>' + t("sparky") + '</h3>' +
@@ -7727,7 +7930,7 @@ function testPartHtml(configured){
 function rerenderWizard(){
   // Dienstauswahl umschalten: eingegebene Werte ueber den Re-Render retten
   const keep = {};
-  ["ppUrl","ppTok","ebkUrl","ebkTok","tokExp","spUrl","spUser","spPass","tag","reqtype","tz","wtok","maxEur","acc","defcat"].forEach(id => {
+  ["ppUrl","ppTok","ebkUrl","ebkTok","tokExp","spUrl","spUser","spPass","tag","reqtype","tz","wtok","maxEur","acc","defcat","spAcc","spDefcat"].forEach(id => {
     const el = document.getElementById(id);
     if (el) keep[id] = el.value;
   });
@@ -7759,13 +7962,16 @@ function render(){
      '<button class="sec" id="scan">' + t("scan_btn") + '</button>' +
      '<div id="scanout" class="status"></div>' +
      (usePp ? '<hr>' + ppSectionHtml() : '') +
-     '<hr>' + (bookingTarget() === "sparky" ? sparkySectionHtml() : ebkSectionHtml()) +
+     (activeEbk() ? '<hr>' + ebkSectionHtml() : '') +
+     (activeSparky() ? '<hr>' + sparkySectionHtml() : '') +
      (data.useMi ? '<div class="hint">' + t("use_mi_note") + '</div>' : '') +
      '</div>';
     html += '<div class="card"><h2>2 &#183; ' + t("steps")[1] + '</h2>' +
-     '<div class="row"><div><label>' + t(bookingTarget() === "sparky" ? "acc_lbl_sparky" : "acc_lbl") + '</label><select id="acc"></select></div>' +
+     '<div class="row"><div><label>' + t("acc_lbl") + '</label><select id="acc"></select></div>' +
      '<div><label>' + t("defcat_lbl") + '</label><select id="defcat"></select></div></div>' +
-     '<div class="hint">' + t(bookingTarget() === "sparky" ? "cat_hint_sparky" : "cat_hint") + '</div>' +
+     '<div class="row"><div><label>' + t("sp_acc_lbl") + '</label><select id="spAcc"></select></div>' +
+     '<div><label>' + t("sp_defcat_lbl") + '</label><select id="spDefcat"></select></div></div>' +
+     '<div class="hint">' + t("cat_hint") + '</div>' +
      (usePp ? catSectionHtml() : '') +
      (usePp ? docFieldsHtml() : '') +
      '<div class="row"><div><label>' + t("tz_lbl") + '</label><input type="text" id="tz" value="Europe/Berlin"></div></div>' +
@@ -7833,12 +8039,16 @@ function render(){
     ebkBody.innerHTML =
      '<div><label>' + t("tgt_lbl") + '</label>' +
      '<div class="check"><input type="radio" name="btargetCfg" id="tgtEbkCfg" value="ebk"' + (bookingTarget() !== "sparky" ? ' checked' : '') + '><label style="margin:0" for="tgtEbkCfg">' + t("tgt_ebk") + '</label></div>' +
-     '<div class="check"><input type="radio" name="btargetCfg" id="tgtSparkyCfg" value="sparky"' + (bookingTarget() === "sparky" ? ' checked' : '') + '><label style="margin:0" for="tgtSparkyCfg">' + t("tgt_sparky") + '</label></div></div>' +
+     '<div class="check"><input type="radio" name="btargetCfg" id="tgtSparkyCfg" value="sparky"' + (bookingTarget() === "sparky" ? ' checked' : '') + '><label style="margin:0" for="tgtSparkyCfg">' + t("tgt_sparky") + '</label></div>' +
+     '<div class="check"><input type="radio" name="btargetCfg" id="tgtBothCfg" value="both"' + (bookingTarget() === "both" ? ' checked' : '') + '><label style="margin:0" for="tgtBothCfg">' + t("tgt_both") + '</label></div></div>' +
      '<div class="hint">' + t("use_tgt_note") + '</div>' +
-     '<hr>' + (bookingTarget() === "sparky" ? sparkySectionHtml() : ebkSectionHtml()) + '<hr>' +
-     '<div class="row"><div><label>' + t(bookingTarget() === "sparky" ? "acc_lbl_sparky" : "acc_lbl") + '</label><select id="acc"></select></div>' +
+     (activeEbk() ? '<hr>' + ebkSectionHtml() : '') +
+     (activeSparky() ? '<hr>' + sparkySectionHtml() : '') + '<hr>' +
+     '<div class="row"><div><label>' + t("acc_lbl") + '</label><select id="acc"></select></div>' +
      '<div><label>' + t("defcat_lbl") + '</label><select id="defcat"></select></div></div>' +
-     '<div class="hint">' + t(bookingTarget() === "sparky" ? "cat_hint_sparky" : "cat_hint") + '</div>' +
+     '<div class="row"><div><label>' + t("sp_acc_lbl") + '</label><select id="spAcc"></select></div>' +
+     '<div><label>' + t("sp_defcat_lbl") + '</label><select id="spDefcat"></select></div></div>' +
+     '<div class="hint">' + t("cat_hint") + '</div>' +
      '<div class="row"><div><label>' + t("tz_lbl") + '</label><input type="text" id="tz" value="Europe/Berlin"></div></div>' +
      maxHtml() +
      '<div class="check"><input type="checkbox" id="dry"><label style="margin:0" for="dry">' + t("dry_lbl") + '</label></div>' +
@@ -7856,7 +8066,7 @@ function render(){
       if (up) up.onchange = function(){ data.usePp = this.checked; rerenderWizard(); };
       const um = document.getElementById("useMi");
       if (um) um.onchange = function(){ data.useMi = this.checked; rerenderWizard(); };
-      ["tgtEbk","tgtSparky"].forEach(id => {
+      ["tgtEbk","tgtSparky","tgtBoth"].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.onchange = function(){ data.target = this.value; rerenderWizard(); };
       });
@@ -7872,9 +8082,14 @@ function render(){
       };
       document.getElementById("ppSave").onclick = () => save("ppSaveStatus");
       document.getElementById("ebkSave").onclick = () => save("ebkSaveStatus");
-      ["tgtEbkCfg","tgtSparkyCfg"].forEach(id => {
+      ["tgtEbkCfg","tgtSparkyCfg","tgtBothCfg"].forEach(id => {
         const el = document.getElementById(id);
-        if (el) el.onchange = function(){ data.target = this.value; render(); };
+        if (el) el.onchange = function(){
+          data.target = this.value;
+          render();
+          prefillForm();   // Felder wieder vorbelegen - sonst WAERE der
+                           // Zielswitch ein Datenverlust im UI
+        };
       });
     }
     if (document.getElementById("ppTest")) document.getElementById("ppTest").onclick = testPp;
@@ -8051,12 +8266,12 @@ async function testSparky(){
   if (r.ok){
     document.getElementById("spUrl").value = r.url;
     data.sparky = {url: r.url, user: document.getElementById("spUser").value.trim()};
-    data.accounts = r.accounts || [];
+    data.spAccounts = r.accounts || [];
     data.accNames = {};
     (r.accounts || []).forEach(a => { data.accNames[String(a.id)] = a.name || ""; });
-    data.categories = r.categories || [];
-    fillSelect("acc", data.accounts, t("choose_acc"));
-    fillSelect("defcat", data.categories, t("no_cat"));
+    data.spCategories = r.categories || [];
+    fillSelect("spAcc", data.spAccounts, t("choose_acc"));
+    fillSelect("spDefcat", data.spCategories, t("no_cat"));
     if (data.correspondents) renderCatRows();
     st.className = "status ok";
     st.textContent = tf("sp_ok", {a: data.accounts.length, c: data.categories.length}) +
@@ -8092,14 +8307,14 @@ function catTokens(s){
     .filter(w => w.length >= 3);
 }
 
-function suggestRanked(corrName){
+function suggestRanked(corrName, cats){
   // Heuristik ohne LLM: aehnlichkeitsbasierte Rangliste.
   // Substring-Treffer zaehlen am meisten, Wortueberlappungen danach;
   // Praefix-Treffer (min. 3 Zeichen) geben einen Zusatzpunkt.
   const n = String(corrName).toLowerCase();
   const nTok = catTokens(corrName);
   const scored = [];
-  for (const c of data.categories || []){
+  for (const c of (cats || data.categories || [])){
     const b = (c.bare || "").trim().toLowerCase();
     if (!b) continue;
     let sc = 0;
@@ -8123,68 +8338,127 @@ function suggestCat(corrName){
 function renderCatRows(){
   const out = document.getElementById("catRows");
   if (!out || !data.correspondents) return;
+  const tgtEbk = activeEbk();
+  const tgtSparky = activeSparky();
   data.catAssign = {};
+  data.spCatAssign = {};
   data.acctAssign = {};
-  let html = '<table class="log"><tr><th>' + t("cat_col_corr") + '</th><th>' + t("cat_col_cat") + '</th><th>' + t("acc_col") + '</th></tr>';
+  data.tgtAssign = {};
+  let html = '<table class="log"><tr><th>' + t("cat_col_corr") + '</th><th>' +
+    t("tgt_col") + '</th>' +
+    (tgtEbk ? '<th>' + t("cat_col_cat") + '</th><th>' + t("acc_col") + '</th>' : '') +
+    (tgtSparky ? '<th>' + t("sp_cat_col") + '</th>' : '') + '</tr>';
   data.correspondents.forEach((c, i) => {
+    // Gespeicherte Regel (sofern vorhanden) wiederherstellen
+    let rule = null;
+    for (const r of data.savedCatMap || []){
+      if ((r.match || []).some(m =>
+            c.name.toLowerCase().includes(String(m).toLowerCase()))){
+        rule = r; break;
+      }
+    }
+    // ezBookkeeping: Kategorie (mit Vorschlags-Ranking) + Konto
     const ranked = suggestRanked(c.name);
     let sel = ranked[0] || "";
     let acsel = "";
-    for (const rule of data.savedCatMap || []){
-      if ((rule.match || []).some(m => c.name.toLowerCase().includes(String(m).toLowerCase()))){
-        const cat = (data.categories || []).find(x => x.bare === rule.category);
-        if (cat){ sel = String(cat.id); if (!ranked.includes(sel)) ranked.unshift(sel);
-          acsel = String(rule.account_id || "");
-          if (acsel && !(data.accounts || []).some(a => String(a.id) === acsel)) acsel = "";
-          break; }
-      }
+    if (rule && rule.category){
+      const cat = (data.categories || []).find(x => x.bare === rule.category);
+      if (cat){ sel = String(cat.id); if (!ranked.includes(sel)) ranked.unshift(sel); }
+      acsel = String(rule.account_id || "");
+      if (acsel && !(data.accounts || []).some(a => String(a.id) === acsel))
+        acsel = "";
     }
     data.catAssign[c.name] = sel;
     data.acctAssign[c.name] = acsel;
-    const byId = id => (data.categories || []).find(x => String(x.id) === String(id));
-    const sugg = ranked.map(byId).filter(Boolean);
-    const suggIds = sugg.map(x => String(x.id));
-    const rest = (data.categories || []).filter(x => !suggIds.includes(String(x.id)));
-    const opt = x =>
-      "<option value='" + esc(String(x.id)) + "'"
-      + (String(x.id) === String(sel) ? " selected" : "")
-      + ">" + esc(x.name) + "</option>";
-    const optAcc = a =>
-      "<option value='" + esc(String(a.id)) + "'"
-      + (String(a.id) === String(acsel) ? " selected" : "")
-      + ">" + esc(a.name) + "</option>";
+    // SparkyBudget: Unterkategorie (Ranking gegen die Sparky-Liste)
+    let spsel = "";
+    if (rule && rule.sparky_category){
+      const sc = (data.spCategories || [])
+        .find(x => x.bare === rule.sparky_category);
+      if (sc) spsel = String(sc.id);
+    }
+    if (!spsel && tgtSparky && (data.spCategories || []).length){
+      const sr = suggestRanked(c.name, data.spCategories);
+      spsel = sr[0] || "";
+    }
+    data.spCatAssign[c.name] = spsel;
+    // Ziel je Absender ('' = wie das globale Buchungsziel)
+    data.tgtAssign[c.name] = (rule && rule.target) || "";
+    const opt = (x, selId) =>
+      "<option value='" + esc(String(x.id)) + "'" +
+      (String(x.id) === String(selId) ? " selected" : "") +
+      ">" + esc(x.name) + "</option>";
+    const tgtOpts = [["", t("tgt_std")], ["ebk", "ezBookkeeping"],
+                     ["sparky", "SparkyBudget"], ["both", t("tgt_both")]]
+      .map(p => "<option value='" + p[0] + "'" +
+        (data.tgtAssign[c.name] === p[0] ? " selected" : "") +
+        ">" + esc(p[1]) + "</option>").join("");
     html += '<tr><td>' + esc(c.name) + '</td><td>' +
-      '<select class="catSel" data-idx="' + i + '">' +
-      "<option value=''>" + esc(t("cat_std")) + "</option>" +
-      (sugg.length ? "<optgroup label='" + esc(t("cat_sugg")) + "'>" + sugg.map(opt).join("") + "</optgroup>" : "") +
-      "<optgroup label='" + esc(t("cat_all")) + "'>" + rest.map(opt).join("") + "</optgroup>" +
-      '</select></td><td>' +
-      '<select class="accSel" data-idx="' + i + '">' +
-      "<option value=''>" + esc(t("acc_std")) + "</option>" +
-      (data.accounts || []).map(optAcc).join("") +
-      '</select></td></tr>';
+      '<select class="tgtSel" data-idx="' + i + '">' + tgtOpts + '</select></td>';
+    if (tgtEbk){
+      const byId = id => (data.categories || []).find(x => String(x.id) === String(id));
+      const sugg = ranked.map(byId).filter(Boolean);
+      const suggIds = sugg.map(x => String(x.id));
+      const rest = (data.categories || [])
+        .filter(x => !suggIds.includes(String(x.id)));
+      const optAcc = a =>
+        "<option value='" + esc(String(a.id)) + "'" +
+        (String(a.id) === String(acsel) ? " selected" : "") +
+        ">" + esc(a.name) + "</option>";
+      html += '<td>' +
+        '<select class="catSel" data-idx="' + i + '">' +
+        "<option value=''>" + esc(t("cat_std")) + "</option>" +
+        (sugg.length ? "<optgroup label='" + esc(t("cat_sugg")) + "'>" +
+          sugg.map(x => opt(x, sel)).join("") + "</optgroup>" : "") +
+        "<optgroup label='" + esc(t("cat_all")) + "'>" +
+          rest.map(x => opt(x, sel)).join("") + "</optgroup>" +
+        '</select></td><td>' +
+        '<select class="accSel" data-idx="' + i + '">' +
+        "<option value=''>" + esc(t("acc_std")) + "</option>" +
+        (data.accounts || []).map(optAcc).join("") +
+        '</select></td>';
+    }
+    if (tgtSparky){
+      const spSugg = suggestRanked(c.name, data.spCategories)
+        .map(id => (data.spCategories || [])
+          .find(x => String(x.id) === String(id)))
+        .filter(Boolean);
+      const spSuggIds = spSugg.map(x => String(x.id));
+      const spRest = (data.spCategories || [])
+        .filter(x => !spSuggIds.includes(String(x.id)));
+      html += '<td>' +
+        '<select class="spCatSel" data-idx="' + i + '">' +
+        "<option value=''>" + esc(t("cat_std")) + "</option>" +
+        (spSugg.length ? "<optgroup label='" + esc(t("cat_sugg")) + "'>" +
+          spSugg.map(x => opt(x, spsel)).join("") + "</optgroup>" : "") +
+        "<optgroup label='" + esc(t("cat_all")) + "'>" +
+          spRest.map(x => opt(x, spsel)).join("") + "</optgroup>" +
+        '</select></td>';
+    }
+    html += '</tr>';
   });
   html += '</table>';
   out.className = "status";
   out.innerHTML = html;
-  out.querySelectorAll("select.catSel").forEach(s => {
-    s.onchange = function(){
-      data.catAssign[data.correspondents[+this.dataset.idx].name] = this.value;
-      updateSummary();
-    };
-  });
-  out.querySelectorAll("select.accSel").forEach(s => {
-    s.onchange = function(){
-      data.acctAssign[data.correspondents[+this.dataset.idx].name] = this.value;
-      updateSummary();
-    };
-  });
+  const wire = (cls, store) => {
+    out.querySelectorAll("select." + cls).forEach(sl => {
+      sl.onchange = function(){
+        store[data.correspondents[+this.dataset.idx].name] = this.value;
+        updateSummary();
+      };
+    });
+  };
+  wire("catSel", data.catAssign);
+  wire("spCatSel", data.spCatAssign);
+  wire("accSel", data.acctAssign);
+  wire("tgtSel", data.tgtAssign);
   updateSummary();
 }
 
 function buildCatMap(){
-  // Kategorie-/Konto-Zuordnung aus der Tabelle; solange keine Absender
-  // geladen sind, bleibt die gespeicherte CATEGORY_MAP unveraendert.
+  // Kategorie-/Konto-/Ziel-Zuordnung aus der Tabelle; solange keine
+  // Absender geladen sind, bleibt die gespeicherte CATEGORY_MAP
+  // unveraendert.
   if (!data.correspondents){
     return (data.savedCatMap && data.savedCatMap.length)
       ? JSON.stringify(data.savedCatMap) : "[]";
@@ -8192,14 +8466,18 @@ function buildCatMap(){
   const rules = [];
   for (const corr of data.correspondents){
     const id = data.catAssign[corr.name];
-    if (!id) continue;
+    const spid = data.spCatAssign[corr.name];
     const cat = (data.categories || []).find(x => String(x.id) === String(id));
-    if (cat){
-      const rule = {category: cat.bare, match: [corr.name]};
-      const aid = data.acctAssign[corr.name];
-      if (aid) rule.account_id = aid;
-      rules.push(rule);
-    }
+    const spcat = (data.spCategories || [])
+      .find(x => String(x.id) === String(spid));
+    const tgt = data.tgtAssign[corr.name] || "";
+    if (!cat && !spcat && !tgt) continue;
+    const rule = {category: cat ? cat.bare : "", match: [corr.name]};
+    const aid = data.acctAssign[corr.name];
+    if (aid) rule.account_id = aid;
+    if (spcat) rule.sparky_category = spcat.bare;
+    if (tgt) rule.target = tgt;
+    rules.push(rule);
   }
   return JSON.stringify(rules);
 }
@@ -8243,8 +8521,10 @@ function cfg(){
     sparky_url: g("spUrl").trim(),
     sparky_user: g("spUser").trim(),
     sparky_pass: g("spPass").trim(),
-    account_name: bookingTarget() === "sparky"
-      ? ((data.accNames || {})[String(g("acc"))] || "") : ""
+    sparky_account_id: g("spAcc"),
+    sparky_default_category: ((data.spCategories || []).find(c =>
+      String(c.id) === String(g("spDefcat"))) || {}).bare || "",
+    account_name: (data.accNames || {})[String(g("spAcc"))] || ""
   };
   // Assistent: der Mail-Import-Haken aktiviert den Import dauerhaft;
   // im Betrieb verwaltet die Mail-Import-Seite den Schalter selbst
@@ -8262,7 +8542,9 @@ function updateSummary(){
     "Paperless:     " + c.paperless_url + "\n" +
     (bookingTarget() === "sparky"
       ? "SparkyBudget:  " + c.sparky_url
-      : "ezBookkeeping: " + c.ebk_url) + "\n" +
+      : bookingTarget() === "both"
+        ? "ezBookkeeping: " + c.ebk_url + " + SparkyBudget: " + c.sparky_url
+        : "ezBookkeeping: " + c.ebk_url) + "\n" +
     "Account ID:    " + c.account_id + "\n" +
     "Dry-Run:       " + (c.dry_run ? "yes" : "no") + "\n" +
     "Token bis:     " + (c.ebk_token_expiry ? c.ebk_token_expiry + " (" + (document.getElementById("tokExp").value || "?") + "d)" : "-") + "\n" +
@@ -8332,12 +8614,15 @@ async function ctest(){
   let msg = "";
   if (r.paperless_read !== null && r.paperless_read !== undefined)
     msg += t("ct_pp") + ": " + (r.paperless_read ? t("ct_ok") : t("ct_fail")) + " | ";
-  msg += t("ct_book") + ": " + (r.booked_id ? tf("ct_created", {i: r.booked_id}) : t("ct_fail"));
+  const bid = r.booked_id || r.sparky_booked_id;
+  msg += t("ct_book") + ": " + (bid ? tf("ct_created", {i: bid}) : t("ct_fail"));
+  if (r.booked_id && r.sparky_booked_id)
+    msg += " | SparkyBudget: " + tf("ct_created", {i: r.sparky_booked_id});
   if (r.deleted !== undefined) msg += " | " + (r.deleted ? t("ct_del") : t("ct_nodel"));
   if (r.no_delete) msg += " | " + t("ct_sparky_nodel");
   msg += extra;
   const ppOk = r.paperless_read === null || r.paperless_read === undefined || r.paperless_read;
-  st.className = "status " + (r.booked_id && ppOk ? "ok" : "err");
+  st.className = "status " + (bid && ppOk ? "ok" : "err");
   st.textContent = msg;
 }
 
@@ -8670,45 +8955,76 @@ async function loadEbkLists(c){
   // Konten/Kategorien still vom Server laden lassen (der nutzt bei leeren
   // Feldern die gespeicherten Werte aus der .env) und die gespeicherte
   // Auswahl wiederherstellen. Keine Statusmeldungen - der manuelle
-  // Verbindungstest zeigt Fehler im Detail.
+  // Verbindungstest zeigt Fehler im Detail. Je Buchungsziel wird der
+  // passende Pruef-Endpunkt aufgerufen.
   try {
-    const sparky = ((c || {}).booking_target || "ebk") === "sparky";
-    const r = sparky
-      ? await api("/api/check/sparky", {url: "", user: "", password: ""})
-      : await api("/api/check/ebk", {url: "", token: ""});
-    if (!r.ok) return;
-    data.accounts = r.accounts || [];
-    if (sparky){
-      data.accNames = {};
-      (r.accounts || []).forEach(a => { data.accNames[String(a.id)] = a.name || ""; });
+    const tgt = ((c || {}).booking_target || "ebk");
+    if (tgt !== "sparky"){
+      const r = await api("/api/check/ebk", {url: "", token: ""});
+      if (r.ok){
+        data.accounts = r.accounts || [];
+        data.categories = r.categories || [];
+        fillSelect("acc", data.accounts, t("choose_acc"));
+        fillSelect("defcat", data.categories, t("no_cat"));
+        const acc = document.getElementById("acc");
+        if (acc){
+          if (c.account_id &&
+              [...acc.options].some(o => o.value === c.account_id)){
+            acc.value = c.account_id;
+          } else if (r.default_account_id &&
+                     [...acc.options].some(o => o.value === r.default_account_id)){
+            acc.value = r.default_account_id;
+          }
+        }
+        const defcat = document.getElementById("defcat");
+        if (defcat){
+          if (c.default_category){
+            const cat = data.categories.find(x =>
+              (x.bare || "").toLowerCase() ===
+              String(c.default_category).toLowerCase());
+            if (cat) defcat.value = cat.id;
+          } else {
+            const misc = data.categories.find(x =>
+              (x.name || "").trim().toLowerCase() ===
+              "verschiedenes > andere ausgaben");
+            if (misc) defcat.value = misc.id;
+          }
+        }
+        if (r.url) document.getElementById("ebkUrl").value = r.url;
+      }
     }
-    data.categories = r.categories || [];
-    fillSelect("acc", data.accounts, t("choose_acc"));
-    fillSelect("defcat", data.categories, t("no_cat"));
-    const acc = document.getElementById("acc");
-    if (c.account_id && [...acc.options].some(o => o.value === c.account_id)) {
-      acc.value = c.account_id;
-    } else if (r.default_account_id && [...acc.options].some(o => o.value === r.default_account_id)) {
-      acc.value = r.default_account_id;
-    }
-    const defcat = document.getElementById("defcat");
-    if (c.default_category) {
-      const cat = data.categories.find(x =>
-        (x.bare || "").toLowerCase() === String(c.default_category).toLowerCase());
-      if (cat) defcat.value = cat.id;
-    } else if (!sparky) {
-      const misc = data.categories.find(x =>
-        (x.name || "").trim().toLowerCase() === "verschiedenes > andere ausgaben");
-      if (misc) defcat.value = misc.id;
-    }
-    if (r.url && !sparky) document.getElementById("ebkUrl").value = r.url;
-    if (sparky && r.url){
-      const el = document.getElementById("spUrl"); if (el) el.value = r.url;
-      if (c.sparky_user){ const u = document.getElementById("spUser"); if (u) u.value = c.sparky_user; }
+    if (tgt !== "ebk"){
+      const r2 = await api("/api/check/sparky", {url: "", user: "", password: ""});
+      if (r2.ok){
+        data.accNames = {};
+        (r2.accounts || []).forEach(a => {
+          data.accNames[String(a.id)] = a.name || ""; });
+        data.spAccounts = r2.accounts || [];
+        data.spCategories = r2.categories || [];
+        fillSelect("spAcc", data.spAccounts, t("choose_acc"));
+        fillSelect("spDefcat", data.spCategories, t("no_cat"));
+        const spAcc = document.getElementById("spAcc");
+        if (spAcc && c.sparky_account_id &&
+            [...spAcc.options].some(o => o.value === c.sparky_account_id)){
+          spAcc.value = c.sparky_account_id;
+        }
+        const spDefcat = document.getElementById("spDefcat");
+        if (spDefcat && c.sparky_default_category){
+          const sc = data.spCategories.find(x =>
+            (x.bare || "").toLowerCase() ===
+            String(c.sparky_default_category).toLowerCase());
+          if (sc) spDefcat.value = sc.id;
+        }
+        if (r2.url){ const el = document.getElementById("spUrl");
+          if (el) el.value = r2.url; }
+        if (c.sparky_user){ const u = document.getElementById("spUser");
+          if (u) u.value = c.sparky_user; }
+      }
     }
     updateSummary();
   } catch (e) { /* still leer - Verbindungstest zeigt Details */ }
 }
+
 // Hintergrund-Uhr: Ein offen stehender Tab bemerkt so automatische
 // Updates - das Update-PopUp blendet sich ein, und bei neuer Version
 // laedt die Seite sich neu. Normaltakt 15 s; antwortet der Server
@@ -9004,13 +9320,13 @@ class Handler(BaseHTTPRequestHandler):
                     "use_paperless": (env_read("PAPERLESS_ENABLED") or "true")
                                      .strip().lower() not in ("0", "false", "no", "off"),
                     "ebk_url": env_read("EBK_URL"),
-                    "account_id": (env_read("SPARKY_ACCOUNT_ID")
-                                   if (env_read("BOOKING_TARGET") or "ebk").strip().lower() == "sparky"
-                                   else env_read("EBK_ACCOUNT_ID")),
+                    "account_id": env_read("EBK_ACCOUNT_ID"),
+                    "sparky_account_id": env_read("SPARKY_ACCOUNT_ID"),
                     "booking_target": env_read("BOOKING_TARGET") or "ebk",
                     "sparky_url": env_read("SPARKY_URL") or "",
                     "sparky_user": env_read("SPARKY_USER") or "",
                     "sparky_account_name": env_read("SPARKY_ACCOUNT_NAME") or "",
+                    "sparky_default_category": env_read("SPARKY_DEFAULT_CATEGORY") or "",
                     "default_category": env_read("EBK_DEFAULT_CATEGORY"),
                     "category_map": env_read("CATEGORY_MAP") or "[]",
                     "tag_name": env_read("EBK_TAG_NAME") or "Paperless",
@@ -9655,7 +9971,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.9u' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.9v' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

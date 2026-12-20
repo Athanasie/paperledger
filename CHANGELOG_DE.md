@@ -12,6 +12,17 @@ und dieses Projekt folgt
 
 ### Hinzugefügt
 
+- Parallele Buchung in BEIDE Systeme: Das Buchungsziel ist jetzt
+  ezBookkeeping, SparkyBudget oder beide. Assistent und Reiter
+  'Buchhaltung' fragen Konto und Standard-Kategorie jedes aktiven
+  Ziels ab; je Absender waehlst du, wohin gebucht wird (wie Standard /
+  ezBookkeeping / SparkyBudget / beide) - zusammen mit der Kategorie
+  je Ziel. Die Absender-Liste ergaenzt sich selbst: Neben den
+  Paperless-Korrespondenten enthaelt sie jeden Absender, den der
+  Mail-Import bereits verarbeitet hat (funktioniert auch ohne
+  Paperless). Faellt ein Dienst waehrend der Buchung aus, bleibt die
+  andere Buchung erhalten und ein erneuter Versuch bucht nur das
+  fehlende Ziel nach - keine Dubletten durch Wiederholungen.
 - SparkyBudget als alternatives Buchungsziel: Das Buchungsziel
   (ezBookkeeping oder SparkyBudget) ist im Assistenten und im neuen
   Reiter "Buchhaltung" der Einstellungen wählbar - beim Umschalten
@@ -179,6 +190,12 @@ und dieses Projekt folgt
 
 ### Behoben
 
+- Der Wechsel des Buchungsziels loescht keine Zugangsdaten anderer
+  Dienste mehr: Leere Dienst-Felder bedeuten jetzt immer "gespeicherten
+  Wert behalten" (zuvor konnte eine leere Paperless-URL beim Speichern
+  von einem anderen Reiter die gespeicherte URL loeschen), und die
+  Seite fuellt nach dem Zielswitch alle Felder wieder vor, statt sie
+  leer anzuzeigen.
 - Update-PopUpp jetzt wirklich in allen Faellen: Der Versions-Tracker
   hatte eine zweite Bootstrap-Luecke - lief der Versionswechsel, bevor
   die Seite je eine Version gesehen hat (Auto-Update mit einem
