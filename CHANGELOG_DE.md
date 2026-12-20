@@ -8,7 +8,7 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.1.0/),
 und dieses Projekt folgt
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.0.8] - 2026-12-20
 
 ### Hinzugefügt
 
@@ -412,7 +412,8 @@ und dieses Projekt folgt
   hell/dunkel/System.
 - README (EN/DE), `env.example`, LICENSE, NOTICE, Alpha-Disclaimer.
 
-[Unreleased]: https://github.com/Athanasie/paperledger/compare/v0.0.7...HEAD
+[Unreleased]: https://github.com/Athanasie/paperledger/compare/v0.0.8...HEAD
+[0.0.8]: https://github.com/Athanasie/paperledger/compare/v0.0.7...v0.0.8
 [0.0.7]: https://github.com/Athanasie/paperledger/compare/v0.0.6...v0.0.7
 [0.0.6]: https://github.com/Athanasie/paperledger/compare/v0.0.5...v0.0.6
 [0.0.5]: https://github.com/Athanasie/paperledger/compare/v0.0.4...v0.0.5

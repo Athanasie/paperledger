@@ -1,4 +1,4 @@
-> **STATUS: BETA (v0.0.7) — IN TESTING.** The core features work, but this
+> **STATUS: BETA (v0.0.8) — IN TESTING.** The core features work, but this
 > project is still in beta. The bridge may create wrong, missing or duplicate
 > bookings — review the bookings with the tag "Paperless" before closing the
 > month. No warranty — see `LICENSE` and `NOTICE`.
