@@ -10,6 +10,13 @@ and this project adheres to
 
 ### Added
 
+- Setup page: the "Switch to the latest Main release" dialog no longer
+  just prepares the downgrade - after the mandatory confirmation it now
+  starts the update directly and follows it in the same progress dialog
+  (channel switch + one-time downgrade permission, then the update run).
+  The update command consumes the permission and removes it after the
+  run, as before.
+
 - Community files: `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1),
   `CONTRIBUTING.md` (branch model, code rules, PR checklist),
   `SECURITY.md` (supported versions, private vulnerability reporting,

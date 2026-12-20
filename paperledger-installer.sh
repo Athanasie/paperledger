@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.7g"
+VERSION="0.0.7h"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -3002,8 +3002,8 @@ de: {
   dg_text: "Der Update-Kanal wird auf Main gestellt und der n\u00e4chste 'update'-Lauf im Container installiert die letzte stabile Version - auch wenn sie \u00e4lter ist als die installierte Nightly (Downgrade). Funktionen j\u00fcngerer Nightly-Versionen k\u00f6nnen danach fehlen oder sich anders verhalten. Es wird automatisch ein Backup angelegt und bei einem Fehler zur\u00fcckgerollt; Buchungen in ezBookkeeping werden nicht ver\u00e4ndert. Der Wechsel wird nicht automatisch ausgef\u00fchrt: Starte danach das Update \u00fcber 'Update durchf\u00fchren' auf dieser Seite (oder 'update' in der Container-Konsole).",
   dg_chk: "Ich m\u00f6chte bewusst zur stabilen Version zur\u00fcckkehren (Downgrade durchf\u00fchren)",
   dg_cancel: "Abbrechen",
-  dg_go: "Wechsel vorbereiten",
-  dg_done: "Kanal auf Main gestellt, Downgrade einmalig freigegeben. Jetzt 'Update durchf\u00fchren' auf dieser Seite bet\u00e4tigen (oder 'update' in der Container-Konsole) - es installiert die letzte stabile Version.",
+  dg_go: "Wechsel durchf\\u00fchren",
+  dg_done: "Kanal auf Main gestellt, Downgrade einmalig freigegeben - das Update wird jetzt direkt ausgef\u00fchrt (siehe Dialog).",
   upd_run: "Update durchf\u00fchren",
   upd_title: "Update durchf\u00fchren",
   upd_text: "Installiert Version {r} (Kanal: {c}). Ablauf: Dateien laden, Syntax pr\u00fcfen, Backup anlegen, Dienste neu starten, Health-Check - bei einem Fehler wird automatisch zur\u00fcckgerollt. W\u00e4hrend des Neustarts verliert diese Seite kurz die Verbindung, das Update l\u00e4uft im Container weiter.",
@@ -3131,8 +3131,8 @@ en: {
   dg_text: "The update channel is set to Main and the next 'update' run in the container installs the latest stable release - even if it is older than the installed nightly build (downgrade). Features of newer nightly builds may be missing or behave differently afterwards. A backup is created automatically and rolled back on failure; bookings in ezBookkeeping are not changed. The switch is not performed automatically: run the update via 'Perform update' on this page afterwards (or 'update' in the container console).",
   dg_chk: "I knowingly want to return to the stable release (perform the downgrade)",
   dg_cancel: "Cancel",
-  dg_go: "Prepare switch",
-  dg_done: "Channel set to Main, downgrade allowed once. Now click 'Perform update' on this page (or run 'update' in the container console) - it installs the latest stable release.",
+  dg_go: "Switch now",
+  dg_done: "Channel set to Main, downgrade allowed once - the update is running now (see the dialog).",
   upd_run: "Perform update",
   upd_title: "Perform update",
   upd_text: "Installs version {r} (channel: {c}). Procedure: download the files, syntax check, create a backup, restart the services, health check - on failure it rolls back automatically. This page briefly loses the connection during the restart; the update keeps running in the container.",
@@ -3353,16 +3353,18 @@ document.getElementById("dgChk").onchange = function(){
   document.getElementById("dgGo").disabled = !this.checked;
 };
 document.getElementById("dgGo").onclick = async function(){
+  const go = this, res = document.getElementById("verRes");
+  go.disabled = true;
   try {
     const r = await api("/api/switchmain", {});
-    document.getElementById("dgModal").classList.add("hidden");
-    const res = document.getElementById("verRes");
     if (r.ok){
-      res.textContent = t("dg_done");
+      document.getElementById("dgModal").classList.add("hidden");
       document.getElementById("selChan").value = "main";
       updMainBtnVis();
-    } else { res.textContent = r.error || ""; }
-  } catch (e) { document.getElementById("verRes").textContent = String(e); }
+      res.textContent = t("dg_done");
+      await runUpdateDirect();
+    } else { res.textContent = r.error || ""; go.disabled = false; }
+  } catch (e) { res.textContent = String(e); go.disabled = false; }
 };
 
 // ---- Update direkt aus der Seite (transiente Unit, Fortschritt via Journal) ----
@@ -3375,6 +3377,8 @@ document.getElementById("updRunBtn").onclick = function(){
     tf("upd_text", {r: r.remote, c: r.remote_channel || r.channel});
   document.getElementById("updChg").textContent = r.changelog || t("upd_nochg");
   document.getElementById("updNightWrap").classList.toggle("hidden", !night);
+  document.getElementById("updChgTitle").classList.remove("hidden");
+  document.getElementById("updChg").classList.remove("hidden");
   const chk = document.getElementById("updChk");
   chk.checked = false;
   const go = document.getElementById("updGo");
@@ -3440,6 +3444,32 @@ function updFinish(kind, ver){
   else msg = t("upd_timeout");
   out.textContent += "\n" + msg;
   if (kind === "done" || kind === "uptodate") setTimeout(() => location.reload(), 2500);
+}
+async function runUpdateDirect(){
+  // Main-Wechsel: Kanal und Einmal-Freigabe stehen bereits (dgGo hat
+  // /api/switchmain aufgerufen); das Update wird sofort gestartet und im
+  // Dialog verfolgt. Ein Changelog entfaellt hier bewusst: der Wechsel
+  // fuehrt ein Downgrade auf eine aeltere Version aus.
+  let target = "", chan = "main";
+  try {
+    const c = await api("/api/updatecheck", {});
+    if (c.ok){ target = c.remote; chan = c.channel; }
+  } catch (e) { /* Zielversion unbekannt - unkritisch */ }
+  document.getElementById("updText").textContent =
+    tf("upd_text", {r: target || "?", c: chan});
+  document.getElementById("updChgTitle").classList.add("hidden");
+  document.getElementById("updChg").classList.add("hidden");
+  document.getElementById("updNightWrap").classList.add("hidden");
+  const out = document.getElementById("updOut");
+  out.classList.remove("hidden");
+  out.textContent = t("upd_started") + "\n";
+  document.getElementById("updGo").classList.add("hidden");
+  document.getElementById("updModal").classList.remove("hidden");
+  try {
+    const r = await api("/api/updatestart", {nightly: false});
+    if (!r.ok){ out.textContent += (r.error || "failed") + "\n"; return; }
+  } catch (e) { out.textContent += String(e) + "\n"; return; }
+  updPoll(0, "");
 }
 
 function showLogin(errMsg){
@@ -4295,7 +4325,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.7g' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.7h' > "$TMP/stage/VERSION"
 
 
 cat > "$TMP/stage/update" <<'UPDATE_EOF'
