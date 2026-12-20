@@ -10,6 +10,15 @@ und dieses Projekt folgt
 
 ## [Unreleased]
 
+### Geändert
+
+- Versionsschema: Nach `0.0.9z` geht der Buchstaben-Suffix mit zwei
+  Buchstaben weiter (`0.0.9aa`, `0.0.9ab`, ...), wie in einer
+  Tabellenkalkulation. Der Versionsvergleich in der Einrichtungsseite
+  und im update-Befehl behandelt mehrbuchstabige Suffixe korrekt (GNU
+  `sort -V` wuerde `aa` vor `z` sortieren und wird dafuer nicht mehr
+  verwendet).
+
 ### Behoben
 
 - Plain-Text-Mails, die Label und Wert auf getrennte Zeilen setzen

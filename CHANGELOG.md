@@ -8,6 +8,14 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- Version scheme: after `0.0.9z` the letter suffix continues with two
+  letters (`0.0.9aa`, `0.0.9ab`, ...), spreadsheet-style. The version
+  comparison in the setup page and the update command handles
+  multi-letter suffixes correctly (GNU `sort -V` would sort `aa`
+  before `z` and is no longer used for that).
+
 ### Fixed
 
 - Plain-text mails that put label and value on separate lines

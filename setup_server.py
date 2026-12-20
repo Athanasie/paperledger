@@ -1763,7 +1763,7 @@ def app_version():
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "VERSION"), "r", encoding="utf-8") as fh:
             v = fh.read().strip()
-        if re.match(r"^\d+\.\d+\.\d+[a-z]?$", v):
+        if re.match(r"^\d+\.\d+\.\d+[a-z]*$", v):
             return v
     except OSError:
         pass
@@ -1771,11 +1771,17 @@ def app_version():
 
 
 def version_key(v):
-    """Sortierbarer Schluessel fuer Versionen mit optionalem Buchstaben."""
-    m = re.match(r"^(\d+).(\d+).(\d+)([a-z]?)$", v or "")
+    """Sortierbarer Schluessel fuer Versionen mit Buchstaben-Suffix im
+    Spreadsheet-Schema: 0.0.9 < 0.0.9a < ... < 0.0.9z < 0.0.9aa <
+    0.0.9ab < ... (mehrbuchstabige Suffixe zaehlen wie Spalten:
+    'z' = 26, 'aa' = 27, 'ab' = 28)."""
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)([a-z]*)$", v or "")
     if not m:
         return None
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4))
+    n = 0
+    for ch in m.group(4):
+        n = n * 26 + (ord(ch) - 96)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), n)
 
 
 def do_updatecheck(lang="en"):

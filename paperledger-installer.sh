@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.10a"
+VERSION="0.0.9aa"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -4904,7 +4904,7 @@ def app_version():
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "VERSION"), "r", encoding="utf-8") as fh:
             v = fh.read().strip()
-        if re.match(r"^\d+\.\d+\.\d+[a-z]?$", v):
+        if re.match(r"^\d+\.\d+\.\d+[a-z]*$", v):
             return v
     except OSError:
         pass
@@ -4912,11 +4912,17 @@ def app_version():
 
 
 def version_key(v):
-    """Sortierbarer Schluessel fuer Versionen mit optionalem Buchstaben."""
-    m = re.match(r"^(\d+).(\d+).(\d+)([a-z]?)$", v or "")
+    """Sortierbarer Schluessel fuer Versionen mit Buchstaben-Suffix im
+    Spreadsheet-Schema: 0.0.9 < 0.0.9a < ... < 0.0.9z < 0.0.9aa <
+    0.0.9ab < ... (mehrbuchstabige Suffixe zaehlen wie Spalten:
+    'z' = 26, 'aa' = 27, 'ab' = 28)."""
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)([a-z]*)$", v or "")
     if not m:
         return None
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4))
+    n = 0
+    for ch in m.group(4):
+        n = n * 26 + (ord(ch) - 96)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), n)
 
 
 def do_updatecheck(lang="en"):
@@ -10183,7 +10189,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.10a' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.9aa' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by
@@ -10319,6 +10325,29 @@ rollback() {
   systemctl restart paperledger-setup 2>/dev/null || true
 }
 
+# Versionsvergleich im Spreadsheet-Schema: 0.0.9 < 0.0.9a < ... < 0.0.9z
+# < 0.0.9aa < 0.0.9ab < ... GNU sort -V sortiert 'aa' vor 'z' und ist
+# fuer mehrbuchstabige Suffixe damit unbrauchbar; python3 steht im
+# Container ohnehin zur Verfuegung (nutzt es auch fuer die Downloads).
+ver_max() {
+  python3 - "$@" <<'VERPYEOF'
+import re, sys
+def key(v):
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)([a-z]*)$", v.strip())
+    if not m:
+        return None
+    n = 0
+    for ch in m.group(4):
+        n = n * 26 + (ord(ch) - 96)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), n)
+vals = sys.argv[1:]
+keys = [key(v) for v in vals]
+best = max(range(len(vals)),
+           key=lambda i: (keys[i] is not None, keys[i] or ()))
+print(vals[best])
+VERPYEOF
+}
+
 dl VERSION || exit 1
 REMOTE_VER="$(tr -d '\r' < "$TMP/VERSION")"
 
@@ -10326,7 +10355,7 @@ REMOTE_VER="$(tr -d '\r' < "$TMP/VERSION")"
 # Kanal nightly main (kein Downgrade ueber den nightly-Kanal).
 if [ "$CHANNEL" = "nightly" ] && dl VERSION "main" "$TMP/VERSION.main"; then
   MAIN_VER="$(tr -d '\r' < "$TMP/VERSION.main")"
-  NEWEST="$(printf '%s\n%s\n' "$MAIN_VER" "$REMOTE_VER" | sort -V | tail -1)"
+  NEWEST="$(ver_max "$MAIN_VER" "$REMOTE_VER")"
   if [ "$NEWEST" != "$REMOTE_VER" ]; then
     echo "  nightly ($REMOTE_VER) is behind main ($MAIN_VER) - using main."
     REMOTE_VER="$MAIN_VER"
@@ -10340,12 +10369,12 @@ if [ "$REMOTE_VER" = "$LOCAL_VER" ]; then
 fi
 echo "New version available: $LOCAL_VER -> $REMOTE_VER (channel $CHANNEL)"
 
-# Downgrade-Schutz: 0.0.5a sortiert bei GNU sort -V korrekt nach 0.0.5 und
-# vor 0.0.5b. Der nightly-Kanal downgraded niemals (er folgt main, sobald
-# main aktueller ist); auf main nur nach ausdruecklicher Rueckfrage
-# (bewusster Wechsel zum stabilen Release).
+# Downgrade-Schutz (Spreadsheet-Schema via ver_max, s.o.). Der nightly-
+# Kanal downgraded niemals (er folgt main, sobald main aktueller ist);
+# auf main nur nach ausdruecklicher Rueckfrage (bewusster Wechsel zum
+# stabilen Release).
 if [ "$LOCAL_VER" != "unknown" ] && \
-   [ "$REMOTE_VER" != "$(printf '%s\n%s\n' "$LOCAL_VER" "$REMOTE_VER" | sort -V | tail -1)" ]; then
+   [ "$REMOTE_VER" != "$(ver_max "$LOCAL_VER" "$REMOTE_VER")" ]; then
   if [ "$CHANNEL" = "nightly" ]; then
     echo "ERROR: channel nightly would downgrade $LOCAL_VER -> $REMOTE_VER - refusing."
     echo "Nightly never installs older versions. To switch to the stable release,"
