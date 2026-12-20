@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.8j"
+VERSION="0.0.8k"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -1774,10 +1774,16 @@ Endpoints (JSON, session cookie unless noted):
                            (always answers ok - no account enumeration)
   POST /api/pwreset        public: set a new password with a valid token
                            (single-use, 30 min, invalidates all sessions)
-  GET  /api/totpstate      is 2FA enabled?
+  POST /api/totpstate      is 2FA enabled? (GET; self-service)
   POST /api/totpstart      generate a secret (not yet active) + otpauth URI
-  POST /api/totpverify     check the code and activate 2FA
-  POST /api/totpdisable    disable 2FA (requires a valid current code)
+  POST /api/totpverify     check the code and activate 2FA (or disable)
+  POST /api/accountself    change own e-mail and/or password (needs the
+                           current password)
+  GET  /api/accounts       list accounts (needs the 'accounts' right)
+  POST /api/accounts       create an account with permissions
+  POST /api/accountmod     change the permissions of an account
+  POST /api/accountdel     delete an account (never your own, never
+                           the last one)
   POST /api/updatecheck    installed vs. remote version (read-only)
   POST /api/switchmain     set channel to main + allow one downgrade
   POST /api/finish         completes the setup; the server keeps running
@@ -1861,30 +1867,97 @@ def hash_password(password, salt_hex, iterations=PBKDF2_ITERATIONS):
                                bytes.fromhex(salt_hex), iterations).hex()
 
 
-def load_auth():
+# ---- Accounts (multi-user, fine-grained permissions) ----
+# setup.auth: {"accounts": [{email, salt, hash, iterations, totp_secret?,
+#                            perms: {services, mail, updates, accounts, log}}]}
+# The legacy single-account format ({"email": ...}) is migrated on load
+# with ALL permissions granted.
+
+PERM_AREAS = ("services", "mail", "updates", "accounts", "log")
+
+
+def all_perms():
+    return {p: True for p in PERM_AREAS}
+
+
+def load_accounts():
     try:
         with open(AUTH_PATH, "r", encoding="utf-8") as fh:
-            a = json.load(fh)
-        if a.get("email") and a.get("salt") and a.get("hash"):
-            return a
+            d = json.load(fh)
     except (OSError, ValueError):
-        pass
+        return []
+    if isinstance(d, dict) and isinstance(d.get("accounts"), list):
+        return [a for a in d["accounts"]
+                if isinstance(a, dict) and a.get("email")
+                and a.get("salt") and a.get("hash")]
+    if isinstance(d, dict) and d.get("email") and d.get("salt") and d.get("hash"):
+        acct = {"email": d["email"], "salt": d["salt"], "hash": d["hash"],
+                "perms": all_perms()}
+        if d.get("iterations"):
+            acct["iterations"] = d["iterations"]
+        if d.get("totp_secret"):
+            acct["totp_secret"] = d["totp_secret"]
+        return [acct]
+    return []
+
+
+def find_account(email):
+    e = norm_email(email)
+    for a in load_accounts():
+        if a.get("email") == e:
+            return a
     return None
 
 
+def save_accounts(accounts):
+    with open(AUTH_PATH, "w", encoding="utf-8") as fh:
+        json.dump({"accounts": accounts}, fh)
+    os.chmod(AUTH_PATH, 0o600)
+
+
+def account_save(a):
+    """Inserts or replaces an account (matched by e-mail)."""
+    accounts = load_accounts()
+    out, found = [], False
+    for x in accounts:
+        if x.get("email") == a.get("email"):
+            out.append(a)
+            found = True
+        else:
+            out.append(x)
+    if not found:
+        out.append(a)
+    save_accounts(out)
+
+
+def write_auth(email, password):
+    """Sets a fresh password (fresh salt) for an account. 2FA secret and
+    permissions are kept; a NEW account (first run, console password
+    change) gets all permissions."""
+    a = find_account(email)
+    if a is None:
+        a = {"email": norm_email(email), "perms": all_perms()}
+    a["salt"] = secrets.token_hex(16)
+    a["hash"] = hash_password(password, a["salt"])
+    a["iterations"] = PBKDF2_ITERATIONS
+    account_save(a)
+
+
 def check_login(email, password, totp=""):
-    """Constant-time check; always runs the hash to avoid timing leaks.
-    With a stored 2FA secret the one-time code is required as well."""
-    a = load_auth()
+    """Returns the account on success, None otherwise. Constant-time-ish;
+    with a stored 2FA secret the one-time code is required as well."""
+    a = find_account(email)
     if not a:
         time.sleep(0.5)
-        return False
+        return None
     calc = hash_password(password, a["salt"], int(a.get("iterations") or PBKDF2_ITERATIONS))
-    ok = (hmac.compare_digest(norm_email(email), a["email"])
-          and hmac.compare_digest(calc, a["hash"]))
+    ok = hmac.compare_digest(calc, a["hash"])
     if ok and a.get("totp_secret"):
         ok = totp_ok(a["totp_secret"], totp)
-    return ok
+    if not ok:
+        time.sleep(0.2)
+        return None
+    return a
 
 
 # ---- 2FA (TOTP, RFC 6238) - stdlib only, no third-party code ----
@@ -1921,12 +1994,6 @@ def totp_uri(secret_b32, email):
     return ("otpauth://totp/PaperLedger:%s?secret=%s&issuer=PaperLedger"
             "&algorithm=SHA1&digits=6&period=30"
             % (urllib.parse.quote(email), secret_b32))
-
-
-def auth_save(a):
-    with open(AUTH_PATH, "w", encoding="utf-8") as fh:
-        json.dump(a, fh)
-    os.chmod(AUTH_PATH, 0o600)
 
 
 # ---------------------------------------------------------------------------
@@ -2258,28 +2325,48 @@ def qr_svg(text, border=4):
             % (total, total, total * 4, total * 4, total, total, "".join(parts)))
 
 
-def create_session():
+def create_session(email):
+    """Session token, gebunden an die Account-E-Mail."""
     tok = secrets.token_hex(32)
     now = time.time()
     with SESSIONS_LOCK:
-        for k in [k for k, v in SESSIONS.items() if v < now]:
+        for k in [k for k, v in SESSIONS.items() if v[1] < now]:
             del SESSIONS[k]
-        SESSIONS[tok] = now + SESSION_TTL
+        SESSIONS[tok] = [norm_email(email), now + SESSION_TTL]
     return tok
 
 
 def session_valid(tok):
+    """Liefert die E-Mail der Session (oder None)."""
     with SESSIONS_LOCK:
-        exp = SESSIONS.get(tok)
-        if exp is not None and exp > time.time():
-            SESSIONS[tok] = time.time() + SESSION_TTL
-            return True
-    return False
+        rec = SESSIONS.get(tok)
+        if rec is not None and rec[1] > time.time():
+            rec[1] = time.time() + SESSION_TTL
+            return rec[0]
+    return None
 
 
 def drop_session(tok):
     with SESSIONS_LOCK:
         SESSIONS.pop(tok, None)
+
+
+def drop_sessions_of(email, keep=None):
+    """Verwirft alle Sessions eines Accounts (bis auf ein Token)."""
+    e = norm_email(email)
+    with SESSIONS_LOCK:
+        for k in [k for k, v in SESSIONS.items() if v[0] == e and k != keep]:
+            del SESSIONS[k]
+
+
+def sessions_rename(old_email, new_email):
+    """Zieht die Sessions auf eine neue E-Mail um (E-Mail-Aenderung)."""
+    oe = norm_email(old_email)
+    ne = norm_email(new_email)
+    with SESSIONS_LOCK:
+        for v in SESSIONS.values():
+            if v[0] == oe:
+                v[0] = ne
 
 
 def fail_lockout_left(ip):
@@ -2343,20 +2430,6 @@ def read_password():
     return os.environ.get("SETUP_PASS") or ""
 
 
-def write_auth(email, password):
-    """Store login credentials (PBKDF2) in setup.auth. An existing 2FA
-    secret survives password changes (mail reset or console password
-    change)."""
-    prev = load_auth() or {}
-    salt = secrets.token_hex(16)
-    rec = {"email": email, "salt": salt,
-           "hash": hash_password(password, salt),
-           "iterations": PBKDF2_ITERATIONS}
-    if prev.get("totp_secret"):
-        rec["totp_secret"] = prev["totp_secret"]
-    auth_save(rec)
-
-
 def cmd_set_login():
     """Create or replace the login credentials (setup.auth)."""
     import getpass
@@ -2389,18 +2462,19 @@ def cmd_set_login():
 
 def cmd_reset_login():
     """
-    Console fallback for the password reset: removes the login account
-    (password AND 2FA secret live in setup.auth). The setup page shows
-    the account creation on the next visit - the e-mail address of the
-    removed account is printed here, because it has to be known.
-    Who forgot the login e-mail as well is out of luck; without a mail
-    channel there is no way to recover it.
+    Console fallback for the password reset: removes ALL login accounts
+    (passwords AND 2FA secrets live in setup.auth). The setup page shows
+    the account creation on the next visit - the e-mail addresses of
+    the removed accounts are printed here, because they have to be
+    known. Who forgot the login e-mail as well is out of luck; without
+    a mail channel there is no way to recover it.
     """
-    a = load_auth()
-    if not a:
+    accounts = load_accounts()
+    if not accounts:
         print("No login account exists (%s missing) - nothing to do." % AUTH_PATH)
         return 1
-    print("Removing the login account '%s'." % a["email"])
+    for a in accounts:
+        print("Removing the login account '%s'." % a["email"])
     try:
         os.remove(AUTH_PATH)
     except OSError as exc:
@@ -2414,19 +2488,32 @@ def cmd_reset_login():
 def cmd_disable_2fa():
     """
     Console fallback for a lost authenticator: removes ONLY the 2FA
-    secret from setup.auth. The password stays untouched - the login
-    works again without a one-time code afterwards.
+    secret of an account. The password stays untouched - the login
+    works again without a one-time code afterwards. With multiple
+    accounts, SETUP_EMAIL picks the account; with exactly one account
+    with 2FA, that one is used.
     """
-    a = load_auth()
-    if not a:
-        print("No login account exists (%s missing) - nothing to do." % AUTH_PATH)
+    accounts = [a for a in load_accounts() if a.get("totp_secret")]
+    if not accounts:
+        print("2FA is not enabled for any account - nothing to do.")
         return 1
-    if not a.get("totp_secret"):
-        print("2FA is not enabled - nothing to do.")
-        return 1
-    del a["totp_secret"]
-    auth_save(a)
-    print("2FA disabled for the login account '%s'." % a["email"])
+    email = norm_email(os.environ.get("SETUP_EMAIL") or "")
+    if email:
+        target = find_account(email)
+        if not target or not target.get("totp_secret"):
+            print("No 2FA-enabled account '%s'." % email)
+            return 1
+    else:
+        if len(accounts) != 1:
+            print("Multiple accounts have 2FA enabled - set SETUP_EMAIL:")
+            for a in accounts:
+                print("  SETUP_EMAIL=%s python3 setup_server.py --disable-2fa"
+                      % a["email"])
+            return 1
+        target = accounts[0]
+    del target["totp_secret"]
+    account_save(target)
+    print("2FA disabled for the login account '%s'." % target["email"])
     print("The login works with e-mail and password only again.")
     return 0
 
@@ -2826,24 +2913,23 @@ def do_mailconfig_post(payload):
     return do_mailconfig_get()
 
 
-def do_mailtest():
+def do_mailtest(recipient):
     """Sends a test mail to the login address via SMTP and, if an IMAP
     host is configured, checks login and folder. IMAP is reserved for
     the later option to fetch invoices directly from the mailbox -
     checking it now catches typos while the user is looking at it."""
-    a = load_auth()
     cfg = mail_config()
     if not cfg["smtp_host"]:
         return {"error": "mail account not configured (smtp_host)"}
-    if not a:
+    if not recipient:
         return {"error": "no login account - unknown recipient"}
     res = {"smtp": "", "imap": ""}
     try:
-        smtp_send(cfg, a["email"], "PaperLedger test mail",
+        smtp_send(cfg, recipient, "PaperLedger test mail",
                   "This is a test mail from your PaperLedger setup page.\n"
                   "If you can read this, the mail account works.")
-        res["smtp"] = "ok: test mail sent to %s" % a["email"]
-        LOG("Mail test: test mail sent to %s" % a["email"])
+        res["smtp"] = "ok: test mail sent to %s" % recipient
+        LOG("Mail test: test mail sent to %s" % recipient)
     except Exception as exc:
         res["smtp"] = "failed: %s" % exc
         LOG("Mail test failed (SMTP): %s" % exc)
@@ -3683,6 +3769,7 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     <div><button class="sec" id="navGeneral"></button></div>
     <div><button class="sec" id="navUpdates"></button></div>
     <div><button class="sec" id="navMail"></button></div>
+    <div><button class="sec" id="navAccounts"></button></div>
   </div>
   <div id="pageGeneral">
   <div class="row">
@@ -3770,6 +3857,34 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     </div>
     <div class="hint" id="mailTo"></div>
     <div class="status" id="mailStatus"></div>
+  </div>
+  <div class="hidden" id="pageAccounts">
+    <h3 id="lblAcctSelf"></h3>
+    <div class="row">
+      <div><label id="lblAcctEmail"></label><input type="text" id="selfEmail" autocomplete="username"></div>
+    </div>
+    <div class="row">
+      <div><label id="lblAcctOldPw"></label><input type="password" id="selfOld" autocomplete="current-password"></div>
+      <div><label id="lblAcctNewPw"></label><input type="password" id="selfNew" autocomplete="new-password"></div>
+    </div>
+    <div class="hint" id="selfHint"></div>
+    <button class="sec" id="selfSave"></button>
+    <div class="status" id="selfStatus"></div>
+    <div id="acctAdmin">
+      <hr>
+      <h3 id="lblAcctList"></h3>
+      <div id="acctList" class="status"></div>
+      <hr>
+      <h3 id="lblAcctNew"></h3>
+      <div class="row">
+        <div><label id="lblAcctNewEmail"></label><input type="text" id="newEmail" autocomplete="off"></div>
+        <div><label id="lblAcctNewPw2"></label><input type="password" id="newPass" autocomplete="new-password"></div>
+      </div>
+      <div class="hint" id="permHint"></div>
+      <div class="row" id="permBoxes"></div>
+      <button class="sec" id="acctCreate"></button>
+      <div class="status" id="acctStatus"></div>
+    </div>
   </div>
   <div class="modal hidden" id="dgModal">
     <div class="mcard">
@@ -3976,6 +4091,33 @@ de: {
   pw_reset_sent: "Wenn die Adresse bekannt ist und ein Mail-Konto eingerichtet wurde, hast du gerade einen Reset-Link erhalten (30 Minuten g\u00fcltig).",
   pw_reset_hint: "Hinweis ohne Mail-Konto: in der Container-Konsole 'pct exec <CTID> -- python3 /opt/paperledger/setup_server.py --reset-login' ausf\u00fchren - die Einrichtungsseite bietet danach wieder die Kontoerstellung an.",
   pw_back: "Zur\u00fcck zur Anmeldung",
+  nav_accounts: "Konto",
+  acct_self: "Eigener Account",
+  acct_email: "E-Mail-Adresse (Login)",
+  acct_oldpw: "Aktuelles Passwort",
+  acct_newpw: "Neues Passwort (leer lassen = unver\u00e4ndert)",
+  acct_self_hint: "E-Mail und/oder Passwort \u00e4ndern - das aktuelle Passwort wird immer verlangt. Nach einer \u00c4nderung der E-Mail-Adresse gelten vorhandene Sitzungen mit der alten Adresse nicht mehr.",
+  acct_save: "Speichern",
+  acct_saved: "Gespeichert.",
+  acct_list: "Accounts",
+  acct_new: "Neuen Account anlegen",
+  acct_new_email: "E-Mail-Adresse",
+  acct_new_pw: "Passwort (min. 8 Zeichen)",
+  acct_create: "Account anlegen",
+  acct_created: "Account angelegt.",
+  acct_del: "L\u00f6schen",
+  acct_del_confirm: "Erneut klicken, um den Account wirklich zu l\u00f6schen.",
+  acct_deleted: "Account gel\u00f6scht.",
+  acct_2fa: "2FA",
+  acct_you: "(du)",
+  perm_hint: "Rechte des Accounts:",
+  perm_services: "Dienste",
+  perm_mail: "Mail-Konto",
+  perm_updates: "Updates",
+  perm_accounts: "Accounts",
+  perm_log: "Protokoll",
+  no_perm_svc: "Kein Recht f\u00fcr die Dienst-Konfiguration",
+  no_perm_svc_hint: "Dieser Account darf die Dienste-Konfiguration nicht \u00e4ndern. Ein Account mit dem Recht 'Dienste' kann die Einrichtung sehen und speichern.",
   log_hint: "Zeigt ausschlie\u00dflich die Meldungen des eigenen Dienstes inklusive Update-L\u00e4ufen (journalctl) - keine Daten aus Paperless-ngx oder ezBookkeeping."
 },
 en: {
@@ -4153,6 +4295,33 @@ en: {
   pw_reset_sent: "If the address is known and a mail account is configured, you have just received a reset link (valid for 30 minutes).",
   pw_reset_hint: "Note without a mail account: run 'pct exec <CTID> -- python3 /opt/paperledger/setup_server.py --reset-login' in the container console - the setup page will offer the account creation again afterwards.",
   pw_back: "Back to login",
+  nav_accounts: "Account",
+  acct_self: "Own account",
+  acct_email: "E-mail address (login)",
+  acct_oldpw: "Current password",
+  acct_newpw: "New password (leave empty = unchanged)",
+  acct_self_hint: "Change the e-mail address and/or the password - the current password is always required. After an e-mail change, existing sessions with the old address are discarded.",
+  acct_save: "Save",
+  acct_saved: "Saved.",
+  acct_list: "Accounts",
+  acct_new: "Create a new account",
+  acct_new_email: "E-mail address",
+  acct_new_pw: "Password (min. 8 characters)",
+  acct_create: "Create account",
+  acct_created: "Account created.",
+  acct_del: "Delete",
+  acct_del_confirm: "Click again to really delete the account.",
+  acct_deleted: "Account deleted.",
+  acct_2fa: "2FA",
+  acct_you: "(you)",
+  perm_hint: "Permissions of the account:",
+  perm_services: "Services",
+  perm_mail: "Mail account",
+  perm_updates: "Updates",
+  perm_accounts: "Accounts",
+  perm_log: "Log",
+  no_perm_svc: "No permission for the service configuration",
+  no_perm_svc_hint: "This account may not change the service configuration. An account with the 'Services' permission can see and save the setup.",
   log_hint: "Shows only the messages of the paperledger service itself, including update runs (journalctl) - no data from Paperless-ngx or ezBookkeeping."
 }};
 
@@ -4222,6 +4391,19 @@ function applyI18n(){
   document.getElementById("totpOn").textContent = t("totp_on");
   document.getElementById("totpOff").textContent = t("totp_off");
   document.getElementById("lblTotpCode").textContent = t("totp_code");
+  document.getElementById("navAccounts").textContent = t("nav_accounts");
+  document.getElementById("lblAcctSelf").textContent = t("acct_self");
+  document.getElementById("lblAcctEmail").textContent = t("acct_email");
+  document.getElementById("lblAcctOldPw").textContent = t("acct_oldpw");
+  document.getElementById("lblAcctNewPw").textContent = t("acct_newpw");
+  document.getElementById("selfHint").textContent = t("acct_self_hint");
+  document.getElementById("selfSave").textContent = t("acct_save");
+  document.getElementById("lblAcctList").textContent = t("acct_list");
+  document.getElementById("lblAcctNew").textContent = t("acct_new");
+  document.getElementById("lblAcctNewEmail").textContent = t("acct_new_email");
+  document.getElementById("lblAcctNewPw2").textContent = t("acct_new_pw");
+  document.getElementById("permHint").textContent = t("perm_hint");
+  document.getElementById("acctCreate").textContent = t("acct_create");
   document.getElementById("mailHint").textContent = t("mail_hint");
   document.getElementById("lblMailUser").textContent = t("mail_user");
   document.getElementById("lblMailFrom").textContent = t("mail_from");
@@ -4365,15 +4547,136 @@ async function totpGoFn(){
   } finally { b.disabled = false; }
 }
 
+const PERM_AREAS = ["services", "mail", "updates", "accounts", "log"];
+function permBoxesHtml(prefix, perms){
+  return PERM_AREAS.map(p =>
+    '<div class="check"><input type="checkbox" id="' + prefix + p + '"' +
+    (perms && perms[p] ? " checked" : "") + '><label style="margin:0" for="' + prefix + p + '">' +
+    t("perm_" + p) + "</label></div>").join("");
+}
+function readPerms(prefix){
+  const out = {};
+  PERM_AREAS.forEach(p => {
+    const el = document.getElementById(prefix + p);
+    out[p] = el ? el.checked : false;
+  });
+  return out;
+}
+function acctPre(email){ return "pa_" + String(email).replace(/[^a-z0-9]/gi, "") + "_"; }
+let delArm = null;
+async function loadAccountList(){
+  const admin = document.getElementById("acctAdmin");
+  const out = document.getElementById("acctList");
+  if (!perm("accounts")){ admin.classList.add("hidden"); out.textContent = ""; out.innerHTML = ""; return; }
+  admin.classList.remove("hidden");
+  const r = await api("/api/accounts");
+  if (r.error){ out.className = "status err"; out.textContent = r.error; return; }
+  let html = "";
+  (r.accounts || []).forEach(a => {
+    const pre = acctPre(a.email);
+    html += '<div class="hint" style="margin-top:8px"><b>' + esc(a.email) + "</b> " +
+      (a.totp ? '<span class="tag">' + t("acct_2fa") + "</span> " : "") +
+      (a.self ? '<span class="tag">' + t("acct_you") + "</span>" : "") +
+      '<div class="row" style="margin-top:6px">' + permBoxesHtml(pre, a.perms) + "</div>";
+    if (!a.self){
+      html += '<div style="margin-top:6px"><button class="sec" style="margin:0" onclick="acctSavePerms(\'' +
+        esc(a.email) + '\')">' + t("acct_save") + "</button> " +
+        '<button class="sec" style="margin:0" onclick="acctDel(\'' + esc(a.email) + '\')">' +
+        t("acct_del") + "</button></div>";
+    }
+    html += "</div>";
+  });
+  out.className = "status";
+  out.innerHTML = html;
+  (r.accounts || []).forEach(a => {
+    if (a.self) PERM_AREAS.forEach(p => {
+      const el = document.getElementById(acctPre(a.email) + p);
+      if (el) el.disabled = true;
+    });
+  });
+}
+window.acctSavePerms = async email => {
+  const st = document.getElementById("acctStatus");
+  const r = await api("/api/accountmod", {email: email, perms: readPerms(acctPre(email))});
+  if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
+  st.className = "status ok"; st.textContent = t("acct_saved");
+  loadAccountList();
+};
+window.acctDel = async email => {
+  const st = document.getElementById("acctStatus");
+  if (delArm !== email){
+    delArm = email;
+    st.className = "status warn";
+    st.textContent = email + ": " + t("acct_del_confirm");
+    setTimeout(() => { delArm = null; }, 5000);
+    return;
+  }
+  delArm = null;
+  const r = await api("/api/accountdel", {email: email});
+  if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
+  st.className = "status ok"; st.textContent = t("acct_deleted");
+  loadAccountList();
+};
+async function createAccount(){
+  const st = document.getElementById("acctStatus");
+  const b = document.getElementById("acctCreate");
+  if (b.disabled) return;
+  b.disabled = true;
+  try {
+    const r = await api("/api/accounts", {
+      email: document.getElementById("newEmail").value.trim(),
+      password: document.getElementById("newPass").value,
+      perms: readPerms("pb_")});
+    if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
+    st.className = "status ok"; st.textContent = t("acct_created");
+    document.getElementById("newEmail").value = "";
+    document.getElementById("newPass").value = "";
+    loadAccountList();
+  } finally { b.disabled = false; }
+}
+async function saveSelf(){
+  const st = document.getElementById("selfStatus");
+  const b = document.getElementById("selfSave");
+  if (b.disabled) return;
+  b.disabled = true;
+  try {
+    const r = await api("/api/accountself", {
+      email: document.getElementById("selfEmail").value.trim(),
+      old: document.getElementById("selfOld").value,
+      new: document.getElementById("selfNew").value});
+    if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
+    st.className = "status ok"; st.textContent = t("acct_saved");
+    document.getElementById("selfOld").value = "";
+    document.getElementById("selfNew").value = "";
+    if (r.email && r.email !== ((data.state || {}).email || "")){
+      await refreshState();
+      render();
+      showSetPage("accounts");
+      document.getElementById("selfEmail").value = r.email;
+    }
+  } finally { b.disabled = false; }
+}
+function updNavVis(){
+  document.getElementById("navMail").classList.toggle("hidden", !perm("mail"));
+  document.getElementById("navUpdates").classList.toggle("hidden", !perm("updates"));
+}
+
 function showSetPage(p){
   document.getElementById("pageGeneral").classList.toggle("hidden", p !== "general");
   document.getElementById("pageUpdates").classList.toggle("hidden", p !== "updates");
   document.getElementById("pageMail").classList.toggle("hidden", p !== "mail");
+  document.getElementById("pageAccounts").classList.toggle("hidden", p !== "accounts");
   document.getElementById("navGeneral").classList.toggle("on", p === "general");
   document.getElementById("navUpdates").classList.toggle("on", p === "updates");
   document.getElementById("navMail").classList.toggle("on", p === "mail");
+  document.getElementById("navAccounts").classList.toggle("on", p === "accounts");
   if (p === "general") totpLoad();
   if (p === "mail" && data.logged) loadMail(false);
+  if (p === "accounts"){
+    document.getElementById("selfEmail").value = (data.state || {}).email || "";
+    document.getElementById("permBoxes").innerHTML = permBoxesHtml("pb_", {});
+    loadAccountList();
+  }
 }
 document.getElementById("settingsBtn").onclick = function(){
   const card = document.getElementById("settingsCard");
@@ -4386,6 +4689,9 @@ document.getElementById("setBack").onclick = function(){
 document.getElementById("navGeneral").onclick = () => showSetPage("general");
 document.getElementById("navUpdates").onclick = () => showSetPage("updates");
 document.getElementById("navMail").onclick = () => showSetPage("mail");
+document.getElementById("navAccounts").onclick = () => showSetPage("accounts");
+document.getElementById("selfSave").onclick = saveSelf;
+document.getElementById("acctCreate").onclick = createAccount;
 document.getElementById("mailSave").onclick = saveMail;
 document.getElementById("mailTest").onclick = testMail;
 document.getElementById("totpOn").onclick = totpStart;
@@ -4689,8 +4995,10 @@ function stepNav(n){
    '</div>';
 }
 
+function perm(p){ return ((data.state || {}).perms || {})[p] !== false; }
+
 function render(){
-  app.innerHTML =
+  const svc =
   '<div class="card"><h2>1 &#183; ' + t("steps")[0] + '</h2>' +
    '<button class="sec" id="scan">' + t("scan_btn") + '</button>' +
    '<div id="scanout" class="status"></div><hr>' +
@@ -4753,34 +5061,48 @@ function render(){
    '<hr><button class="sec" id="finish">' + t("finish_btn") + '</button>' +
    ' <button class="sec" id="logoutBtn">' + t("logout") + '</button>' +
    '<div class="hint">' + t("finish_msg") + '</div>' +
-  '</div>' +
+  '</div>';
+  const logCard =
   '<div class="card"><h2>' + t("log_title") + '</h2>' +
    '<button class="sec" id="logBtn">' + t("log_btn") + '</button>' +
    ' <button class="sec hidden" id="logRefresh" style="margin-top:10px">' + t("log_refresh") + '</button>' +
    '<div id="logOut" class="status"></div>' +
-  '</div>' +
-  stepNav(3);
+  '</div>';
+  app.innerHTML =
+   (perm("services") ? svc
+    : '<div class="card"><h2>' + t("no_perm_svc") + '</h2>' +
+      '<div class="hint">' + t("no_perm_svc_hint") + '</div>' +
+      '<button class="sec" id="logoutNoSvc">' + t("logout") + '</button></div>') +
+   (perm("log") ? logCard : "") +
+   (perm("services") ? stepNav(3) : "");
 
-  document.getElementById("scan").onclick = scanNet;
-  document.getElementById("ppTest").onclick = testPp;
-  document.getElementById("ebkTest").onclick = testEbk;
-  document.getElementById("catLoad").onclick = loadCorrespondents;
-  document.getElementById("wgen").onclick = genTok;
-  document.getElementById("save").onclick = save;
-  document.getElementById("ctest").onclick = ctest;
-  document.getElementById("reveal").onclick = reveal;
-  document.getElementById("finish").onclick = finish;
-  document.getElementById("logoutBtn").onclick = logout;
-  document.getElementById("logBtn").onclick = loadLog;
-  document.getElementById("logRefresh").onclick = loadLog;
-  if (data.state && data.state.configured) {
+  if (perm("services")){
+    document.getElementById("scan").onclick = scanNet;
+    document.getElementById("ppTest").onclick = testPp;
+    document.getElementById("ebkTest").onclick = testEbk;
+    document.getElementById("catLoad").onclick = loadCorrespondents;
+    document.getElementById("wgen").onclick = genTok;
+    document.getElementById("save").onclick = save;
+    document.getElementById("ctest").onclick = ctest;
+    document.getElementById("reveal").onclick = reveal;
+    document.getElementById("finish").onclick = finish;
+    document.getElementById("logoutBtn").onclick = logout;
+  } else {
+    document.getElementById("logoutNoSvc").onclick = logout;
+  }
+  if (perm("log")){
+    document.getElementById("logBtn").onclick = loadLog;
+    document.getElementById("logRefresh").onclick = loadLog;
+  }
+  if (perm("services") && data.state && data.state.configured) {
     document.getElementById("wf").classList.remove("hidden");
     setWfUrl(data.state.webhook_url || "");
   }
-  if (data.pp.url) document.getElementById("ppUrl").value = data.pp.url;
-  if (data.ebk.url) document.getElementById("ebkUrl").value = data.ebk.url;
-  if (data.state && data.state.token_expiry && data.state.token_expiry.days_left !== undefined) {
-    document.getElementById("tokExp").value = data.state.token_expiry.days_left;
+  if (perm("services") && data.pp.url) document.getElementById("ppUrl").value = data.pp.url;
+  if (perm("services") && data.ebk.url) document.getElementById("ebkUrl").value = data.ebk.url;
+  const teEl = document.getElementById("tokExp");
+  if (teEl && data.state && data.state.token_expiry && data.state.token_expiry.days_left !== undefined) {
+    teEl.value = data.state.token_expiry.days_left;
   }
   renderExpiry();
   updateSummary();
@@ -4788,6 +5110,7 @@ function render(){
     .forEach(id => { const el = document.getElementById(id); if (el) el.onchange = updateSummary; });
   const te = document.getElementById("tokExp");
   if (te) te.oninput = renderExpiry;
+  updNavVis();
 }
 
 function expiryDateFromDays(days){
@@ -5341,8 +5664,17 @@ class Handler(BaseHTTPRequestHandler):
         return ""
 
     def _authed(self):
+        """Liefert die Account-E-Mail der Session (oder None)."""
         tok = self._session_token()
-        return bool(tok) and session_valid(tok)
+        return session_valid(tok) if tok else None
+
+    def _session_account(self):
+        email = self._authed()
+        return find_account(email) if email else None
+
+    def _perm(self, area):
+        a = self._session_account()
+        return bool(a and (a.get("perms") or {}).get(area))
 
     def _body(self):
         try:
@@ -5373,10 +5705,10 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         elif self.path == "/api/authmode":
             # public: tells the page whether to show the first-run account
-            # creation or the login form (and whether 2FA is active)
-            a = load_auth()
-            self._json(200, {"account": a is not None,
-                             "totp": bool(a and a.get("totp_secret"))})
+            # creation or the login form (and whether ANY account uses 2FA)
+            accts = load_accounts()
+            self._json(200, {"account": bool(accts),
+                             "totp": any(a.get("totp_secret") for a in accts)})
         elif self.path == "/api/updatestatus":
             # public BY DESIGN: during an update the setup server restarts,
             # which discards every login session - the page must still be
@@ -5387,9 +5719,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self._authed():
                 self._json(401, {"error": "not logged in"})
                 return
+            me = self._session_account() or {}
             configured = os.path.exists(ENV_PATH)
             config = None
-            if configured:
+            if configured and (me.get("perms") or {}).get("services"):
                 # Non-secret values for re-filling the form after a page
                 # reload. Tokens deliberately NOT included.
                 config = {
@@ -5411,27 +5744,48 @@ class Handler(BaseHTTPRequestHandler):
                                         if configured else None,
                              "token_expiry": token_expiry_info(),
                              "config": config,
+                             "email": me.get("email", ""),
+                             "perms": me.get("perms") or {},
                              "webhook_url": "http://%s:%d/webhook/paperless"
                                             % (container_ip(), BRIDGE_PORT)})
         elif self.path == "/api/mailconfig":
             if not self._authed():
                 self._json(401, {"error": "not logged in"})
                 return
+            if not self._perm("mail"):
+                self._json(403, {"error": "no permission for the mail account"})
+                return
             self._json(200, do_mailconfig_get())
         elif self.path == "/api/totpstate":
             if not self._authed():
                 self._json(401, {"error": "not logged in"})
                 return
-            a = load_auth()
+            a = self._session_account()
             self._json(200, {"enabled": bool(a and a.get("totp_secret"))})
+        elif self.path == "/api/accounts":
+            # Accountverwaltung: Liste (nur mit dem Recht 'accounts')
+            if not self._authed():
+                self._json(401, {"error": "not logged in"})
+                return
+            if not self._perm("accounts"):
+                self._json(403, {"error": "no permission for the account management"})
+                return
+            me = self._session_account() or {}
+            self._json(200, {"accounts": [
+                {"email": a.get("email", ""),
+                 "perms": a.get("perms") or {},
+                 "totp": bool(a.get("totp_secret")),
+                 "self": a.get("email") == me.get("email")}
+                for a in load_accounts()]})
         else:
             self._json(404, {"error": "not found"})
 
     def do_POST(self):
         if self.path == "/api/firstuser":
             # first run: create the login account; only possible while no
-            # account exists (fail-closed afterwards)
-            if load_auth() is not None:
+            # account exists (fail-closed afterwards). The first account
+            # gets ALL permissions.
+            if load_accounts():
                 self._json(409, {"error": "An account already exists."})
                 return
             payload = self._body()
@@ -5447,8 +5801,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": "Passwords do not match."})
                 return
             write_auth(email, password)
-            LOG("Setup login account created (first run)")
-            tok = create_session()
+            LOG("Setup login account created (first run): %s" % email)
+            tok = create_session(email)
             body = json.dumps({"ok": True}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -5469,10 +5823,11 @@ class Handler(BaseHTTPRequestHandler):
                                           "Try again in %d seconds." % left})
                 return
             payload = self._body()
-            if check_login(payload.get("email", ""), payload.get("password", ""),
-                           payload.get("totp", "")):
+            acct = check_login(payload.get("email", ""), payload.get("password", ""),
+                               payload.get("totp", ""))
+            if acct:
                 fail_reset(ip)
-                tok = create_session()
+                tok = create_session(acct["email"])
                 body = json.dumps({"ok": True}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -5512,7 +5867,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             payload = self._body()
             email = norm_email(payload.get("email", ""))
-            a = load_auth()
+            a = find_account(email)
             if a and hmac.compare_digest(email, a["email"]):
                 cfg = mail_config()
                 if cfg["smtp_host"]:
@@ -5560,22 +5915,51 @@ class Handler(BaseHTTPRequestHandler):
             return
         payload = self._body()
         if self.path == "/api/scan":
+            if not self._perm("services"):
+                self._json(403, {"error": "no permission for the service configuration"})
+                return
             subnet = payload.get("subnet") or (container_ip().rsplit(".", 1)[0] + ".0/24")
             self._json(200, do_scan(subnet))
         elif self.path == "/api/check/paperless":
+            if not self._perm("services"):
+                self._json(403, {"error": "no permission for the service configuration"})
+                return
             self._json(200, do_check_paperless(payload.get("url", ""), payload.get("token", "")))
         elif self.path == "/api/correspondents":
+            if not self._perm("services"):
+                self._json(403, {"error": "no permission for the service configuration"})
+                return
             self._json(200, do_correspondents(payload.get("url", ""), payload.get("token", "")))
         elif self.path == "/api/check/ebk":
+            if not self._perm("services"):
+                self._json(403, {"error": "no permission for the service configuration"})
+                return
             self._json(200, do_check_ebk(payload.get("url", ""), payload.get("token", "")))
         elif self.path == "/api/save":
+            if not self._perm("services"):
+                self._json(403, {"error": "no permission for the service configuration"})
+                return
             self._json(200, do_save(payload))
         elif self.path == "/api/test":
+            if not self._perm("services"):
+                self._json(403, {"error": "no permission for the service configuration"})
+                return
             self._json(200, do_test(bool(payload.get("keep"))))
         elif self.path == "/api/reveal":
+            if not self._perm("services"):
+                self._json(403, {"error": "no permission for the service configuration"})
+                return
             self._json(200, {"token": env_read("WEBHOOK_TOKEN")})
+        elif self.path == "/api/finish":
+            if not self._perm("services"):
+                self._json(403, {"error": "no permission for the service configuration"})
+                return
+            self._json(200, do_finish())
         elif self.path == "/api/channel":
             # Update-Kanal (main/nightly) ohne komplettes Speichern aendern
+            if not self._perm("updates"):
+                self._json(403, {"error": "no permission for updates"})
+                return
             ch = payload.get("channel", "")
             if ch not in ("main", "nightly"):
                 self._json(400, {"error": "channel must be 'main' or 'nightly'"})
@@ -5586,16 +5970,48 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, {"ok": True, "channel": ch})
             else:
                 self._json(500, {"error": "could not write the .env"})
+        elif self.path == "/api/updatecheck":
+            # lang waehlt die Changelog-Sprache (CHANGELOG_DE.md / CHANGELOG.md)
+            if not self._perm("updates"):
+                self._json(403, {"error": "no permission for updates"})
+                return
+            self._json(200, do_updatecheck(payload.get("lang", "en")))
+        elif self.path == "/api/updatestart":
+            # Update als transiente Unit starten (siehe do_updatestart)
+            if not self._perm("updates"):
+                self._json(403, {"error": "no permission for updates"})
+                return
+            self._json(200, do_updatestart(bool(payload.get("nightly"))))
+        elif self.path == "/api/switchmain":
+            # Kanal auf Main stellen und EINMALIG ein Downgrade freigeben;
+            # der update-Befehl entfernt die Freigabe nach dem Lauf selbst.
+            if not self._perm("updates"):
+                self._json(403, {"error": "no permission for updates"})
+                return
+            if not os.path.exists(ENV_PATH):
+                self._json(409, {"error": "not configured yet"})
+            elif env_update("UPDATE_CHANNEL", "main") and \
+                    env_update("UPDATE_ALLOW_DOWNGRADE", "true"):
+                LOG("Update channel set to 'main' (one-time downgrade allowed)")
+                self._json(200, {"ok": True})
+            else:
+                self._json(500, {"error": "could not write the .env"})
         elif self.path == "/api/mailconfig":
+            if not self._perm("mail"):
+                self._json(403, {"error": "no permission for the mail account"})
+                return
             self._json(200, do_mailconfig_post(payload))
         elif self.path == "/api/mailtest":
-            self._json(200, do_mailtest())
+            if not self._perm("mail"):
+                self._json(403, {"error": "no permission for the mail account"})
+                return
+            self._json(200, do_mailtest((self._session_account() or {}).get("email", "")))
         elif self.path == "/api/totpstart":
             # generate a secret that is NOT yet active; it becomes active
             # only after a successful /api/totpverify. Bound to the session.
-            a = load_auth()
+            a = self._session_account()
             if not a:
-                self._json(409, {"error": "no login account"})
+                self._json(401, {"error": "not logged in"})
                 return
             if a.get("totp_secret"):
                 self._json(409, {"error": "2FA is already enabled"})
@@ -5612,9 +6028,9 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/totpverify":
             # activate 2FA (pending start) or - with mode="disable" -
             # disable it; both need a valid current code.
-            a = load_auth()
+            a = self._session_account()
             if not a:
-                self._json(409, {"error": "no login account"})
+                self._json(401, {"error": "not logged in"})
                 return
             code = str(payload.get("code", "")).strip()
             if payload.get("mode") == "disable":
@@ -5625,8 +6041,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(400, {"error": "code wrong or expired"})
                     return
                 del a["totp_secret"]
-                auth_save(a)
-                LOG("2FA disabled from the setup page")
+                account_save(a)
+                LOG("2FA disabled from the setup page (%s)" % a["email"])
                 self._json(200, {"enabled": False})
                 return
             tok = self._session_token()
@@ -5639,31 +6055,123 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": "code wrong or expired"})
                 return
             a["totp_secret"] = rec[0]
-            auth_save(a)
+            account_save(a)
             with TOTP_PENDING_LOCK:
                 TOTP_PENDING.pop(tok, None)
-            LOG("2FA enabled for the login account")
+            LOG("2FA enabled for the login account (%s)" % a["email"])
             self._json(200, {"enabled": True})
-        elif self.path == "/api/updatecheck":
-            # lang waehlt die Changelog-Sprache (CHANGELOG_DE.md / CHANGELOG.md)
-            self._json(200, do_updatecheck(payload.get("lang", "en")))
-        elif self.path == "/api/updatestart":
-            # Update als transiente Unit starten (siehe do_updatestart)
-            self._json(200, do_updatestart(bool(payload.get("nightly"))))
-        elif self.path == "/api/switchmain":
-            # Kanal auf Main stellen und EINMALIG ein Downgrade freigeben;
-            # der update-Befehl entfernt die Freigabe nach dem Lauf selbst.
-            if not os.path.exists(ENV_PATH):
-                self._json(409, {"error": "not configured yet"})
-            elif env_update("UPDATE_CHANNEL", "main") and \
-                    env_update("UPDATE_ALLOW_DOWNGRADE", "true"):
-                LOG("Update channel set to 'main' (one-time downgrade allowed)")
-                self._json(200, {"ok": True})
+        elif self.path == "/api/accountself":
+            # Selbstverwaltung: eigenes Passwort und/oder eigene E-Mail
+            # aendern - verlangt das aktuelle Passwort.
+            a = self._session_account()
+            if not a:
+                self._json(401, {"error": "not logged in"})
+                return
+            old = payload.get("old", "")
+            calc = hash_password(old, a["salt"], int(a.get("iterations") or PBKDF2_ITERATIONS))
+            if not hmac.compare_digest(calc, a["hash"]):
+                self._json(400, {"error": "current password is wrong"})
+                return
+            newpass = payload.get("new") or ""
+            newemail = norm_email(payload.get("email") or a["email"])
+            if newpass and len(newpass) < 8:
+                self._json(400, {"error": "New password too short (min. 8 characters)."})
+                return
+            if newemail != a["email"]:
+                if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", newemail):
+                    self._json(400, {"error": "Please enter a valid e-mail address."})
+                    return
+                if find_account(newemail):
+                    self._json(400, {"error": "An account with this e-mail already exists."})
+                    return
+            old_email = a["email"]
+            if newpass:
+                a["salt"] = secrets.token_hex(16)
+                a["hash"] = hash_password(newpass, a["salt"])
+                a["iterations"] = PBKDF2_ITERATIONS
+            if newemail != a["email"]:
+                accounts = [x for x in load_accounts() if x.get("email") != old_email]
+                a["email"] = newemail
+                accounts.append(a)
+                save_accounts(accounts)
+                sessions_rename(old_email, newemail)
+                drop_sessions_of(newemail, keep=self._session_token())
+                LOG("Login e-mail changed from '%s' to '%s'" % (old_email, newemail))
             else:
-                self._json(500, {"error": "could not write the .env"})
-        elif self.path == "/api/finish":
-            self._json(200, do_finish())
+                account_save(a)
+                if newpass:
+                    drop_sessions_of(a["email"], keep=self._session_token())
+                    LOG("Password changed from the setup page (%s)" % a["email"])
+            self._json(200, {"ok": True, "email": a["email"]})
+        elif self.path == "/api/accounts":
+            # Account anlegen (nur mit dem Recht 'accounts')
+            if not self._perm("accounts"):
+                self._json(403, {"error": "no permission for the account management"})
+                return
+            email = norm_email(payload.get("email", ""))
+            password = payload.get("password", "")
+            if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+                self._json(400, {"error": "Please enter a valid e-mail address."})
+                return
+            if len(password) < 8:
+                self._json(400, {"error": "Password too short (min. 8 characters)."})
+                return
+            if find_account(email):
+                self._json(400, {"error": "An account with this e-mail already exists."})
+                return
+            given = payload.get("perms") or {}
+            perms = {p: bool(given.get(p)) for p in PERM_AREAS}
+            salt = secrets.token_hex(16)
+            account_save({"email": email, "salt": salt,
+                          "hash": hash_password(password, salt),
+                          "iterations": PBKDF2_ITERATIONS, "perms": perms})
+            LOG("Account '%s' created from the setup page" % email)
+            self._json(200, {"ok": True})
+        elif self.path == "/api/accountmod":
+            # Rechte eines Accounts aendern (nur mit dem Recht 'accounts')
+            if not self._perm("accounts"):
+                self._json(403, {"error": "no permission for the account management"})
+                return
+            target = find_account(payload.get("email", ""))
+            if not target:
+                self._json(400, {"error": "Unknown account."})
+                return
+            given = payload.get("perms") or {}
+            perms = {p: bool(given.get(p)) for p in PERM_AREAS}
+            me = self._session_account() or {}
+            if target["email"] == me.get("email") and not perms.get("accounts"):
+                self._json(400, {"error": "You cannot revoke your own "
+                                          "account management right."})
+                return
+            target["perms"] = perms
+            account_save(target)
+            LOG("Permissions of '%s' changed from the setup page" % target["email"])
+            self._json(200, {"ok": True})
+        elif self.path == "/api/accountdel":
+            # Account loeschen (nur mit dem Recht 'accounts')
+            if not self._perm("accounts"):
+                self._json(403, {"error": "no permission for the account management"})
+                return
+            target_email = norm_email(payload.get("email", ""))
+            me = self._session_account() or {}
+            if target_email == me.get("email"):
+                self._json(400, {"error": "You cannot delete your own account."})
+                return
+            accounts = load_accounts()
+            if len(accounts) <= 1:
+                self._json(400, {"error": "The last account cannot be deleted."})
+                return
+            if not any(x.get("email") == target_email for x in accounts):
+                self._json(400, {"error": "Unknown account."})
+                return
+            save_accounts([x for x in accounts if x.get("email") != target_email])
+            drop_sessions_of(target_email)
+            LOG("Account '%s' deleted from the setup page" % target_email)
+            self._json(200, {"ok": True})
         elif self.path == "/api/log":
+            if not self._perm("log"):
+                self._json(403, {"error": "no permission for the log"})
+                return
             self._json(200, do_log())
         else:
             self._json(404, {"error": "not found"})
@@ -5679,7 +6187,7 @@ def main():
     global TLS_ON
     global RESOLVED_PORT
     RESOLVED_PORT = None
-    if load_auth() is None:
+    if not load_accounts():
         LOG("No login account yet (%s missing)." % AUTH_PATH)
         LOG("The setup page will offer to create the account on first visit.")
     # Server settings: setup.ini overrides the environment (the installer
@@ -5716,7 +6224,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.8j' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.8k' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

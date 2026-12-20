@@ -88,6 +88,19 @@ und dieses Projekt folgt
   Changelog-/Update-Aktionen sind auf eine eigene Unterseite
   „Updates" gewandert - „Allgemein" hält nur noch Darstellung,
   Sprache und 2FA.
+- Accountverwaltung: mehrere Accounts mit feingranularen Rechten.
+  Neue Unterseite „Konto" in den Einstellungen: eigene E-Mail
+  und/oder eigenes Passwort ändern (das aktuelle Passwort wird
+  verlangt; bei einer E-Mail-Änderung ziehen die bestehenden
+  Sitzungen mit), und mit dem Recht „Accounts": Accounts anlegen,
+  die fünf Rechte je Account vergeben (Dienste, Mail-Konto,
+  Updates, Accounts, Protokoll) und Accounts löschen (nie der
+  eigene, nie der letzte). Jeder Endpunkt erzwingt die Rechte
+  (403); die Seite blendet die Bereiche ohne Recht aus. setup.auth
+  speichert jetzt eine Account-Liste - das alte Einzel-Format wird
+  mit allen Rechten migriert. --reset-login entfernt alle
+  Accounts; --disable-2fa wählt den Account über SETUP_EMAIL (oder
+  den einzigen Account mit 2FA).
 
 ## [0.0.8] - 2026-12-20
 

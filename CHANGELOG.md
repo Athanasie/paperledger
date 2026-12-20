@@ -80,6 +80,18 @@ and this project adheres to
 - Settings page: the update channel, version display and the
   changelog/update actions moved to their own "Updates" sub-page -
   "General" now holds appearance, language and 2FA only.
+- Account management: multiple accounts with fine-grained
+  permissions. New "Account" sub-page in the settings: change your
+  own e-mail and/or password (requires the current password; an
+  e-mail change moves the existing sessions along), and with the
+  'Accounts' permission: create accounts, edit the five permissions
+  per account (services, mail, updates, accounts, log) and delete
+  accounts (never your own, never the last one). Every endpoint
+  enforces the permissions (403); the page hides the areas an
+  account has no right for. setup.auth now stores an account list -
+  the old single-account format is migrated with all permissions.
+  --reset-login removes all accounts; --disable-2fa picks the
+  account via SETUP_EMAIL (or the single account with 2FA).
 
 ## [0.0.8] - 2026-12-20
 
