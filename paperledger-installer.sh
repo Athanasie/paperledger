@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.9p"
+VERSION="0.0.9q"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -6801,7 +6801,7 @@ async function auSave(){
       st.className = "status " + (r.timer_ok === false ? "warn" : "ok");
       // Zeiten sind durchgehend lokal - keine Zeitzonen-Hinweise mehr
       let msg = t("au_saved") + (r.timer_ok === false ? " " + t("au_timer_fail") : "");
-      if (r.enabled && r.next_run) msg += " " + tf("au_next", {t: r.next_run});
+      if (r.enabled && r.next_run) msg += " " + tf("au_next", {t: fmtDateLocal(r.next_run)});
       st.textContent = msg;
     }
   } catch (e) { if (st){ st.className = "status err"; st.textContent = String(e); } }
@@ -7380,6 +7380,22 @@ function render(){
 }
 
 
+function fmtDateLocal(raw){
+  // 'YYYY-MM-DD [HH:MM[:SS]] [Zone/CET...]' -> lokal uebliches Format
+  // (de: 21.12.2026, 14:35); alles nach Datum/Uhrzeit (z.B. die Zone)
+  // bleibt in Klammern erhalten. Nicht passendes bleibt unveraendert.
+  const str = String(raw || "");
+  const m = str.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?/);
+  if (!m) return str;
+  const rest = str.slice(m[0].length).trim();
+  const dt = new Date(+m[1], +m[2] - 1, +m[3], +(m[4] || 0), +(m[5] || 0), +(m[6] || 0));
+  const loc = LANG === "de" ? "de-DE" : "en-GB";
+  let out = dt.toLocaleDateString(loc);
+  if (m[4]) out += ", " + dt.toLocaleTimeString(loc, {hour: "2-digit", minute: "2-digit"});
+  if (rest) out += " (" + rest + ")";
+  return out;
+}
+
 function expiryDateFromDays(days){
   if (isNaN(days) || days < 1) return "";
   const d = new Date(); d.setHours(0,0,0,0);
@@ -7397,16 +7413,16 @@ function renderExpiry(){
   if (!isNaN(days) && days >= 1) {
     const date = expiryDateFromDays(days);
     el.className = "status " + (days <= warnDays() ? "warn" : "ok");
-    el.textContent = tf("tok_preview", {d: date, n: days});
+    el.textContent = tf("tok_preview", {d: fmtDateLocal(date), n: days});
     return;
   }
   if (!te || !te.date) { el.className = "status"; el.textContent = t("tok_none"); return; }
   const d = new Date(te.date + "T00:00:00");
   const today = new Date(); today.setHours(0,0,0,0);
   const left = Math.round((d - today) / 86400000);
-  if (left < 0) { el.className = "status err"; el.textContent = tf("tok_expired", {d: te.date}); }
+  if (left < 0) { el.className = "status err"; el.textContent = tf("tok_expired", {d: fmtDateLocal(te.date)}); }
   else { el.className = "status " + (left <= warnDays() ? "warn" : "ok");
-         el.textContent = tf("tok_in", {d: te.date, n: left}); }
+         el.textContent = tf("tok_in", {d: fmtDateLocal(te.date), n: left}); }
 }
 
 function fillSelect(id, items, noneLabel){
@@ -7774,7 +7790,7 @@ async function loadHistory(){
     if (!items.length){ out.className = "status"; out.textContent = t("hist_none"); return; }
     let html = '<table class="log"><tr>' + t("hist_cols").map(c => "<th>" + c + "</th>").join("") + "</tr>";
     items.forEach(it => {
-      const d = it.time ? it.time.replace("T", " ").slice(0, 16) : "?";
+      const d = it.time ? fmtDateLocal(it.time) : "?";
       html += "<tr><td>" + esc(d) + "</td><td>" +
         esc(it.source === "mail" ? t("hist_mail") : t("hist_doc")) + "</td><td>" +
         esc(it.title || "") + (it.sender ? " &#183; " + esc(it.sender) : "") + "</td><td>" +
@@ -7817,8 +7833,8 @@ async function exportLog(){
 async function showUpdateNotice(n){
   // Deutliches PopUp nach einem (Auto-)Update: Versionssprung + Changelog
   document.getElementById("noteText").textContent =
-    tf("note_text", {f: n.from || "?", t: n.to || "?", d: n.date || "?",
-                     c: n.channel || "?"});
+    tf("note_text", {f: n.from || "?", t: n.to || "?",
+                     d: fmtDateLocal(n.date || "?"), c: n.channel || "?"});
   const chg = document.getElementById("noteChg");
   chg.textContent = t("upd_nochg");
   document.getElementById("noteModal").classList.remove("hidden");
@@ -7846,7 +7862,7 @@ function buRender(r){
     t("bu_cols").map(c => "<th>" + c + "</th>").join("") + "</tr>";
   items.forEach(b => {
     html += "<tr><td class='mono' style='font-size:12px'>" + esc(b.name) + "</td>" +
-      "<td>" + esc(b.created) + "</td>" +
+      "<td>" + esc(fmtDateLocal(b.created)) + "</td>" +
       "<td>" + esc(Math.max(1, Math.round((b.size || 0) / 1024)) + " KB") + "</td>" +
       "<td style='white-space:nowrap'>" +
       "<button class='sec' style='margin:0;padding:2px 8px' title='" + esc(t("bu_restore_title")) +
@@ -7968,7 +7984,7 @@ async function loadStats(){
       n: (s.bookings || 0) + (s.mail_bookings || 0),
       m: s.mail_bookings || 0,
       sum: ((s.total_cents || 0) / 100).toFixed(2),
-      last: s.last || "-"});
+      last: s.last ? fmtDateLocal(s.last) : "-"});
     if (typeof r.disk_free_gb === "number" && r.disk_free_gb < 0.5){
       out.className = "status warn";
       out.textContent += " " + tf("stat_disk", {g: r.disk_free_gb});
@@ -8608,9 +8624,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": "freq must be daily, weekly or monthly"})
                 return
             raw_time = str(payload.get("time") or "04:30").strip()
-            m = re.match(r"^(\d{1,2}):(\d{2})$", raw_time)
+            # Trennzeichen : . , - und die schreibfaule Form ohne
+            # Trennzeichen (1500) sind erlaubt; normalisiert wird immer
+            # zu HH:MM, damit der Nutzer nicht formatieren muss.
+            m = re.match(r"^(\d{1,2})[:.,](\d{2})$", raw_time) or \
+                re.match(r"^(\d{1,2})(\d{2})$", raw_time)
             if not m or not (0 <= int(m.group(1)) <= 23) or not (0 <= int(m.group(2)) <= 59):
-                self._json(400, {"error": "time must be HH:MM (e.g. 04:30)"})
+                self._json(400, {"error": "time must be HH:MM (e.g. 04:30; "
+                                         "1500 and 15.00 work as well)"})
                 return
             au_time = "%02d:%s" % (int(m.group(1)), m.group(2))
             nightly = bool(payload.get("nightly"))
@@ -8935,7 +8956,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.9p' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.9q' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

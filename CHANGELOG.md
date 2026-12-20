@@ -10,6 +10,14 @@ and this project adheres to
 
 ### Added
 
+- Time input without fiddling: the auto-update time accepts 1500,
+  15.00 and 9,30 as well and normalizes them to HH:MM itself -
+  invalid values (24:00 and the like) are still rejected.
+- Dates are shown in the locally usual format everywhere on the page
+  (German: 21.12.2026, 14:35): the scheduled auto-update run, the
+  update popup, the history card, the backup list, the token expiry
+  and the "last booking" statistic. The log export file keeps ISO
+  dates on purpose (technical artifact).
 - Update notice popup: every completed update (manual or automatic)
   now writes a marker; on the next page load a prominent popup shows
   the version jump (from -> to, date, channel) and the changelog.

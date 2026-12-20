@@ -12,6 +12,14 @@ und dieses Projekt folgt
 
 ### Hinzugefügt
 
+- Uhrzeit-Eingabe ohne Fummeln: Die Auto-Update-Zeit akzeptiert auch
+  1500, 15.00 und 9,30 und normalisiert selbst auf HH:MM - ungültige
+  Werte (24:00 und ähnliches) werden weiterhin abgewiesen.
+- Datum überall im lokal üblichen Format (Deutsch: 21.12.2026,
+  14:35): geplanter Auto-Update-Lauf, Update-PopUp, Verlauf-Karte,
+  Backup-Liste, Token-Ablauf und die „letzte Buchung" der Statistik.
+  Der Protokoll-Export behält absichtlich ISO-Daten (technische
+  Datei).
 - Update-PopUp: Jedes abgeschlossene Update (manuell oder automatisch)
   schreibt einen Marker; beim nächsten Seitenaufruf blendet ein
   deutliches PopUp den Versionssprung ein (von → nach, Datum, Kanal)
