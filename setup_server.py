@@ -3660,7 +3660,7 @@ de: {
   mi_r_dupe: "bereits verarbeitet",
   no_perm_svc: "Kein Recht f\u00fcr die Dienst-Konfiguration",
   no_perm_svc_hint: "Dieser Account darf die Dienste-Konfiguration nicht \u00e4ndern. Ein Account mit dem Recht 'Dienste' kann die Einrichtung sehen und speichern.",
-  log_hint: "Zeigt ausschlie\u00dflich die Meldungen des eigenen Dienstes inklusive Update-L\u00e4ufen (journalctl) - keine Daten aus Paperless-ngx oder ezBookkeeping."
+  log_hint: "Zeigt ausschlie\u00dflich die Meldungen des eigenen Dienstes inklusive Update-L\u00e4ufen (journalctl) - keine Daten aus Paperless-ngx oder ezBookkeeping.",
   err_title: "Fehler beim Aufbau der Seite",
   err_hint: "Die Anmeldung war erfolgreich, aber beim Darstellen der Seite ist ein Fehler aufgetreten. Details stehen oben und in der Browser-Konsole (F12) - bitte melde den Fehler, damit er behoben werden kann."
 },
@@ -3985,7 +3985,7 @@ en: {
   mi_r_dupe: "already processed",
   no_perm_svc: "No permission for the service configuration",
   no_perm_svc_hint: "This account may not change the service configuration. An account with the 'Services' permission can see and save the setup.",
-  log_hint: "Shows only the messages of the paperledger service itself, including update runs (journalctl) - no data from Paperless-ngx or ezBookkeeping."
+  log_hint: "Shows only the messages of the paperledger service itself, including update runs (journalctl) - no data from Paperless-ngx or ezBookkeeping.",
   err_title: "Error while building the page",
   err_hint: "The login succeeded, but rendering the page failed. Details are shown above and in the browser console (F12) - please report it."
 }};

@@ -12,6 +12,15 @@ und dieses Projekt folgt
 
 ### Behoben
 
+- 0.0.9ac enthielt eine kaputte Seite: Die neuen Texte der Fehlerseite
+  wurden ohne das trennende Komma nach dem vorherigen Eintrag in die
+  Uebersetzungs-Tabellen eingefuegt - damit war das komplette
+  Seiten-Skript unparsebar ('Uncaught SyntaxError'). Die Seite zeigte
+  nur das unbeschriftete Beta-Banner und ueberhaupt keine Logik.
+  Behoben; die Release-Pruefung umfasst jetzt einen vollstaendigen
+  JavaScript-Syntax-Check der Seite in einer echten JS-Engine (der
+  bisherige Klammer-Check kann fehlende Kommas nicht erkennen).
+
 - Die Anmeldung mit einem Account OHNE das 'Dienste'-Recht blieb auf
   der Login-Seite haengen: Der Server liefert die Dienst-Konfiguration
   nur an Accounts mit diesem Recht, und das Vorbelegen des Formulars

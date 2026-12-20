@@ -10,6 +10,15 @@ and this project adheres to
 
 ### Fixed
 
+- 0.0.9ac shipped a broken page: the new error-page strings were
+  inserted into the translation dictionaries without the separating
+  comma after the previous entry, making the whole page script
+  unparseable ("Uncaught SyntaxError"). The page then showed only the
+  unlabelled beta banner and no logic at all. Fixed; the release
+  procedure now includes a full-page JavaScript syntax check in a
+  real JS engine (the previous bracket-balance check cannot catch
+  missing commas).
+
 - Login with an account WITHOUT the "services" permission stayed on
   the login page: the server delivers the service configuration only
   to accounts with that right, and the form pre-fill crashed on the
