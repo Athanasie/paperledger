@@ -358,6 +358,25 @@ def pdf_to_png_pages(pdf_bytes: bytes, max_pages: int = 3,
     return out
 
 
+def pdf_text_extract(pdf_bytes: bytes) -> str:
+    """Extrahiert den Text eines PDF (poppler-utils: pdftotext). Fuer
+    textbasierte PDFs (keine Scans) - die Grundlage der Direktverarbeitung
+    im Mail-Import, wenn Paperless-ngx deaktiviert ist. Fehlt das Werkzeug
+    oder schlaegt es fehl (z.B. gescanntes PDF): ''."""
+    if not pdf_bytes or shutil.which("pdftotext") is None:
+        return ""
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            in_path = os.path.join(tmp, "beleg.pdf")
+            with open(in_path, "wb") as fh:
+                fh.write(pdf_bytes)
+            r = subprocess.run(["pdftotext", "-layout", in_path, "-"],
+                               check=True, capture_output=True, timeout=60)
+            return r.stdout.decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
 def _pdf_text_bytes(text: str) -> bytes:
     """Text als PDF-Literalstring: cp1252 (WinAnsiEncoding deckt Umlaute
     ab), Sonderzeichen als Oktal-Escape, Klammern/Backslash maskiert."""
@@ -1757,10 +1776,12 @@ def process_mail(cfg: Config, state: State, backends, msg,
                 dry=None, mode="auto", force: bool = False) -> dict:
     """Analysiert EINE Mail und bucht sie gemaess den Regeln. `dry`
     erzwingt den Probelauf unabhaengig von DRY_RUN; Modus 'auto':
-    PDF-Anhang -> Paperless-Upload, sonst Mailtext-Direktbuchung.
-    `force` ueberspringt die Dubletten-Sperre (Message-ID) - NUR fuer
-    den manuellen Test-Button der Einrichtungsseite (Nightly): die
-    gleiche Mail wird dann bewusst erneut gebucht."""
+    PDF-Anhang -> Paperless-Upload (bei aktiviertem Paperless-ngx) bzw.
+    Direktverarbeitung des PDF-Textes (bei deaktiviertem Paperless-ngx),
+    sonst Mailtext-Direktbuchung. `force` ueberspringt die Dubletten-
+    Sperre (Message-ID) - NUR fuer den manuellen Test-Button der
+    Einrichtungsseite (Nightly): die gleiche Mail wird dann bewusst
+    erneut gebucht."""
     if dry is None:
         dry = cfg.dry_run
     from_addr = email_utils.parseaddr(str(msg.get("From") or ""))[1]
@@ -1774,12 +1795,19 @@ def process_mail(cfg: Config, state: State, backends, msg,
     todo = [t for t in targets if t not in booked]
     if not dry and not todo:
         return {"status": "duplicate", "subject": subject, "from": from_addr}
-    # Phase 2: PDF-Anhang -> Paperless (OCR + Workflow uebernehmen die
-    # Buchung). Pro Message-ID genau EIN Weg; Modus 'pdf' verlangt
-    # einen Anhang und ueberspringt Mails ohne PDF.
+    # Phase 2: PDF-Anhang. Pro Message-ID genau EIN Weg; Modus 'pdf'
+    # verlangt einen Anhang und ueberspringt Mails ohne PDF.
+    #   - Paperless-ngx AKTIV: PDF -> Paperless-Upload (OCR + Workflow
+    #     uebernehmen die Buchung).
+    #   - Paperless-ngx DEAKTIVIERT (PAPERLESS_ENABLED=false): Der Upload-
+    #     Weg faellt weg - die Bruecke verarbeitet das PDF selbst
+    #     (pdftotext) und bucht direkt; der Anhang wird als Beleg
+    #     mitgeschickt. Ohne Text im PDF gilt der Mailtext (Modus 'pdf'
+    #     ueberspringt die Mail dann).
+    text = ""
     if mode in ("auto", "pdf"):
         pdf = mail_pdf_attachment(msg)
-        if pdf:
+        if pdf and getattr(cfg, "paperless_enabled", True):
             filename, pdf_bytes = pdf
             if dry:
                 LOG.info("[DRY-RUN] Wuerde PDF '%s' aus '%s' nach "
@@ -1795,10 +1823,22 @@ def process_mail(cfg: Config, state: State, backends, msg,
                      subject, from_addr, filename)
             return {"status": "uploaded", "subject": subject,
                     "from": from_addr, "filename": filename}
-        if mode == "pdf":
+        if not pdf and mode == "pdf":
             return {"status": "skipped", "subject": subject,
                     "from": from_addr, "reason": "no_pdf"}
-    text = mail_body_text(msg)
+        if pdf and not getattr(cfg, "paperless_enabled", True):
+            pdf_text = pdf_text_extract(pdf[1])
+            if pdf_text.strip():
+                text = pdf_text
+                LOG.info("Mail '%s': Paperless-ngx ist deaktiviert - PDF "
+                         "'%s' wird direkt verarbeitet (pdftotext).",
+                         subject, pdf[0])
+            elif mode == "pdf":
+                return {"status": "skipped", "subject": subject,
+                        "from": from_addr, "reason": "no_pdf_text"}
+            # Modus 'auto' ohne PDF-Text: weiter mit dem Mailtext unten.
+    if not text:
+        text = mail_body_text(msg)
     amount_cents = extract_amount_cents(text, strict=cfg.strict_amount)
     invoice_date, invoice_time = extract_invoice_datetime(text)
     fallback_date = None
@@ -2360,6 +2400,35 @@ def selftest() -> int:
               process_mail(cfg, _st, None, msg, dry=True, force=True,
                            mode="text").get("status"), "dry_run")
         _st.conn.close()
+
+    # Paperless-ngx DEAKTIVIERT: Auto/PDF-Modus darf NICHT mehr nach
+    # Paperless hochladen - die Bruecke verarbeitet das PDF selbst.
+    os.environ["PAPERLESS_ENABLED"] = "false"
+    cfg_pp = Config()
+    check("Mail/PP aus: Konfig nimmt deaktiviertes Paperless an",
+          cfg_pp.paperless_enabled, False)
+    # Anhang des Test-PDF-Mails ist ein Dummy ohne extrahierbaren Text
+    check("Mail/PP aus: PDF-Modus ohne PDF-Text -> skipped",
+          process_mail(cfg_pp, None, None, pmsg, dry=True,
+                       mode="pdf").get("reason"), "no_pdf_text")
+    check("Mail/PP aus: Auto ohne Betrag (Anhang ohne Text, Mailtext "
+          "ohne Betrag) -> skipped",
+          process_mail(cfg_pp, None, None, pmsg, dry=True,
+                       mode="auto").get("reason"), "no_amount")
+    check("Mail/PP aus: Auto mit Betrag im Mailtext -> weiter buchbar",
+          process_mail(cfg_pp, None, None, msg, dry=True,
+                       mode="auto").get("status"), "dry_run")
+    if shutil.which("pdftotext"):
+        _pdf = mail_to_pdf_bytes("Testrechnung", "a@b.example",
+                                 "2026-12-20 14:35", "Rechnungsbetrag: 24,90 EUR")
+        _t = pdf_text_extract(_pdf)
+        check("Mail/PP aus: pdftotext liest den PDF-Text",
+              "24,90 EUR" in _t, True)
+        check("Mail/PP aus: Betrag aus dem PDF-Text",
+              extract_amount_cents(_t, strict=True), 2490)
+    else:
+        print("SKIP  Mail/PP aus: pdftotext nicht vorhanden (Container-Test)")
+    os.environ.pop("PAPERLESS_ENABLED", None)
 
     # Rechnungsnummer + Betragsschranke + Doppelungs-/Statistik-Abfragen
     check("Rechnungsnummer (deutsch)",

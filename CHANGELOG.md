@@ -40,6 +40,18 @@ and this project adheres to
   the installer header/summary mention both booking targets.
 
 ### Fixed
+### Fixed
+- Mail import ignored the Paperless-ngx on/off switch: in "Auto" and
+  "PDF" mode every PDF attachment was uploaded to Paperless-ngx even
+  with PAPERLESS_ENABLED=false. With Paperless-ngx disabled the bridge
+  now processes the PDF itself: the amount and date are read from the
+  PDF text (pdftotext, part of poppler-utils) and the attachment is
+  attached to the booking as a receipt - exactly one path per mail.
+  Without text in the PDF (scans), "Auto" falls back to the mail text
+  and "PDF" skips the mail (reason: no_pdf_text); the mode tooltips
+  describe the behavior. The analysis button reflects the switch as
+  well.
+
 - Receipt upload: the ezBookkeeping endpoint is /api/v1/transaction/
   pictures/upload.json (SINGULAR 'transaction', per the ezBookkeeping
   source) - the first implementation used 'transactions' and got a

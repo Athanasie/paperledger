@@ -1563,6 +1563,10 @@ def _mailimport_cfg():
     cfg.ebk_attachments = (
         (env_read("EBK_ATTACHMENTS") or "false").lower()
         in ("1", "true", "yes", "on"))
+    # Paperless-ngx an/aus: steuert den Auto-Modus des Mail-Imports
+    # (aktiv: PDF -> Paperless-Upload; inaktiv: PDF direkt verarbeiten).
+    cfg.paperless_enabled = (env_read("PAPERLESS_ENABLED")
+                             or "true").lower() not in ("0", "false", "no", "off")
     return cfg
 
 
@@ -3802,11 +3806,11 @@ de: {
   mi_interval: "Prüf-Intervall in Sekunden (min. 60)",
   mi_mode: "Verarbeitung von PDF-Anhängen",
   mi_mode_auto: "Auto",
-  mi_mode_auto_tip: "PDF-Anhang wird nach Paperless-ngx hochgeladen (OCR + Workflow buchen); Mails ohne PDF werden aus dem Mailtext gebucht",
+  mi_mode_auto_tip: "PDF-Anhang wird nach Paperless-ngx hochgeladen (OCR + Workflow buchen); Mails ohne PDF werden aus dem Mailtext gebucht. Bei deaktiviertem Paperless-ngx wird der Betrag direkt aus dem PDF gelesen (sofern es Text enthält), sonst aus dem Mailtext.",
   mi_mode_text: "Nur Mailtext",
   mi_mode_text_tip: "Immer aus dem Mailtext buchen - PDF-Anhänge werden ignoriert",
   mi_mode_pdf: "Nur PDF-Anhang",
-  mi_mode_pdf_tip: "Nur Mails mit PDF-Anhang werden nach Paperless-ngx hochgeladen; Mails ohne Anhang werden übersprungen",
+  mi_mode_pdf_tip: "Nur Mails mit PDF-Anhang: werden nach Paperless-ngx hochgeladen (bei aktiviertem Paperless-ngx) bzw. direkt aus dem PDF-Text gebucht (bei deaktiviertem). Mails ohne Anhang oder ohne Text im PDF werden übersprungen.",
   mi_dbl_warn: "Achtung, mögliche Doppelbuchungen: Läuft Paperless-ngx parallel, kann dieselbe Rechnung als Dokument UND aus dem Postfach verarbeitet werden. Der Doppelungs-Hinweis (identischer Betrag innerhalb von 3 Tagen) erscheint dann in Protokoll und Buchungskommentar.",
   mi_r_uploaded: "PDF '{f}' nach Paperless-ngx hochgeladen - der Workflow übernimmt die Buchung",
   mi_r_wouldupload: "würde PDF '{f}' nach Paperless-ngx hochladen",
@@ -4147,11 +4151,11 @@ en: {
   mi_interval: "Check interval in seconds (min. 60)",
   mi_mode: "How to handle PDF attachments",
   mi_mode_auto: "Auto",
-  mi_mode_auto_tip: "PDF attachments are uploaded to Paperless-ngx (OCR + workflow do the booking); mails without PDF are booked from the mail text",
+  mi_mode_auto_tip: "PDF attachments are uploaded to Paperless-ngx (OCR + workflow do the booking); mails without PDF are booked from the mail text. With Paperless-ngx disabled, the amount is read from the PDF directly (if it contains text), otherwise from the mail text.",
   mi_mode_text: "Mail text only",
   mi_mode_text_tip: "Always book from the mail text - PDF attachments are ignored",
   mi_mode_pdf: "PDF attachments only",
-  mi_mode_pdf_tip: "Only mails with a PDF attachment are uploaded to Paperless-ngx; mails without an attachment are skipped",
+  mi_mode_pdf_tip: "Only mails with a PDF attachment: uploaded to Paperless-ngx (when enabled) or booked directly from the PDF text (when disabled). Mails without an attachment or without text in the PDF are skipped.",
   mi_dbl_warn: "Watch out for possible duplicate bookings: with Paperless-ngx running in parallel, the same invoice can be processed as a document AND from the mailbox. The duplicate hint (identical amount within 3 days) then appears in the log and the booking comment.",
   mi_r_uploaded: "PDF '{f}' uploaded to Paperless-ngx - the workflow takes over the booking",
   mi_r_wouldupload: "would upload PDF '{f}' to Paperless-ngx",

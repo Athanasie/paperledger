@@ -42,6 +42,18 @@ und dieses Projekt folgt
   Installer-Kopf und -Zusammenfassung nennen beide Buchungsziele.
 
 ### Behoben
+### Behoben
+- Der Mail-Import ignorierte den Paperless-ngx-Ein-/Aus-Schalter: Im
+  Modus "Auto" und "Nur PDF" wurde jeder PDF-Anhang hochgeladen, auch
+  bei PAPERLESS_ENABLED=false. Bei deaktiviertem Paperless-ngx
+  verarbeitet die Bruecke das PDF jetzt selbst: Betrag und Datum
+  werden aus dem PDF-Text gelesen (pdftotext aus poppler-utils), der
+  Anhang wird als Beleg an die Buchung angehaengt - genau ein Weg je
+  Mail. Ohne Text im PDF (Scans) faellt "Auto" auf den Mailtext
+  zurueck, "Nur PDF" ueberspringt die Mail (Grund: no_pdf_text); die
+  Modus-Tooltips beschreiben das Verhalten. Der Analyse-Button
+  bildet den Schalter ebenfalls ab.
+
 - Beleg-Upload: Der ezBookkeeping-Endpunkt lautet /api/v1/transaction/
   pictures/upload.json (SINGULAER 'transaction', lt. ezBookkeeping-
   Quelle) - die erste Implementierung nutzte 'transactions' und
