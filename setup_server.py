@@ -1174,6 +1174,11 @@ border-radius:8px;padding:10px 14px;color:var(--dim);font-size:13px;margin-top:8
 .ok{color:var(--ok)}.err{color:var(--err)}.warn{color:var(--warn)}
 .row{display:flex;gap:12px;flex-wrap:wrap}
 .row>div{flex:1;min-width:220px}
+.updrow{display:flex;gap:12px;flex-wrap:wrap;margin-top:12px;align-items:stretch}
+.updbtns{display:flex;flex-direction:column;gap:6px;flex:0 1 250px;min-width:220px}
+.updbtns .sec{width:100%}
+.updchg{flex:1 1 320px;min-width:260px}
+.updchg .chg{max-height:17em}
 .tag{display:inline-block;background:var(--tag);border-radius:6px;padding:2px 8px;
 margin:2px 4px 2px 0;font-size:13px;cursor:pointer}
 .tag:hover{background:var(--acc);color:#fff}
@@ -1227,16 +1232,22 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <select id="selChan"><option value="main"></option><option value="nightly"></option></select></div>
   </div>
   <div class="hint" id="chanHint"></div>
-  <div class="row">
+  <div class="updrow">
+    <div class="updbtns">
+      <button class="sec" id="verBtn"></button>
+      <button class="sec hidden" id="mainBtn"></button>
+      <button class="sec hidden" id="updRunBtn"></button>
+    </div>
+    <div class="updchg">
+      <div class="chgtitle hidden" id="verChgTitle"></div>
+      <pre class="chg hidden" id="verChg"></pre>
+    </div>
+  </div>
+  <div class="row" style="margin-top:12px">
     <div><label id="lblVer"></label>
       <span id="verOut" class="mono"></span></div>
-    <div><button class="sec" id="verBtn"></button>
-      <button class="sec hidden" id="mainBtn"></button>
-      <button class="sec hidden" id="updRunBtn"></button></div>
   </div>
   <div class="hint" id="verRes"></div>
-  <div class="chgtitle hidden" id="verChgTitle"></div>
-  <pre class="chg hidden" id="verChg"></pre>
   <div class="modal hidden" id="dgModal">
     <div class="mcard">
       <h2 id="dgTitle"></h2>

@@ -43,6 +43,11 @@ and this project adheres to
 
 ### Changed
 
+- Setup page / options: the update section follows a two-column layout -
+  the action buttons (check for updates, switch to Main, perform update)
+  on the left, the "Latest changes" box on the right. The version badge
+  and the check result sit below. Columns wrap below ~500 px panel
+  width, so nothing overflows on small screens.
 - Setup page: the per-correspondent category dropdowns now show the top 5
   name-based suggestions in a separate "Suggestions" group at the top
   (the best match stays preselected), followed by all categories. The

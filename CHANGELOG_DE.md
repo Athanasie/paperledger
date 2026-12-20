@@ -49,6 +49,12 @@ und dieses Projekt folgt
 
 ### Geändert
 
+- Einrichtungsseite / Optionen: der Update-Abschnitt nutzt jetzt ein
+  zweispaltiges Layout - die Aktions-Buttons (Nach Updates suchen, zum
+  Main-Wechsel, Update durchführen) links, die Box „Letzte Änderungen"
+  rechts daneben. Versions-Badge und Prüfungsergebnis stehen darunter.
+  Unter etwa 500 Pixeln Panel-Breite brechen die Spalten um, nichts
+  läuft aus dem Rahmen.
 - Einrichtungsseite: die Kategorie-Dropdowns pro Absender zeigen jetzt die
   Top 5 der namensbasierten Vorschläge in einer eigenen Gruppe
   „Vorschläge" am Anfang (der beste Treffer bleibt vorausgewählt),
