@@ -12,6 +12,13 @@ und dieses Projekt folgt
 
 ### Hinzugefügt
 
+- Update-PopUp jetzt zuverlässig: Das update-Kommando schreibt seinen
+  Hinweis-Marker erst seit 0.0.9o - das erste Update danach lief noch
+  mit dem alten Kommando und zeigte daher kein PopUp. Der Server merkt
+  sich jetzt die zuletzt gesehene Version (`last-seen-version`) und
+  blendet das Update-PopUp selbst ein, sobald sich die installierte
+  Version ändert - unabhängig davon, welche update-Skript-Version
+  gelaufen ist. Wegklicken quittiert beide Quellen.
 - Automatisches Neuladen der Seite nach Backup-Wiederherstellung und
   Updates: Ein Restore ersetzt .env, Accounts und Verlauf - die Seite
   lädt sich danach selbst neu (alle Formulare zeigen den

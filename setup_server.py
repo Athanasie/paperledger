@@ -104,6 +104,8 @@ import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP_DIR = os.environ.get("BRIDGE_APP_DIR", "/opt/paperledger")
+LAST_SEEN_PATH = os.environ.get("BRIDGE_LAST_SEEN",
+    os.path.join(APP_DIR, "last-seen-version"))
 ENV_PATH = os.path.join(APP_DIR, ".env")
 AUTH_PATH = os.path.join(APP_DIR, "setup.auth")
 INI_PATH = os.path.join(APP_DIR, "setup.ini")
@@ -3095,7 +3097,7 @@ de: {
   bu_rename_title: "Umbenennen",
   bu_delete_title: "L\u00f6schen",
   note_title: "Update durchgef\u00fchrt",
-  note_text: "Version {f} wurde am {d} automatisch auf {t} aktualisiert (Kanal {c}). \u00dcberpr\u00fcfe im Zweifel deine Buchungen (Tag 'Paperless').",
+  note_text: "Version {f} wurde am {d} auf {t} aktualisiert (Kanal {c}). \u00dcberpr\u00fcfe im Zweifel deine Buchungen (Tag 'Paperless').",
   note_chg: "Changelog (seit der letzten Version):",
   scan_btn: "Netzwerk durchsuchen (optional)",
   scanning: "Durchsuche das lokale /24-Netzwerk ...",
@@ -5718,6 +5720,44 @@ class Handler(BaseHTTPRequestHandler):
                                  "channel": vals.get("channel", "")}
             except OSError:
                 pass
+            if update_notice is None:
+                # Fallback: der Marker wird vom update-Kommando geschrieben,
+                # das gerade laeuft - das erste Update nach der Einfuehrung
+                # des Markers lief noch mit dem alten Kommando und schreibt
+                # ihn nicht. Die Seite erkennt einen Versionswechsel daher
+                # zusaetzlich selbst: zuletzt gesehene Version gegen die
+                # installierte. Beim allerersten Besuch nur still vermerken
+                # (kein PopUp ohne echten Wechsel).
+                try:
+                    with open(LAST_SEEN_PATH, "r", encoding="utf-8") as fh:
+                        last_seen = fh.read().strip()
+                except OSError:
+                    last_seen = ""
+                cur = app_version()
+                if not last_seen:
+                    try:
+                        with open(LAST_SEEN_PATH, "w",
+                                  encoding="utf-8") as fh:
+                            fh.write(cur + "\n")
+                    except OSError:
+                        pass
+                elif last_seen != cur and cur != "0.0.0":
+                    try:
+                        stamp = time.strftime(
+                            "%Y-%m-%d %H:%M:%S",
+                            time.localtime(os.path.getmtime(
+                                os.path.join(
+                                    os.path.dirname(
+                                        os.path.abspath(__file__)),
+                                    "VERSION"))))
+                    except OSError:
+                        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+                    update_notice = {"from": last_seen, "to": cur,
+                                     "date": stamp,
+                                     "channel": (env_read("UPDATE_CHANNEL")
+                                                 or "main")}
+                    LOG("Update notice synthesized (%s -> %s)"
+                        % (last_seen, cur))
             config = None
             if configured and (me.get("perms") or {}).get("services"):
                 # Non-secret values for re-filling the form after a page
@@ -6300,10 +6340,17 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json(200, do_backup(payload))
         elif self.path == "/api/updatenotice":
-            # Update-PopUp weggeklickt -> Marker-Datei loeschen
+            # Update-PopUp weggeklickt -> Marker-Datei loeschen und die
+            # Fallback-Erkennung quittieren (sonst erscheint das PopUp
+            # beim naechsten Laden wieder)
             try:
                 os.remove(os.path.join(APP_DIR, "update-notice"))
                 LOG("Update notice dismissed")
+            except OSError:
+                pass
+            try:
+                with open(LAST_SEEN_PATH, "w", encoding="utf-8") as fh:
+                    fh.write(app_version() + "\n")
             except OSError:
                 pass
             self._json(200, {"ok": True})

@@ -10,6 +10,13 @@ and this project adheres to
 
 ### Added
 
+- Reliable update popup: the update command only started writing its
+  notice marker in 0.0.9o, so the first update after that feature ran
+  with the old command and showed no popup. The server now tracks the
+  last version the page has seen (`last-seen-version`) and shows the
+  update popup itself whenever the installed version changes -
+  regardless of which update-script version ran. Dismissing the popup
+  acknowledges both sources.
 - Automatic page reload after backup restore and updates: a restore
   replaces .env, accounts and history, so the page reloads itself
   afterwards (all forms show the restored state instead of stale
