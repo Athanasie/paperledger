@@ -1317,9 +1317,8 @@ def serve(cfg: Config) -> None:
         if mc.ready:
             threading.Thread(target=mail_loop, args=(cfg, state, ebk),
                              daemon=True).start()
-            LOG.info("Mail-Import aktiv: alle %d s, Ordner '%s', Absender: %s.",
-                     mc.interval, mc.folder,
-                     ", ".join(mc.senders) or "(leer - nichts wird gebucht)")
+            LOG.info("Mail-Import aktiv: alle %d s, Ordner '%s', Modus '%s'.",
+                     mc.interval, mc.folder, mc.mode)
         else:
             LOG.warning("Mail-Import aktiviert, aber das Postfach ist nicht "
                         "konfiguriert (setup.ini, Abschnitt [mail]).")

@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.9h"
+VERSION="0.0.9i"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -2320,9 +2320,8 @@ def serve(cfg: Config) -> None:
         if mc.ready:
             threading.Thread(target=mail_loop, args=(cfg, state, ebk),
                              daemon=True).start()
-            LOG.info("Mail-Import aktiv: alle %d s, Ordner '%s', Absender: %s.",
-                     mc.interval, mc.folder,
-                     ", ".join(mc.senders) or "(leer - nichts wird gebucht)")
+            LOG.info("Mail-Import aktiv: alle %d s, Ordner '%s', Modus '%s'.",
+                     mc.interval, mc.folder, mc.mode)
         else:
             LOG.warning("Mail-Import aktiviert, aber das Postfach ist nicht "
                         "konfiguriert (setup.ini, Abschnitt [mail]).")
@@ -4909,6 +4908,124 @@ def do_log():
     return out
 
 
+# Endungen/Units, die KEINE Hostnamen sind: Dateipfade (paperledger.py,
+# server-certs.pem, state.db), systemd-Units (paperledger.service) und
+# aehnliche Token bleiben im exportierten Log lesbar.
+LOG_KEEP_LABELS = {
+    "service", "timer", "socket", "target", "mount", "path", "slice",
+    "scope", "device", "swap", "py", "sh", "pem", "crt", "key", "conf",
+    "ini", "db", "log", "txt", "json", "js", "css", "html", "md", "tar",
+    "zst", "gz", "xz", "bak", "lock", "env", "cfg",
+}
+
+
+def anonymize_log(text):
+    """
+    Maskiert IP-Adressen, Host-/Domainnamen und E-Mail-Adressen fuer den
+    Log-Export. Jeder DISTINCT Wert bekommt eine stabile Nummer
+    ([IP-1], [Host-1], [E-Mail-1], ...), damit Zusammenhaenge im Log
+    lesbar bleiben (gleiche Adresse = gleiche Nummer). Zeitstempel,
+    Versionen, Dateipfade, systemd-Units und die oeffentliche GitHub-
+    Update-Quelle bleiben unveraendert.
+    """
+    maps = {"ip": {}, "host": {}, "mail": {}}
+
+    def sub_mail(m):
+        v = m.group(0).lower()
+        if v not in maps["mail"]:
+            maps["mail"][v] = "[E-Mail-%d]" % (len(maps["mail"]) + 1)
+        return maps["mail"][v]
+
+    def sub_ip(m):
+        v = m.group(0)
+        if v not in maps["ip"]:
+            maps["ip"][v] = "[IP-%d]" % (len(maps["ip"]) + 1)
+        return maps["ip"][v]
+
+    def sub_v6(m):
+        v = m.group(0)
+        # reine Zeitstempel wie 13:40:52 enthalten keine Hex-Buchstaben
+        # und kein '::' - sie bleiben unberuehrt
+        if not (re.search(r"[A-Fa-f]", v) or "::" in v):
+            return v
+        if v not in maps["ip"]:
+            maps["ip"][v] = "[IP-%d]" % (len(maps["ip"]) + 1)
+        return maps["ip"][v]
+
+    def sub_dom(m):
+        v = m.group(0)
+        low = v.lower()
+        last = low.rsplit(".", 1)[-1]
+        if last in LOG_KEEP_LABELS:
+            return v
+        # GitHub als Update-Quelle ist oeffentlich bekannt und fuer die
+        # Fehleranalyse relevant - nicht maskieren
+        if low == "github.com" or low.endswith(".github.com") or \
+                low.endswith(".githubusercontent.com"):
+            return v
+        if low not in maps["host"]:
+            maps["host"][low] = "[Host-%d]" % (len(maps["host"]) + 1)
+        return maps["host"][low]
+
+    # 1) E-Mail-Adressen zuerst (sonst wuerde ihr Domain-Teil einzeln
+    #    als Hostname maskiert)
+    text = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
+                  sub_mail, text)
+    # 2) IPv4
+    text = re.sub(r"(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?!\d)", sub_ip, text)
+    # 3) IPv6: alles mit '::' (komprimierte Schreibweise) sowie die
+    #    Vollform mit 8 Gruppen. Reine Zeitstempel wie 13:40:52 enthalten
+    #    kein '::' und bleiben unberuehrt.
+    text = re.sub(r"(?<![:\w])[0-9A-Fa-f:]*::[0-9A-Fa-f:]*(?![:\w])",
+                  sub_v6, text)
+    text = re.sub(r"(?<![:\w])(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}(?![:\w])",
+                  sub_v6, text)
+    # 4) Host-/Domainnamen: gepunkteter Name mit Buchstaben-Endung
+    text = re.sub(r"(?<![\w.-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+"
+                  r"[A-Za-z]{2,}(?![\w-])", sub_dom, text)
+    return text
+
+
+def do_logexport():
+    """
+    Protokoll als exportierbarer Text: dieselben Zeilen wie die
+    Protokoll-Karte (inklusive Update-Unit), vor dem Export anonymisiert
+    (IP-Adressen, Host-/Domainnamen, E-Mail-Adressen). Gedacht fuer
+    Bugreports - die Datei enthält keine Adressen der eigenen Infrastruktur.
+    """
+    r = do_log()
+    if not r.get("ok"):
+        return {"ok": False, "error": r.get("error") or "log not readable"}
+    import datetime
+    try:
+        now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        now = ""
+    head = [
+        "# paperledger log export",
+        "# version: %s" % app_version(),
+        "# channel: %s" % (env_read("UPDATE_CHANNEL") or "main"),
+        "# dry_run: %s" % r.get("dry_run"),
+        "# created: %s" % now,
+        "# IP addresses, hostnames/domains and e-mail addresses are",
+        "# anonymized ([IP-n] / [Host-n] / [E-Mail-n]); each distinct value",
+        "# keeps its number, so the log stays readable.",
+        "",
+    ]
+    lines = []
+    for it in r.get("items") or []:
+        ts = ""
+        if it.get("time"):
+            try:
+                ts = datetime.datetime.fromtimestamp(
+                    it["time"]).strftime("%Y-%m-%d %H:%M:%S")
+            except Exception:
+                ts = ""
+        lvl = (it.get("level") or "info").upper()
+        lines.append("%s %-5s %s" % (ts, lvl, it.get("msg") or ""))
+    return {"ok": True, "text": anonymize_log("\n".join(head + lines)) + "\n"}
+
+
 # ---------------------------------------------------------------------------
 # HTML
 # ---------------------------------------------------------------------------
@@ -5366,6 +5483,8 @@ de: {
   log_title: "Protokoll des Br\u00fcckendienstes",
   log_btn: "Protokoll anzeigen",
   log_refresh: "Aktualisieren",
+  log_export: "Exportieren (anonymisiert)",
+  log_export_hint: "L\\u00e4dt das Protokoll als Textdatei herunter - IP-Adressen, Domains und E-Mail-Adressen werden automatisch anonymisiert ([IP-n], [Host-n], [E-Mail-n]).",
   log_none: "Noch keine Eintr\u00e4ge - der Dienst hat bisher keine Vorg\u00e4nge protokolliert.",
   log_dry: "Achtung: Der Dienst l\u00e4uft im Dry-Run - es werden keine Buchungen erzeugt.",
   log_cols: ["Zeit", "Vorgang"],
@@ -5647,6 +5766,8 @@ en: {
   log_title: "Bridge service log",
   log_btn: "Show log",
   log_refresh: "Refresh",
+  log_export: "Export (anonymized)",
+  log_export_hint: "Downloads the activity log as a text file - IP addresses, domains and e-mail addresses are anonymized automatically ([IP-n], [Host-n], [E-Mail-n]).",
   log_none: "No entries yet - the service has not logged any activity so far.",
   log_dry: "Note: the service runs in dry-run mode - no bookings are created.",
   log_cols: ["Time", "Event"],
@@ -6806,6 +6927,7 @@ function render(){
      (configured && svcPerm ? '' : '<div id="statLine" class="status"></div>') +
      '<button class="sec" id="logBtn">' + t("log_btn") + '</button>' +
      ' <button class="sec hidden" id="logRefresh" style="margin-top:10px">' + t("log_refresh") + '</button>' +
+     ' <button class="sec" id="logExport" title="' + t("log_export_hint") + '">' + t("log_export") + '</button>' +
      '<div id="logOut" class="status"></div>' +
      '</div>';
   }
@@ -6871,6 +6993,7 @@ function render(){
   if (logPerm){
     document.getElementById("logBtn").onclick = loadLog;
     document.getElementById("logRefresh").onclick = loadLog;
+    document.getElementById("logExport").onclick = exportLog;
     loadStats();
     if (configured && svcPerm){
       document.getElementById("histBtn").onclick = loadHistory;
@@ -7295,6 +7418,33 @@ async function loadHistory(){
     out.className = "status";
     out.innerHTML = html;
   } catch (e) { out.className = "status err"; out.textContent = String(e); }
+}
+
+async function exportLog(){
+  // Protokoll als Textdatei herunterladen; der Server maskiert vor
+  // dem Export IP-Adressen, Domains und E-Mail-Adressen.
+  try {
+    const r = await api("/api/logexport", {});
+    if (r.error){
+      const out = document.getElementById("logOut");
+      if (out){ out.className = "status err"; out.textContent = r.error; }
+      return;
+    }
+    const blob = new Blob([r.text || ""], {type: "text/plain"});
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, "0");
+    a.download = "paperledger-log-" + d.getFullYear() + p(d.getMonth() + 1) +
+      p(d.getDate()) + "-" + p(d.getHours()) + p(d.getMinutes()) +
+      p(d.getSeconds()) + ".txt";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  } catch (e) {
+    const out = document.getElementById("logOut");
+    if (out){ out.className = "status err"; out.textContent = String(e); }
+  }
 }
 
 async function loadStats(){
@@ -8148,6 +8298,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(403, {"error": "no permission for the log"})
                 return
             self._json(200, do_log())
+        elif self.path == "/api/logexport":
+            # Protokoll als anonymisierte Textdatei (Bugfixing/Support)
+            if not self._perm("log"):
+                self._json(403, {"error": "no permission for the log"})
+                return
+            self._json(200, do_logexport())
         else:
             self._json(404, {"error": "not found"})
 
@@ -8199,7 +8355,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.9h' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.9i' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

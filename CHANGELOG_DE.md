@@ -12,6 +12,15 @@ und dieses Projekt folgt
 
 ### Hinzugefügt
 
+- Protokoll-Export: Das Aktivitätsprotokoll lässt sich über die
+  Protokoll-Karte als Textdatei herunterladen („Exportieren
+  (anonymisiert)"). IP-Adressen, Host-/Domainnamen und E-Mail-Adressen
+  werden vor dem Download automatisch verschleiert - jeder distinct
+  Wert erhält ein stabiles Pseudonym ([IP-1], [Host-1], [E-Mail-1],
+  ...), damit Zusammenhänge im Log lesbar bleiben. Zeitstempel,
+  Versionen, Dateipfade, systemd-Units und der öffentliche GitHub-
+  Update-Host bleiben sichtbar; der Dateikopf dokumentiert Version,
+  Kanal und Dry-Run-Status für Bugreports.
 - Dienstauswahl bei der Ersteinrichtung: Der Assistent fragt jetzt,
   welche Dienste PaperLedger nutzen soll - Paperless-ngx und/oder
   Mail-Import (ezBookkeeping wird immer benötigt, dort landen die
@@ -109,6 +118,11 @@ und dieses Projekt folgt
 
 ### Behoben
 
+- Der Brückendienst stürzte beim Start ab, wenn der Mail-Import
+  aktiviert war: Die Start-Meldung griff noch auf das mit dem
+  Blacklist-Umbau entfernte Whitelist-Attribut (mc.senders) zu,
+  deshalb scheiterte jedes Update am Health-Check und wurde
+  zurückgerollt. Die Meldung loggt jetzt Ordner und Import-Modus.
 - Der Mail-Import-Thread kann nicht mehr still sterben: Unerwartete
   Abstürze (wie der frühere `time.sleep`-AttributeError) werden
   abgefangen, protokolliert UND lösen die gedrosselte Fehler-Mail

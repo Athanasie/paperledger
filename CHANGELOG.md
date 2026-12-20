@@ -10,6 +10,14 @@ and this project adheres to
 
 ### Added
 
+- Log export: the activity log can be downloaded from the protocol card
+  as a text file ("Export (anonymized)"). IP addresses, hostnames/domains
+  and e-mail addresses are masked automatically before the download -
+  each distinct value gets a stable pseudonym ([IP-1], [Host-1],
+  [E-Mail-1], ...), so relations in the log stay readable. Timestamps,
+  versions, file paths, systemd units and the public GitHub update host
+  remain visible; the file header records version, channel and
+  dry-run state for bug reports.
 - First-run service selection: the setup wizard now asks which
   services PaperLedger should use - Paperless-ngx and/or mail import
   (ezBookkeeping is always required as the booking target). The wizard
@@ -100,6 +108,11 @@ and this project adheres to
 
 ### Fixed
 
+- The bridge service crashed at startup when the mail import was
+  enabled: the startup log line still referenced the sender whitelist
+  attribute removed with the blacklist rework (mc.senders), so every
+  update failed its health check and rolled back. The line now logs
+  the folder and the import mode instead.
 - Mail import thread can no longer die silently: unexpected crashes
   (like the former `time.sleep` AttributeError) are caught, logged AND
   trigger the throttled error mail (notify_to) - the loop keeps
