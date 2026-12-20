@@ -57,6 +57,13 @@ and this project adheres to
   (bookings_total by source, errors_total, dry_run, up) - usable
   with Prometheus or Home Assistant RESTful sensors. Like /healthz
   it answers without a token (LAN only, no amounts or secrets in it).
+- Auto-update (main channel): a daily systemd timer in the container
+  (04:30, Persistent) runs "update --auto". A switch on the "Updates"
+  sub-page controls it (AUTO_UPDATE in the .env); the timer itself
+  double-checks channel and switch and does nothing on the nightly
+  channel or when disabled. Updates run with backup and rollback like
+  a manual update. The timer ships with fresh installs and installs
+  itself on existing containers with the next update run.
 
 ### Fixed
 

@@ -62,6 +62,14 @@ und dieses Projekt folgt
   (bookings_total je Quelle, errors_total, dry_run, up) - nutzbar mit
   Prometheus oder Home-Assistant-RESTful-Sensoren. Wie /healthz ohne
   Token (nur LAN, keine Beträge oder Secrets enthalten).
+- Auto-Update (Main-Kanal): Ein täglicher systemd-Timer im Container
+  (04:30, Persistent) führt „update --auto" aus. Ein Schalter auf der
+  Unterseite „Updates" steuert das (AUTO_UPDATE in der .env); der
+  Timer prüft Kanal und Schalter selbst und tut auf dem
+  Nightly-Kanal oder bei deaktiviertem Schalter nichts. Updates
+  laufen mit Backup und Rollback wie ein manuelles Update. Der Timer
+  wird bei Neuinstallationen mitgeliefert und installiert sich auf
+  bestehenden Containern beim nächsten Update-Lauf selbst.
 
 ### Behoben
 

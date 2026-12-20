@@ -2340,6 +2340,8 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <select id="selChan"><option value="main"></option><option value="nightly"></option></select></div>
   </div>
   <div class="hint" id="chanHint"></div>
+  <div class="check"><input type="checkbox" id="autoUpd"><label style="margin:0" for="autoUpd" id="autoUpdLbl"></label></div>
+  <div class="hint" id="autoUpdHint"></div>
   <div class="updrow">
     <div class="updbtns">
       <button class="sec" id="verBtn"></button>
@@ -2508,6 +2510,8 @@ de: {
   chan_main: "Main (stabile Versionen)",
   chan_nightly: "Nightly (Test-Versionen)",
   chan_hint: "Bestimmt, aus welchem Branch der Befehl 'update' im Container die neue Version l\u00e4dt.",
+  au_lbl: "Auto-Update aktivieren (nur Main-Kanal)",
+  au_hint: "Installiert täglich um 04:30 Uhr automatisch neue Main-Versionen im Container (systemd-Timer, mit Backup + Rollback wie ein normales Update). Auf dem Nightly-Kanal passiert nichts; der Timer prüft Kanal und Schalter selbst.",
   ver_label: "Version",
   ver_check: "Nach Updates suchen",
   ver_latest: "Letzte \u00c4nderungen",
@@ -2754,6 +2758,8 @@ en: {
   chan_main: "Main (stable releases)",
   chan_nightly: "Nightly (test builds)",
   chan_hint: "Chooses the branch the in-container 'update' command pulls new versions from.",
+  au_lbl: "Enable auto-update (main channel only)",
+  au_hint: "Automatically installs new main releases in the container daily at 04:30 (systemd timer, with backup + rollback like a normal update). On the nightly channel nothing happens; the timer checks channel and switch itself.",
   ver_label: "Version",
   ver_check: "Check for updates",
   ver_latest: "Latest changes",
@@ -3031,6 +3037,8 @@ function applyI18n(){
   ch.options[0].textContent = t("chan_main");
   ch.options[1].textContent = t("chan_nightly");
   document.getElementById("chanHint").textContent = t("chan_hint");
+  document.getElementById("autoUpdLbl").textContent = t("au_lbl");
+  document.getElementById("autoUpdHint").textContent = t("au_hint");
   document.getElementById("lblVer").textContent = t("ver_label");
   document.getElementById("verBtn").textContent = t("ver_check");
   document.getElementById("mainBtn").textContent = t("main_btn");
@@ -3482,6 +3490,10 @@ document.getElementById("warnDays").onchange = function(){
   const v = parseInt(this.value, 10);
   if (!isNaN(v)) localStorage.setItem("pl_warn_days", String(v));
   renderExpiry();
+};
+document.getElementById("autoUpd").onclick = async function(){
+  const r = await api("/api/autoupdate", {enabled: this.checked});
+  if (!r.error) this.checked = !!r.enabled;
 };
 document.getElementById("selChan").onchange = async function(){
   // Kanal sofort im Container speichern (nur wenn schon konfiguriert,
@@ -4327,6 +4339,8 @@ function prefillForm(){
     document.getElementById("verOut").textContent = data.state.version;
   updMainBtnVis();
   const c = (data.state || {}).config;
+  if (typeof c.auto_update !== "undefined")
+    document.getElementById("autoUpd").checked = !!c.auto_update;
   if (!c) return;
   if (c.paperless_url) document.getElementById("ppUrl").value = c.paperless_url;
   if (c.ebk_url) document.getElementById("ebkUrl").value = c.ebk_url;
@@ -4576,6 +4590,7 @@ class Handler(BaseHTTPRequestHandler):
                     "amount_strict": (env_read("AMOUNT_STRICT") or "true").lower() != "false",
                     "max_booking_eur": (env_read("MAX_BOOKING_EUR") or "0").strip() or "0",
                     "update_channel": env_read("UPDATE_CHANNEL") or "main",
+                    "auto_update": (env_read("AUTO_UPDATE") or "false").lower() in ("1", "true", "yes", "on"),
                 }
             self._json(200, {"configured": configured,
                              "version": app_version(),
@@ -4827,6 +4842,21 @@ class Handler(BaseHTTPRequestHandler):
             elif env_update("UPDATE_CHANNEL", ch):
                 LOG("Update channel set to '%s'" % ch)
                 self._json(200, {"ok": True, "channel": ch})
+            else:
+                self._json(500, {"error": "could not write the .env"})
+        elif self.path == "/api/autoupdate":
+            # Auto-Update (nur Main-Kanal; der systemd-Timer ruft
+            # 'update --auto' taeglich auf, der Guard im update-Befehl
+            # entscheidet anhand dieser .env-Zeile)
+            if not self._perm("updates"):
+                self._json(403, {"error": "no permission for updates"})
+                return
+            enabled = bool(payload.get("enabled"))
+            if not os.path.exists(ENV_PATH):
+                self._json(409, {"error": "not configured yet - saved with the main configuration"})
+            elif env_update("AUTO_UPDATE", "true" if enabled else "false"):
+                LOG("Auto-update %s" % ("enabled" if enabled else "disabled"))
+                self._json(200, {"ok": True, "enabled": enabled})
             else:
                 self._json(500, {"error": "could not write the .env"})
         elif self.path == "/api/updatecheck":

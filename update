@@ -15,6 +15,14 @@ case "$CHANNEL" in
 esac
 BRANCH="$CHANNEL"
 ALLOW_DG="$(grep '^UPDATE_ALLOW_DOWNGRADE=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+# Auto-Update-Modus (systemd-Timer): nur Kanal main + AUTO_UPDATE=true.
+if [ "${1:-}" = "--auto" ]; then
+  AUTO_UPD="$(grep '^AUTO_UPDATE=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+  if [ "$CHANNEL" != "main" ] || [ "$AUTO_UPD" != "true" ]; then
+    echo "auto-update: skipped (channel=$CHANNEL, AUTO_UPDATE=$AUTO_UPD)."
+    exit 0
+  fi
+fi
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -174,6 +182,31 @@ then
       && echo "  update command refreshed."
   fi
   sed -i '/^UPDATE_ALLOW_DOWNGRADE=/d' "$ENV_FILE" 2>/dev/null || true
+  # Auto-Update-Timer fehlt noch (aeltere Installation)? Selbst einrichten.
+  if [ ! -f /etc/systemd/system/paperledger-autoupdate.timer ]; then
+    cat > /etc/systemd/system/paperledger-autoupdate.service <<'AU_SVC_EOF'
+[Unit]
+Description=Paperledger - automatic update (guard: channel main + AUTO_UPDATE)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/update --auto
+AU_SVC_EOF
+    cat > /etc/systemd/system/paperledger-autoupdate.timer <<'AU_TMR_EOF'
+[Unit]
+Description=Paperledger - daily automatic update check
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+AU_TMR_EOF
+    systemctl daemon-reload 2>/dev/null || true
+    systemctl enable --now paperledger-autoupdate.timer 2>/dev/null || true
+    echo "  auto-update timer installed (daily 04:30; runs only with channel main + AUTO_UPDATE=true)."
+  fi
   echo "Update complete: $LOCAL_VER -> $REMOTE_VER (channel $CHANNEL, health check passed)."
   echo "Backup of the previous version: $BAK"
 else
