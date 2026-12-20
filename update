@@ -15,11 +15,14 @@ case "$CHANNEL" in
 esac
 BRANCH="$CHANNEL"
 ALLOW_DG="$(grep '^UPDATE_ALLOW_DOWNGRADE=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
-# Auto-Update-Modus (systemd-Timer): nur Kanal main + AUTO_UPDATE=true.
+# Auto-Update-Modus (systemd-Timer): AUTO_UPDATE=true; der Nightly-Kanal
+# nur mit zusaetzlicher Freigabe AUTO_UPDATE_NIGHTLY=true (Warnhinweis
+# auf der Einrichtungsseite).
 if [ "${1:-}" = "--auto" ]; then
   AUTO_UPD="$(grep '^AUTO_UPDATE=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
-  if [ "$CHANNEL" != "main" ] || [ "$AUTO_UPD" != "true" ]; then
-    echo "auto-update: skipped (channel=$CHANNEL, AUTO_UPDATE=$AUTO_UPD)."
+  AUTO_NIGHT="$(grep '^AUTO_UPDATE_NIGHTLY=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+  if [ "$AUTO_UPD" != "true" ] || { [ "$CHANNEL" != "main" ] && [ "$AUTO_NIGHT" != "true" ]; }; then
+    echo "auto-update: skipped (channel=$CHANNEL, AUTO_UPDATE=$AUTO_UPD, nightly allowed=$AUTO_NIGHT)."
     exit 0
   fi
 fi
@@ -182,22 +185,31 @@ then
       && echo "  update command refreshed."
   fi
   sed -i '/^UPDATE_ALLOW_DOWNGRADE=/d' "$ENV_FILE" 2>/dev/null || true
-  # Auto-Update-Timer fehlt noch (aeltere Installation)? Selbst einrichten.
+  # Auto-Update-Timer fehlt noch (aeltere Installation)? Selbst einrichten -
+  # mit der in der .env gespeicherten Frequenz/Uhrzeit (Standard: taeglich 04:30).
   if [ ! -f /etc/systemd/system/paperledger-autoupdate.timer ]; then
+    AU_FREQ="$(grep '^AUTO_UPDATE_FREQ=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+    AU_TIME="$(grep '^AUTO_UPDATE_TIME=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+    [ -n "$AU_TIME" ] || AU_TIME="04:30"
+    case "$AU_FREQ" in
+      weekly)  AU_CAL="Mon *-*-* $AU_TIME:00" ;;
+      monthly) AU_CAL="*-*-01 $AU_TIME:00" ;;
+      *)       AU_CAL="*-*-* $AU_TIME:00" ;;
+    esac
     cat > /etc/systemd/system/paperledger-autoupdate.service <<'AU_SVC_EOF'
 [Unit]
-Description=Paperledger - automatic update (guard: channel main + AUTO_UPDATE)
+Description=Paperledger - automatic update (guard: AUTO_UPDATE in the .env)
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/update --auto
 AU_SVC_EOF
-    cat > /etc/systemd/system/paperledger-autoupdate.timer <<'AU_TMR_EOF'
+    cat > /etc/systemd/system/paperledger-autoupdate.timer <<AU_TMR_EOF
 [Unit]
-Description=Paperledger - daily automatic update check
+Description=Paperledger - automatic update check
 
 [Timer]
-OnCalendar=*-*-* 04:30:00
+OnCalendar=$AU_CAL
 Persistent=true
 
 [Install]
@@ -205,7 +217,7 @@ WantedBy=timers.target
 AU_TMR_EOF
     systemctl daemon-reload 2>/dev/null || true
     systemctl enable --now paperledger-autoupdate.timer 2>/dev/null || true
-    echo "  auto-update timer installed (daily 04:30; runs only with channel main + AUTO_UPDATE=true)."
+    echo "  auto-update timer installed ($AU_CAL; guard: AUTO_UPDATE=true, nightly additionally with AUTO_UPDATE_NIGHTLY=true)."
   fi
   echo "Update complete: $LOCAL_VER -> $REMOTE_VER (channel $CHANNEL, health check passed)."
   echo "Backup of the previous version: $BAK"

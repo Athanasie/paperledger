@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.9g"
+VERSION="0.0.9h"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -1083,8 +1083,17 @@ class Config:
         self.host = os.environ.get("BRIDGE_HOST", "0.0.0.0")
         self.port = int(os.environ.get("BRIDGE_PORT", "8080"))
         self.webhook_token = self._req("WEBHOOK_TOKEN")
-        self.paperless_url = self._req("PAPERLESS_URL").rstrip("/")
-        self.paperless_token = self._req("PAPERLESS_TOKEN")
+        # Paperless ist optional: ohne PAPERLESS_ENABLED=false waere es
+        # Pflicht; deaktiviert laeuft die Bruecke als reiner Mail-Import
+        # und der Webhook bleibt inaktiv.
+        self.paperless_enabled = os.environ.get(
+            "PAPERLESS_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+        if self.paperless_enabled:
+            self.paperless_url = self._req("PAPERLESS_URL").rstrip("/")
+            self.paperless_token = self._req("PAPERLESS_TOKEN")
+        else:
+            self.paperless_url = os.environ.get("PAPERLESS_URL", "").strip().rstrip("/")
+            self.paperless_token = os.environ.get("PAPERLESS_TOKEN", "").strip()
         self.ebk_url = self._req("EBK_URL").rstrip("/")
         self.ebk_token = self._req("EBK_TOKEN")
         self.ebk_timezone = os.environ.get("EBK_TIMEZONE", "Europe/Berlin")
@@ -1576,6 +1585,31 @@ class State:
             return ""
         return max(hits)[:10]
 
+    def recent(self, limit: int = 50) -> list:
+        """Letzte Buchungen beider Quellen (Dokument/Mail), neueste zuerst -
+        Datenbasis der 'Verlauf'-Karte der Einrichtungsseite."""
+        rows = []
+        with self.lock:
+            try:
+                for r in self.conn.execute(
+                    "SELECT booked_at, title, '', amount_cents, category, "
+                    "ebk_transaction_id FROM bookings"):
+                    rows.append(("document",) + tuple(r))
+                for r in self.conn.execute(
+                    "SELECT booked_at, subject, from_addr, amount_cents, "
+                    "category, ebk_transaction_id FROM mail_bookings"):
+                    rows.append(("mail",) + tuple(r))
+            except sqlite3.OperationalError:
+                return []
+        rows.sort(key=lambda r: (r[1] or ""), reverse=True)
+        out = []
+        for source, booked_at, title, sender, cents, category, ebk_id in rows[:max(1, limit)]:
+            out.append({"source": source, "time": (booked_at or "")[:16],
+                        "title": title or "", "sender": sender or "",
+                        "amount_cents": cents or 0,
+                        "category": category or "", "ebk_id": ebk_id or ""})
+        return out
+
     def stats(self) -> dict:
         """Aggregierte Kennzahlen fuer die Einrichtungsseite."""
         out = {"bookings": 0, "mail_bookings": 0, "total_cents": 0, "last": ""}
@@ -1798,6 +1832,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         if self.path != "/webhook/paperless":
             self._send(404, {"error": "not found"})
+            return
+        if not self.cfg.paperless_enabled:
+            self._send(400, {"status": "error",
+                             "error": "Paperless-ngx is disabled on this "
+                                      "bridge (PAPERLESS_ENABLED=false) - "
+                                      "the webhook stays inactive."})
             return
         expected = self.cfg.webhook_token.encode("utf-8")
         received = (self.headers.get("X-Webhook-Token") or "").encode("utf-8")
@@ -2226,22 +2266,40 @@ def mail_run_once(cfg: Config, state: State, ebk, mark_seen: bool = True,
 
 def mail_loop(cfg: Config, state: State, ebk) -> None:
     """Endlosschleife des Mail-Imports; Konfiguration wird je Runde
-    neu gelesen (.env/setup.ini), der Dienst startet einmalig sofort."""
-    time.sleep(10)
+    neu gelesen (.env/setup.ini), der Dienst startet einmalig sofort.
+    Die gesamte Runde - inklusive der Ruhephasen - liegt im
+    try/except: ein einzelner Fehler (z.B. ein Absturz wie frueher bei
+    time.sleep) darf den Thread nie still_toeten, ohne dass er im
+    Protokoll landet und eine Fehler-Mail (notify_to) ausloest."""
     while True:
-        mc = MailImportConfig()
-        if mc.enabled and mc.ready:
+        try:
+            time.sleep(10)
+            mc = MailImportConfig()
+            if mc.enabled and mc.ready:
+                try:
+                    r = mail_run_once(cfg, state, ebk, mark_seen=True)
+                    if r.get("error"):
+                        LOG.warning("Mail-Import fehlgeschlagen: %s", r["error"])
+                    else:
+                        LOG.info("Mail-Import: %d Mail(s) geprueft, %d gebucht.",
+                                 r.get("checked", 0), r.get("booked", 0))
+                except Exception as exc:
+                    LOG.warning("Mail-Import fehlgeschlagen: %s", exc)
+                    notify_error(state, "mail poll", str(exc))
+            time.sleep(mc.interval if mc.ready else 300)
+        except Exception as exc:
+            # Unerwarteter Fehler im Thread selbst (nicht in einer einzelnen
+            # Mail-Verarbeitung): protokollieren, Fehler-Mail senden und
+            # mit verlaengerter Pause weiterlaufen statt sterben.
+            LOG.exception("Mail-Import-Thread: unerwarteter Fehler: %s", exc)
             try:
-                r = mail_run_once(cfg, state, ebk, mark_seen=True)
-                if r.get("error"):
-                    LOG.warning("Mail-Import fehlgeschlagen: %s", r["error"])
-                else:
-                    LOG.info("Mail-Import: %d Mail(s) geprueft, %d gebucht.",
-                             r.get("checked", 0), r.get("booked", 0))
-            except Exception as exc:
-                LOG.warning("Mail-Import fehlgeschlagen: %s", exc)
-                notify_error(state, "mail poll", str(exc))
-        time.sleep(mc.interval if mc.ready else 300)
+                notify_error(state, "mail thread", str(exc))
+            except Exception:
+                pass
+            try:
+                time.sleep(120)
+            except Exception:
+                return
 
 
 def serve(cfg: Config) -> None:
@@ -2256,7 +2314,7 @@ def serve(cfg: Config) -> None:
     LOG.info("Brueckendienst laeuft auf %s:%d (Dry-Run: %s).",
              cfg.host, cfg.port, cfg.dry_run)
     LOG.info("Paperless: %s | ezBookkeeping: %s | Zeitzone: %s",
-             cfg.paperless_url, cfg.ebk_url, cfg.ebk_timezone)
+             cfg.paperless_url or "(deaktiviert)", cfg.ebk_url, cfg.ebk_timezone)
     mc = MailImportConfig()
     if mc.enabled:
         if mc.ready:
@@ -2472,6 +2530,17 @@ def selftest() -> int:
         st.counter_inc("errors")
         st.counter_inc("errors", 2)
         check("Counter: 3 nach Inkrementen", st.counter_get("errors"), 3)
+        st.record(4711, "100", "Stromrechnung", 2500, "Strom")
+        rec = st.recent()
+        check("Verlauf: 2 Eintraege (Mail + Dokument)", len(rec), 2)
+        check("Verlauf: beide Quellen",
+              sorted(r["source"] for r in rec), ["document", "mail"])
+        check("Verlauf: Dokument-Eintrag",
+              (r for r in rec if r["source"] == "document").__next__()["amount_cents"], 2500)
+        check("Verlauf: Absender bei Mail-Eintrag",
+              (r for r in rec if r["source"] == "mail").__next__()["sender"],
+              "rechnung@stadtwerke-musterstadt.de")
+        check("Verlauf: Limit greift", len(st.recent(1)), 1)
         st.conn.close()
 
     if failures:
@@ -2545,6 +2614,8 @@ Endpoints (JSON, session cookie unless noted):
   POST /api/login          e-mail + password -> session cookie
   POST /api/logout         invalidate the session
   GET  /api/state          configured? bridge running? token expiry?
+  GET  /api/stats          booking counters/sums from state.db
+  GET  /api/history        last bookings made by PaperLedger (state.db)
   POST /api/scan           optional /24 network scan for both services
   POST /api/check/paperless
   POST /api/correspondents  correspondents from Paperless (for the
@@ -4025,6 +4096,21 @@ def do_stats():
             "max_booking_eur": (env_read("MAX_BOOKING_EUR") or "0").strip() or "0"}
 
 
+def do_history(limit=50):
+    """Verlauf: die letzten eigenen Buchungen (Dokumente + Mails) aus der
+    state.db - ausschliesslich PaperLedger-Vorgaenge, keine Daten aus
+    Paperless-ngx oder ezBookkeeping."""
+    items = []
+    try:
+        import paperledger as pl
+        st = pl.State(os.path.join(APP_DIR, env_read("STATE_DB") or "state.db"))
+        items = st.recent(max(1, min(int(limit), 200)))
+        st.conn.close()
+    except Exception as exc:
+        LOG("History: state.db not readable (%s)" % exc)
+    return {"items": items}
+
+
 def app_version():
     """Version from the VERSION file next to this script (written by the
     installer and refreshed by the update command); '0.0.0' if missing."""
@@ -4247,7 +4333,8 @@ def env_write(cfg):
         "WEBHOOK_TOKEN=%s" % cfg["webhook_token"],
         "STATE_DB=state.db",
         "",
-        "# --- Paperless-ngx ---",
+        "# --- Paperless-ngx (optional) ---",
+        "PAPERLESS_ENABLED=%s" % ("true" if cfg.get("use_paperless", True) else "false"),
         "PAPERLESS_URL=%s" % cfg["paperless_url"],
         "PAPERLESS_TOKEN=%s" % cfg["paperless_token"],
         "",
@@ -4271,10 +4358,51 @@ def env_write(cfg):
         "",
         "# --- updates ---",
         "UPDATE_CHANNEL=%s" % (cfg.get("update_channel") or "main"),
+        "AUTO_UPDATE=%s" % ("true" if cfg.get("auto_update") else "false"),
+        "AUTO_UPDATE_FREQ=%s" % (cfg.get("auto_update_freq") or "daily"),
+        "AUTO_UPDATE_TIME=%s" % (cfg.get("auto_update_time") or "04:30"),
+        "AUTO_UPDATE_NIGHTLY=%s" % ("true" if cfg.get("auto_update_nightly") else "false"),
     ]
     with open(ENV_PATH, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
     os.chmod(ENV_PATH, 0o600)
+
+
+def autoupdate_oncalendar(freq, hhmm):
+    """OnCalendar-Ausdruck des Auto-Update-Timers fuer die eingestellte
+    Frequenz/Uhrzeit (daily / weekly = montags / monthly = jeweils am 1.)."""
+    if freq == "weekly":
+        return "Mon *-*-* %s:00" % hhmm
+    if freq == "monthly":
+        return "*-*-01 %s:00" % hhmm
+    return "*-*-* %s:00" % hhmm
+
+
+def ensure_autoupdate_timer(freq, hhmm):
+    """Schreibt den systemd-Timer des Auto-Updates mit der gewuenschten
+    Frequenz/Uhrzeit neu und laedt ihn (daemon-reload + restart). Der
+    Guard im update-Befehl entscheidet anhand der .env, ob der Lauf
+    wirklich aktualisiert."""
+    timer_path = "/etc/systemd/system/paperledger-autoupdate.timer"
+    unit = ("[Unit]\n"
+            "Description=Paperledger - automatic update check\n\n"
+            "[Timer]\n"
+            "OnCalendar=%s\n"
+            "Persistent=true\n\n"
+            "[Install]\n"
+            "WantedBy=timers.target\n") % autoupdate_oncalendar(freq, hhmm)
+    try:
+        with open(timer_path, "w", encoding="utf-8") as fh:
+            fh.write(unit)
+    except OSError as exc:
+        LOG("Auto-update timer could not be written: %s" % exc)
+        return False
+    systemctl("daemon-reload")
+    if not systemctl("is-enabled", "paperledger-autoupdate.timer"):
+        systemctl("enable", "--now", "paperledger-autoupdate.timer")
+    else:
+        systemctl("restart", "paperledger-autoupdate.timer")
+    return True
 
 
 def systemctl(*args):
@@ -4544,8 +4672,25 @@ def do_save(cfg):
                             ("account_id", "EBK_ACCOUNT_ID")):
             if not cfg.get(key):
                 cfg[key] = env_read(envkey) or ""
-    required = ["paperless_url", "paperless_token", "ebk_url", "ebk_token",
-               "account_id", "webhook_token"]
+    # Paperless ist optional: ohne Paperless laeuft die Bruecke als
+    # reiner Mail-Import (der Webhook bleibt dann inaktiv).
+    use_pp = bool(cfg.get("use_paperless", True))
+    cfg["use_paperless"] = use_pp
+    if not use_pp:
+        if os.path.exists(ENV_PATH):
+            cfg["paperless_url"] = env_read("PAPERLESS_URL") or ""
+            cfg["paperless_token"] = env_read("PAPERLESS_TOKEN") or ""
+        else:
+            cfg.setdefault("paperless_url", "")
+            cfg.setdefault("paperless_token", "")
+        # Ohne Paperless ist kein Webhook-Token noetig - bei der
+        # Ersteinrichtung wird eines generiert, damit die .env komplett ist.
+        if not cfg.get("webhook_token") and not os.path.exists(ENV_PATH):
+            import secrets
+            cfg["webhook_token"] = secrets.token_hex(32)
+    required = ["ebk_url", "ebk_token", "account_id", "webhook_token"]
+    if use_pp:
+        required = ["paperless_url", "paperless_token"] + required
     for key in required:
         if not cfg.get(key):
             return {"ok": False, "error": "Missing value: %s" % key}
@@ -4557,21 +4702,23 @@ def do_save(cfg):
         float(str(cfg.get("max_booking_eur") or "0").strip().replace(",", "."))
     except ValueError:
         return {"ok": False, "error": "max_booking_eur must be a number (0 = off)"}
-    if not cfg["paperless_url"].startswith("http"):
+    if use_pp and cfg["paperless_url"] and not cfg["paperless_url"].startswith("http"):
         cfg["paperless_url"] = "http://" + cfg["paperless_url"]
     if not cfg["ebk_url"].startswith("http"):
         cfg["ebk_url"] = "https://" + cfg["ebk_url"]
-    cfg["paperless_url"] = cfg["paperless_url"].rstrip("/")
+    if use_pp:
+        cfg["paperless_url"] = cfg["paperless_url"].rstrip("/")
     cfg["ebk_url"] = cfg["ebk_url"].rstrip("/")
     # TLS wie beim Verbindungstest: Adressen, die das Zertifikat nicht
     # abdeckt (z.B. IP statt Hostname), auf den Zertifikatsnamen umschreiben
     # (inkl. /etc/hosts-Eintrag und CA-Bundle), damit der Dienst nie eine
     # URL bekommt, deren TLS-Pruefung fehlschlaegt.
     notes = []
-    fixed_url, more = resolve_tls(cfg["paperless_url"])
-    if more:
-        notes.extend(more)
-    cfg["paperless_url"] = fixed_url
+    if use_pp:
+        fixed_url, more = resolve_tls(cfg["paperless_url"])
+        if more:
+            notes.extend(more)
+        cfg["paperless_url"] = fixed_url
     fixed_url, more = resolve_tls(cfg["ebk_url"])
     if more:
         notes.extend(more)
@@ -4585,6 +4732,14 @@ def do_save(cfg):
     cfg.setdefault("dry_run", True)
     cfg.setdefault("amount_strict", True)
     cfg.setdefault("update_channel", "main")
+    # Auto-Update-Einstellungen bleiben beim Speichern der Dienste-
+    # Konfiguration unveraendert (aktuellen .env-Stand uebernehmen;
+    # geaendert werden sie ueber /api/autoupdate).
+    cfg.setdefault("auto_update", (env_read("AUTO_UPDATE") or "false").lower() == "true")
+    cfg.setdefault("auto_update_freq", env_read("AUTO_UPDATE_FREQ") or "daily")
+    cfg.setdefault("auto_update_time", env_read("AUTO_UPDATE_TIME") or "04:30")
+    cfg.setdefault("auto_update_nightly",
+                   (env_read("AUTO_UPDATE_NIGHTLY") or "false").lower() == "true")
     env_write(cfg)
     if os.path.exists(BUNDLE_PATH):
         override_dir = "/etc/systemd/system/%s.service.d" % BRIDGE_SERVICE
@@ -4607,6 +4762,7 @@ def do_save(cfg):
     return {"ok": True, "service_started": started, "healthz": healthz,
             "webhook_url": "http://%s:%d/webhook/paperless" % (container_ip(), BRIDGE_PORT),
             "dry_run": cfg["dry_run"], "notes": notes,
+            "use_paperless": use_pp,
             "paperless_url": cfg["paperless_url"], "ebk_url": cfg["ebk_url"]}
 
 
@@ -4619,12 +4775,17 @@ def do_test(keep):
     def_cat = env_read("EBK_DEFAULT_CATEGORY")
     tz = env_read("EBK_TIMEZONE") or "Europe/Berlin"
     result = {}
-    st, body = call_api("GET", pp_url + "/api/documents/?page_size=1",
-                        {"Authorization": "Token " + pp_tok})
-    result["paperless_read"] = (st == 200)
-    if st != 200:
-        result["error"] = "Paperless read failed (HTTP %s)" % st
-        return result
+    pp_enabled = (env_read("PAPERLESS_ENABLED") or "true").strip().lower() \
+        not in ("0", "false", "no", "off")
+    if pp_enabled:
+        st, body = call_api("GET", pp_url + "/api/documents/?page_size=1",
+                            {"Authorization": "Token " + (pp_tok or "")})
+        result["paperless_read"] = (st == 200)
+        if st != 200:
+            result["error"] = "Paperless read failed (HTTP %s)" % st
+            return result
+    else:
+        result["paperless_read"] = None
     auth = {"Authorization": "Bearer " + ebk_tok, "X-Timezone-Name": tz}
     cat_id = None
     st, body = call_api("GET", ebk_url + "/api/v1/transaction/categories/list.json", auth)
@@ -4855,6 +5016,8 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     <div><button class="sec" id="navAccounts"></button></div>
     <div><button class="sec" id="navMail"></button></div>
     <div><button class="sec" id="navMailImport"></button></div>
+    <div><button class="sec" id="navPaperless"></button></div>
+    <div><button class="sec" id="navEbk"></button></div>
     <div><button class="sec" id="navUpdates"></button></div>
   </div>
   <div id="pageGeneral">
@@ -4875,6 +5038,14 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
   <div class="hint" id="chanHint"></div>
   <div class="check"><input type="checkbox" id="autoUpd"><label style="margin:0" for="autoUpd" id="autoUpdLbl"></label></div>
   <div class="hint" id="autoUpdHint"></div>
+  <div class="row">
+    <div><label id="auFreqLbl"></label>
+      <select id="auFreq"><option value="daily" id="auFreqDaily"></option><option value="weekly" id="auFreqWeekly"></option><option value="monthly" id="auFreqMonthly"></option></select></div>
+    <div><label id="auTimeLbl"></label><input type="text" id="auTime" style="max-width:110px" placeholder="04:30"></div>
+  </div>
+  <div class="check"><input type="checkbox" id="auNightly"><label style="margin:0" for="auNightly" id="auNightlyLbl"></label></div>
+  <div class="hint" id="auNightlyHint"></div>
+  <div class="status" id="auStatus"></div>
   <div class="updrow">
     <div class="updbtns">
       <button class="sec" id="verBtn"></button>
@@ -4952,6 +5123,8 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     <div class="status" id="miStatus"></div>
     <div id="miResults" class="status"></div>
   </div>
+  <div class="hidden" id="pagePaperless"><div id="ppPageBody"></div></div>
+  <div class="hidden" id="pageEbk"><div id="ebkPageBody"></div></div>
   <div class="hidden" id="pageAccounts">
     <h3 id="lblAcctSelf"></h3>
     <div class="row">
@@ -4967,9 +5140,9 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     <hr>
     <h3 id="lbl2fa"></h3>
     <div class="hint" id="totpState"></div>
-    <div class="row" style="margin-top:10px">
-      <div><button class="sec" id="totpOn"></button></div>
-      <div><button class="sec hidden" id="totpOff"></button></div>
+    <div style="margin-top:10px;display:flex;gap:8px;justify-content:flex-start;flex-wrap:wrap">
+      <button class="sec" id="totpOn"></button>
+      <button class="sec hidden" id="totpOff"></button>
     </div>
     <div class="hidden" id="totpBox">
       <div class="hint" id="totpHint"></div>
@@ -5044,8 +5217,17 @@ de: {
   chan_main: "Main (stabile Versionen)",
   chan_nightly: "Nightly (Test-Versionen)",
   chan_hint: "Bestimmt, aus welchem Branch der Befehl 'update' im Container die neue Version l\u00e4dt.",
-  au_lbl: "Auto-Update aktivieren (nur Main-Kanal)",
-  au_hint: "Installiert täglich um 04:30 Uhr automatisch neue Main-Versionen im Container (systemd-Timer, mit Backup + Rollback wie ein normales Update). Auf dem Nightly-Kanal passiert nichts; der Timer prüft Kanal und Schalter selbst.",
+  au_lbl: "Auto-Update aktivieren",
+  au_hint: "Installiert automatisch neue Versionen im Container (systemd-Timer, mit Backup + Rollback wie ein normales Update). H\\u00e4ufigkeit und Uhrzeit stellst du unten ein; der Timer pr\\u00fcft Kanal und Schalter selbst.",
+  au_freq: "H\\u00e4ufigkeit",
+  au_daily: "T\\u00e4glich",
+  au_weekly: "W\\u00f6chentlich (montags)",
+  au_monthly: "Monatlich (jeweils am 1.)",
+  au_time: "Uhrzeit (HH:MM)",
+  au_nightly_lbl: "Auto-Updates auch im Nightly-Kanal",
+  au_nightly_hint: "Achtung: Nightly-Builds sind weniger getestet. Mit diesem Schalter installiert der Timer automatisch neue Nightly-Versionen - pr\\u00fcfe danach deine Buchungen (Tag 'Paperless'). Ohne den Schalter passiert auf dem Nightly-Kanal nichts.",
+  au_saved: "Gespeichert - der systemd-Timer wurde angepasst.",
+  au_timer_fail: "Hinweis: der Timer konnte im Container nicht neu geschrieben werden - beim n\\u00e4chsten 'update'-Lauf wird er nachinstalliert.",
   ver_label: "Version",
   ver_check: "Nach Updates suchen",
   ver_latest: "Letzte \u00c4nderungen",
@@ -5085,6 +5267,25 @@ de: {
   create_btn: "Konto anlegen",
   logout: "Abmelden",
   steps: ["Dienste", "Buchung", "Speichern", "Test &amp; Arbeitsablauf"],
+  use_title: "Welche Dienste soll PaperLedger nutzen?",
+  use_pp_lbl: "Paperless-ngx einrichten (Dokumente &#8594; Buchungen \\u00fcber den Webhook)",
+  use_mi_lbl: "Mail-Import einrichten (Rechnungen aus dem Postfach buchen)",
+  use_ebk_note: "ezBookkeeping wird immer ben\\u00f6tigt - dort landen die Buchungen.",
+  use_mi_note: "Mail-Konto und Import-Regeln richtest du nach dem Speichern ein: Einstellungen &#8594; Mail (Postfach) und Einstellungen &#8594; Mail-Import (Regeln).",
+  nav_pp: "Paperless-ngx",
+  nav_ebk: "ezBookkeeping",
+  op_test: "Testfunktionen",
+  stats_title: "Statistik",
+  hist_title: "Verlauf",
+  hist_btn: "Verlauf anzeigen",
+  hist_refresh: "Aktualisieren",
+  hist_none: "Noch keine Buchungen \\u00fcber PaperLedger.",
+  hist_cols: ["Zeit", "Quelle", "Betreff / Absender", "Betrag", "Kategorie"],
+  hist_doc: "Dokument",
+  hist_mail: "Mail",
+  pp_off: "Paperless-ngx ist deaktiviert - der Webhook bleibt inaktiv.",
+  sv_save: "Speichern &amp; Dienst neu starten",
+  ctest_btn_mail: "Verbindungstest ausf\\u00fchren (0,01-EUR-Testbuchung in ezBookkeeping)",
   scan_btn: "Netzwerk durchsuchen (optional)",
   scanning: "Durchsuche das lokale /24-Netzwerk ...",
   scan_pick: "Ergebnis anklicken zum \u00dcbernehmen:",
@@ -5297,8 +5498,17 @@ en: {
   chan_main: "Main (stable releases)",
   chan_nightly: "Nightly (test builds)",
   chan_hint: "Chooses the branch the in-container 'update' command pulls new versions from.",
-  au_lbl: "Enable auto-update (main channel only)",
-  au_hint: "Automatically installs new main releases in the container daily at 04:30 (systemd timer, with backup + rollback like a normal update). On the nightly channel nothing happens; the timer checks channel and switch itself.",
+  au_lbl: "Enable auto-update",
+  au_hint: "Automatically installs new versions in the container (systemd timer, with backup + rollback like a normal update). Frequency and time are configured below; the timer checks channel and switches itself.",
+  au_freq: "Frequency",
+  au_daily: "Daily",
+  au_weekly: "Weekly (Mondays)",
+  au_monthly: "Monthly (on the 1st)",
+  au_time: "Time (HH:MM)",
+  au_nightly_lbl: "Auto-updates on the nightly channel too",
+  au_nightly_hint: "Warning: nightly builds are less tested. With this switch the timer installs new nightly versions automatically - review your bookings afterwards (tag 'Paperless'). Without the switch nothing happens on the nightly channel.",
+  au_saved: "Saved - the systemd timer was adjusted.",
+  au_timer_fail: "Note: the timer could not be rewritten in the container - the next 'update' run installs it.",
   ver_label: "Version",
   ver_check: "Check for updates",
   ver_latest: "Latest changes",
@@ -5338,6 +5548,25 @@ en: {
   create_btn: "Create account",
   logout: "Log out",
   steps: ["Services", "Booking", "Save", "Test &amp; workflow"],
+  use_title: "Which services should PaperLedger use?",
+  use_pp_lbl: "Set up Paperless-ngx (documents &#8594; bookings via the webhook)",
+  use_mi_lbl: "Set up mail import (book invoices from the mailbox)",
+  use_ebk_note: "ezBookkeeping is always required - that is where the bookings go.",
+  use_mi_note: "Mail account and import rules are configured after saving: Settings &#8594; Mail (mailbox) and Settings &#8594; Mail-Import (rules).",
+  nav_pp: "Paperless-ngx",
+  nav_ebk: "ezBookkeeping",
+  op_test: "Test functions",
+  stats_title: "Statistics",
+  hist_title: "History",
+  hist_btn: "Show history",
+  hist_refresh: "Refresh",
+  hist_none: "No bookings via PaperLedger yet.",
+  hist_cols: ["Time", "Source", "Subject / sender", "Amount", "Category"],
+  hist_doc: "Document",
+  hist_mail: "Mail",
+  pp_off: "Paperless-ngx is disabled - the webhook stays inactive.",
+  sv_save: "Save &amp; restart the service",
+  ctest_btn_mail: "Run connection test (0.01 EUR test booking in ezBookkeeping)",
   scan_btn: "Scan network (optional)",
   scanning: "Scanning the local /24 network ...",
   scan_pick: "Click a result to use it:",
@@ -5583,6 +5812,13 @@ function applyI18n(){
   document.getElementById("chanHint").textContent = t("chan_hint");
   document.getElementById("autoUpdLbl").textContent = t("au_lbl");
   document.getElementById("autoUpdHint").textContent = t("au_hint");
+  document.getElementById("auFreqLbl").textContent = t("au_freq");
+  document.getElementById("auFreqDaily").textContent = t("au_daily");
+  document.getElementById("auFreqWeekly").textContent = t("au_weekly");
+  document.getElementById("auFreqMonthly").textContent = t("au_monthly");
+  document.getElementById("auTimeLbl").textContent = t("au_time");
+  document.getElementById("auNightlyLbl").textContent = t("au_nightly_lbl");
+  document.getElementById("auNightlyHint").textContent = t("au_nightly_hint");
   document.getElementById("lblVer").textContent = t("ver_label");
   document.getElementById("verBtn").textContent = t("ver_check");
   document.getElementById("mainBtn").textContent = t("main_btn");
@@ -5641,6 +5877,8 @@ function applyI18n(){
   document.getElementById("mailSave").textContent = t("mail_save");
   document.getElementById("mailTest").textContent = t("mail_test");
   document.getElementById("navMailImport").textContent = t("mi_nav");
+  document.getElementById("navPaperless").textContent = t("nav_pp");
+  document.getElementById("navEbk").textContent = t("nav_ebk");
   document.getElementById("miHint").innerHTML = t("mi_hint");
   document.getElementById("miEnabledLbl").textContent = t("mi_enabled");
   document.getElementById("miIntervalLbl").textContent = t("mi_interval");
@@ -5992,8 +6230,13 @@ async function saveSelf(){
   } finally { b.disabled = false; }
 }
 function updNavVis(){
+  // Dienste-Reiter erst nach der Ersteinrichtung anbieten (vorher liegt
+  // die Konfiguration im Assistenten auf der Hauptseite)
+  const hideSv = !perm("services") || !((data.state || {}).configured);
   document.getElementById("navMail").classList.toggle("hidden", !perm("mail"));
   document.getElementById("navMailImport").classList.toggle("hidden", !perm("mailimport"));
+  document.getElementById("navPaperless").classList.toggle("hidden", hideSv);
+  document.getElementById("navEbk").classList.toggle("hidden", hideSv);
   document.getElementById("navUpdates").classList.toggle("hidden", !perm("updates"));
 }
 
@@ -6002,11 +6245,15 @@ function showSetPage(p){
   document.getElementById("pageUpdates").classList.toggle("hidden", p !== "updates");
   document.getElementById("pageMail").classList.toggle("hidden", p !== "mail");
   document.getElementById("pageMailImport").classList.toggle("hidden", p !== "mailimport");
+  document.getElementById("pagePaperless").classList.toggle("hidden", p !== "paperless");
+  document.getElementById("pageEbk").classList.toggle("hidden", p !== "ebk");
   document.getElementById("pageAccounts").classList.toggle("hidden", p !== "accounts");
   document.getElementById("navGeneral").classList.toggle("on", p === "general");
   document.getElementById("navUpdates").classList.toggle("on", p === "updates");
   document.getElementById("navMail").classList.toggle("on", p === "mail");
   document.getElementById("navMailImport").classList.toggle("on", p === "mailimport");
+  document.getElementById("navPaperless").classList.toggle("on", p === "paperless");
+  document.getElementById("navEbk").classList.toggle("on", p === "ebk");
   document.getElementById("navAccounts").classList.toggle("on", p === "accounts");
   if (p === "mail" && data.logged) loadMail(false);
   if (p === "mailimport") loadMailImport();
@@ -6025,10 +6272,13 @@ document.getElementById("settingsBtn").onclick = function(){
 document.getElementById("setBack").onclick = function(){
   document.getElementById("settingsCard").classList.add("hidden");
 };
+document.getElementById("logoutBtn").onclick = logout;
 document.getElementById("navGeneral").onclick = () => showSetPage("general");
 document.getElementById("navUpdates").onclick = () => showSetPage("updates");
 document.getElementById("navMail").onclick = () => showSetPage("mail");
 document.getElementById("navMailImport").onclick = () => showSetPage("mailimport");
+document.getElementById("navPaperless").onclick = () => showSetPage("paperless");
+document.getElementById("navEbk").onclick = () => showSetPage("ebk");
 document.getElementById("navAccounts").onclick = () => showSetPage("accounts");
 document.getElementById("selfSave").onclick = saveSelf;
 document.getElementById("acctCreate").onclick = createAccount;
@@ -6052,10 +6302,33 @@ document.getElementById("warnDays").onchange = function(){
   if (!isNaN(v)) localStorage.setItem("pl_warn_days", String(v));
   renderExpiry();
 };
-document.getElementById("autoUpd").onclick = async function(){
-  const r = await api("/api/autoupdate", {enabled: this.checked});
-  if (!r.error) this.checked = !!r.enabled;
-};
+async function auSave(){
+  const st = document.getElementById("auStatus");
+  if (st){ st.className = "status"; st.textContent = t("saving"); }
+  try {
+    const r = await api("/api/autoupdate", {
+      enabled: document.getElementById("autoUpd").checked,
+      freq: document.getElementById("auFreq").value,
+      time: document.getElementById("auTime").value.trim(),
+      nightly: document.getElementById("auNightly").checked});
+    if (r.error){
+      if (st){ st.className = "status err"; st.textContent = r.error; }
+      return;
+    }
+    document.getElementById("autoUpd").checked = !!r.enabled;
+    document.getElementById("auFreq").value = r.freq || "daily";
+    document.getElementById("auTime").value = r.time || "04:30";
+    document.getElementById("auNightly").checked = !!r.nightly;
+    if (st){
+      st.className = "status " + (r.timer_ok === false ? "warn" : "ok");
+      st.textContent = t("au_saved") + (r.timer_ok === false ? " " + t("au_timer_fail") : "");
+    }
+  } catch (e) { if (st){ st.className = "status err"; st.textContent = String(e); } }
+}
+document.getElementById("autoUpd").onclick = auSave;
+document.getElementById("auFreq").onchange = auSave;
+document.getElementById("auTime").onchange = auSave;
+document.getElementById("auNightly").onclick = auSave;
 document.getElementById("selChan").onchange = async function(){
   // Kanal sofort im Container speichern (nur wenn schon konfiguriert,
   // sonst uebernimmt ihn die normale Speicherung mit der Konfiguration)
@@ -6350,54 +6623,77 @@ function stepNav(n){
 
 function perm(p){ return ((data.state || {}).perms || {})[p] !== false; }
 
-function render(){
-  const bw = backupWarn; backupWarn = "";   // einmalig anzeigen
-  const svc =
-  '<div class="card">' + (bw ? '<div class="status warn">' + esc(bw) + '</div>' : '') +
-  '<h2>1 &#183; ' + t("steps")[0] + '</h2>' +
-   '<button class="sec" id="scan">' + t("scan_btn") + '</button>' +
-   '<div id="scanout" class="status"></div><hr>' +
-   '<h3>' + t("pp") + '</h3>' +
+function usePpNow(){
+  const el = document.getElementById("usePp") || document.getElementById("usePpCfg");
+  if (el) return el.checked;
+  const c = (data.state || {}).config || {};
+  return c.use_paperless !== false;
+}
+
+function ppEnabled(){
+  const st = data.state || {};
+  if (typeof st.paperless_enabled !== "undefined") return !!st.paperless_enabled;
+  return ((st.config || {}).use_paperless !== false);
+}
+
+function svcSelectCard(){
+  return '<div class="card"><h2>' + t("use_title") + '</h2>' +
+   '<div class="check"><input type="checkbox" id="usePp"' + (data.usePp !== false ? " checked" : "") + '><label style="margin:0" for="usePp">' + t("use_pp_lbl") + '</label></div>' +
+   '<div class="check"><input type="checkbox" id="useMi"' + (data.useMi ? " checked" : "") + '><label style="margin:0" for="useMi">' + t("use_mi_lbl") + '</label></div>' +
+   '<div class="hint">' + t("use_ebk_note") + '</div>' +
+   '<div class="hint' + (data.useMi ? "" : " hidden") + '" id="useMiNote">' + t("use_mi_note") + '</div>' +
+   '</div>';
+}
+
+function ppSectionHtml(){
+  return '<h3>' + t("pp") + '</h3>' +
    '<div class="row"><div><label>' + t("url") + '</label><input type="text" id="ppUrl" placeholder="http://192.168.1.10:8000 or http://paperless.example.com"></div>' +
    '<div><label>' + t("api_token") + '</label><input type="password" id="ppTok"></div></div>' +
    '<div class="hint">' + t("pp_tok_hint") + '</div>' +
-   '<button id="ppTest">' + t("test_conn") + '</button><div id="ppStatus" class="status"></div><hr>' +
-   '<h3>' + t("ebk") + '</h3>' +
+   '<button id="ppTest">' + t("test_conn") + '</button><div id="ppStatus" class="status"></div>';
+}
+
+function ebkSectionHtml(){
+  return '<h3>' + t("ebk") + '</h3>' +
    '<div class="row"><div><label>' + t("url") + '</label><input type="text" id="ebkUrl" placeholder="https://192.168.1.20 or https://ezbookkeeping.example.com"></div>' +
    '<div><label>' + t("api_token") + '</label><input type="password" id="ebkTok"></div></div>' +
    '<div class="row"><div><label>' + t("tok_until") + '</label><input type="number" id="tokExp" min="1" max="365" step="1" placeholder="30"></div></div>' +
    '<div class="hint">' + t("ebk_tok_hint") + '</div>' +
    '<button id="ebkTest">' + t("test_conn") + '</button><div id="ebkStatus" class="status"></div>' +
-   '<div id="expState" class="status"></div>' +
-  '</div>' +
-  '<div class="card"><h2>2 &#183; ' + t("steps")[1] + '</h2>' +
-   '<div class="row"><div><label>' + t("acc_lbl") + '</label><select id="acc"></select></div>' +
-   '<div><label>' + t("defcat_lbl") + '</label><select id="defcat"></select></div></div>' +
-   '<div class="hint">' + t("cat_hint") + '</div>' +
-   '<label>' + t("cat_lbl") + '</label>' +
+   '<div id="expState" class="status"></div>';
+}
+
+function catSectionHtml(){
+  return '<label>' + t("cat_lbl") + '</label>' +
    '<button class="sec" id="catLoad">' + t("cat_load") + '</button>' +
    '<div id="catRows" class="status"></div>' +
-   '<div class="hint">' + t("cat_hint2") + '</div>' +
-   '<div class="row"><div><label>' + t("tag_lbl") + '</label><input type="text" id="tag" value="Paperless"></div>' +
-   '<div><label>' + t("reqtype_lbl") + '</label><input type="text" id="reqtype" placeholder="Rechnung"></div>' +
-   '<div><label>' + t("tz_lbl") + '</label><input type="text" id="tz" value="Europe/Berlin"></div></div>' +
-   '<div class="row"><div><label>' + t("wtok_lbl") + '</label><input type="text" id="wtok"></div>' +
+   '<div class="hint">' + t("cat_hint2") + '</div>';
+}
+
+function docFieldsHtml(){
+  return '<div class="row"><div><label>' + t("tag_lbl") + '</label><input type="text" id="tag" value="Paperless"></div>' +
+   '<div><label>' + t("reqtype_lbl") + '</label><input type="text" id="reqtype" placeholder="Rechnung"></div></div>';
+}
+
+function wtokHtml(){
+  return '<div class="row"><div><label>' + t("wtok_lbl") + '</label><input type="text" id="wtok"></div></div>' +
+   '<button class="sec" id="wgen">' + t("wgen") + '</button>';
+}
+
+function maxHtml(){
+  return '<div class="row"><div><label>' + t("max_lbl") + '</label><input type="text" id="maxEur" placeholder="0"></div></div>' +
+   '<div class="hint">' + t("max_hint") + '</div>';
+}
+
+function wtokMaxHtml(){
+  return '<div class="row"><div><label>' + t("wtok_lbl") + '</label><input type="text" id="wtok"></div>' +
    '<div><label>' + t("max_lbl") + '</label><input type="text" id="maxEur" placeholder="0"></div></div>' +
    '<div class="hint">' + t("max_hint") + '</div>' +
-   '<button class="sec" id="wgen">' + t("wgen") + '</button>' +
-   '<div class="check"><input type="checkbox" id="dry" checked><label style="margin:0" for="dry">' + t("dry_lbl") + '</label></div>' +
-   '<div class="check"><input type="checkbox" id="strict" checked><label style="margin:0" for="strict">' + t("strict_lbl") + '</label></div>' +
-  '</div>' +
-  '<div class="card"><h2>3 &#183; ' + t("steps")[2] + '</h2>' +
-   '<div id="sum" class="mono"></div>' +
-   '<button id="save">' + t("save_btn") + '</button>' +
-   '<div id="saveStatus" class="status"></div>' +
-  '</div>' +
-  '<div class="card hidden" id="wf"><h2>4 &#183; ' + t("steps")[3] + '</h2>' +
-   '<div class="check"><input type="checkbox" id="delTest" checked><label style="margin:0" for="delTest">' + t("del_test_lbl") + '</label></div>' +
-   '<button id="ctest">' + t("ctest_btn") + '</button>' +
-   '<div id="testStatus" class="status"></div><hr>' +
-   '<h3>' + t("wf_title") + '</h3>' +
+   '<button class="sec" id="wgen">' + t("wgen") + '</button>';
+}
+
+function wfHtml(){
+  return '<h3>' + t("wf_title") + '</h3>' +
    '<div>' + t("wf_intro") + '</div>' +
    '<ol class="wf">' +
    '<li>' + t("wf_1") + '</li>' +
@@ -6414,63 +6710,191 @@ function render(){
    '</ol>' +
    '<div class="hint"><button class="sec" id="reveal" style="margin:0">' + t("reveal_btn") + '</button> <span id="tokOut" class="mono"></span></div>' +
    '<div class="hint">' + t("wf_manual") +
-   '<div class="mono" id="curl2"></div></div>' +
-   '<hr><button class="sec" id="finish">' + t("finish_btn") + '</button>' +
-   ' <button class="sec" id="logoutBtn">' + t("logout") + '</button>' +
-   '<div class="hint">' + t("finish_msg") + '</div>' +
-  '</div>';
-  const logCard =
-  '<div class="card"><h2>' + t("log_title") + '</h2>' +
-   '<div id="statLine" class="status"></div>' +
-   '<button class="sec" id="logBtn">' + t("log_btn") + '</button>' +
-   ' <button class="sec hidden" id="logRefresh" style="margin-top:10px">' + t("log_refresh") + '</button>' +
-   '<div id="logOut" class="status"></div>' +
-  '</div>';
-  app.innerHTML =
-   (perm("services") ? svc
-    : '<div class="card"><h2>' + t("no_perm_svc") + '</h2>' +
-      '<div class="hint">' + t("no_perm_svc_hint") + '</div>' +
-      '<button class="sec" id="logoutNoSvc">' + t("logout") + '</button></div>') +
-   (perm("log") ? logCard : "") +
-   (perm("services") ? stepNav(3) : "");
+   '<div class="mono" id="curl2"></div></div>';
+}
 
-  if (perm("services")){
-    document.getElementById("scan").onclick = scanNet;
-    document.getElementById("ppTest").onclick = testPp;
-    document.getElementById("ebkTest").onclick = testEbk;
-    document.getElementById("catLoad").onclick = loadCorrespondents;
-    document.getElementById("wgen").onclick = genTok;
-    document.getElementById("save").onclick = save;
-    document.getElementById("ctest").onclick = ctest;
-    document.getElementById("reveal").onclick = reveal;
-    document.getElementById("finish").onclick = finish;
-    document.getElementById("logoutBtn").onclick = logout;
+function testPartHtml(configured){
+  const pp = configured ? ppEnabled() : (data.usePp !== false);
+  return '<div class="check"><input type="checkbox" id="delTest" checked><label style="margin:0" for="delTest">' + t("del_test_lbl") + '</label></div>' +
+   '<button id="ctest">' + t(pp ? "ctest_btn" : "ctest_btn_mail") + '</button>' +
+   '<div id="testStatus" class="status"></div>';
+}
+
+function rerenderWizard(){
+  // Dienstauswahl umschalten: eingegebene Werte ueber den Re-Render retten
+  const keep = {};
+  ["ppUrl","ppTok","ebkUrl","ebkTok","tokExp","tag","reqtype","tz","wtok","maxEur","acc","defcat"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) keep[id] = el.value;
+  });
+  ["dry","strict"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) keep[id] = el.checked;
+  });
+  render();
+  for (const id in keep){
+    const el = document.getElementById(id);
+    if (el){ if (el.type === "checkbox") el.checked = keep[id]; else el.value = keep[id]; }
+  }
+  updateSummary();
+  renderExpiry();
+}
+
+function render(){
+  const bw = backupWarn; backupWarn = "";   // einmalig anzeigen
+  const configured = !!((data.state || {}).configured);
+  const svcPerm = perm("services");
+  const logPerm = perm("log");
+  let html = "";
+  if (svcPerm && !configured){
+    // ----- Ersteinrichtung: Dienstauswahl + Assistent -----
+    const usePp = data.usePp !== false;
+    html += svcSelectCard();
+    html += '<div class="card">' + (bw ? '<div class="status warn">' + esc(bw) + '</div>' : '') +
+     '<h2>1 &#183; ' + t("steps")[0] + '</h2>' +
+     '<button class="sec" id="scan">' + t("scan_btn") + '</button>' +
+     '<div id="scanout" class="status"></div>' +
+     (usePp ? '<hr>' + ppSectionHtml() : '') +
+     '<hr>' + ebkSectionHtml() +
+     (data.useMi ? '<div class="hint">' + t("use_mi_note") + '</div>' : '') +
+     '</div>';
+    html += '<div class="card"><h2>2 &#183; ' + t("steps")[1] + '</h2>' +
+     '<div class="row"><div><label>' + t("acc_lbl") + '</label><select id="acc"></select></div>' +
+     '<div><label>' + t("defcat_lbl") + '</label><select id="defcat"></select></div></div>' +
+     '<div class="hint">' + t("cat_hint") + '</div>' +
+     (usePp ? catSectionHtml() : '') +
+     (usePp ? docFieldsHtml() : '') +
+     '<div class="row"><div><label>' + t("tz_lbl") + '</label><input type="text" id="tz" value="Europe/Berlin"></div></div>' +
+     wtokMaxHtml() +
+     '<div class="check"><input type="checkbox" id="dry" checked><label style="margin:0" for="dry">' + t("dry_lbl") + '</label></div>' +
+     '<div class="check"><input type="checkbox" id="strict" checked><label style="margin:0" for="strict">' + t("strict_lbl") + '</label></div>' +
+     '</div>';
+    html += '<div class="card"><h2>3 &#183; ' + t("steps")[2] + '</h2>' +
+     '<div id="sum" class="mono"></div>' +
+     '<button id="save">' + t("save_btn") + '</button>' +
+     '<div id="saveStatus" class="status"></div>' +
+     '</div>';
+    html += '<div class="card hidden" id="wf"><h2>4 &#183; ' + t("steps")[3] + '</h2>' +
+     testPartHtml(false) +
+     (usePp ? '<hr>' + wfHtml() : '') +
+     '<hr><button class="sec" id="finish">' + t("finish_btn") + '</button>' +
+     ' <button class="sec" id="logoutWf">' + t("logout") + '</button>' +
+     '<div class="hint">' + t("finish_msg") + '</div>' +
+     '</div>';
+  } else if (svcPerm){
+    // ----- Betrieb: Testfunktionen (Konfiguration liegt in den Einstellungen) -----
+    html += '<div class="card">' + (bw ? '<div class="status warn">' + esc(bw) + '</div>' : '') +
+     '<h2>' + t("op_test") + '</h2>' +
+     testPartHtml(true) +
+     (ppEnabled() ? '' : '<div class="hint">' + t("pp_off") + '</div>') +
+     '</div>';
+  } else {
+    html += '<div class="card"><h2>' + t("no_perm_svc") + '</h2>' +
+     '<div class="hint">' + t("no_perm_svc_hint") + '</div>' +
+     '<button class="sec" id="logoutNoSvc">' + t("logout") + '</button></div>';
+  }
+  if (logPerm && configured && svcPerm){
+    html += '<div class="card"><h2>' + t("stats_title") + '</h2>' +
+     '<div id="statLine" class="status"></div></div>';
+    html += '<div class="card"><h2>' + t("hist_title") + '</h2>' +
+     '<button class="sec" id="histBtn">' + t("hist_btn") + '</button>' +
+     ' <button class="sec hidden" id="histRefresh" style="margin-top:10px">' + t("hist_refresh") + '</button>' +
+     '<div id="histOut" class="status"></div></div>';
+  }
+  if (logPerm){
+    html += '<div class="card"><h2>' + t("log_title") + '</h2>' +
+     (configured && svcPerm ? '' : '<div id="statLine" class="status"></div>') +
+     '<button class="sec" id="logBtn">' + t("log_btn") + '</button>' +
+     ' <button class="sec hidden" id="logRefresh" style="margin-top:10px">' + t("log_refresh") + '</button>' +
+     '<div id="logOut" class="status"></div>' +
+     '</div>';
+  }
+  app.innerHTML = html + (svcPerm && !configured ? stepNav(3) : "");
+
+  // Dienste-Konfiguration: im Betrieb in den Einstellungen, sonst leer
+  const ppBody = document.getElementById("ppPageBody");
+  const ebkBody = document.getElementById("ebkPageBody");
+  if (configured && svcPerm){
+    ppBody.innerHTML =
+     '<div class="check"><input type="checkbox" id="usePpCfg"' + (ppEnabled() ? " checked" : "") + '><label style="margin:0" for="usePpCfg">' + t("use_pp_lbl") + '</label></div>' +
+     '<div class="hint' + (ppEnabled() ? " hidden" : "") + '" id="ppOffNote">' + t("pp_off") + '</div>' +
+     '<div id="ppCfgRest"' + (ppEnabled() ? "" : ' class="hidden"') + '>' +
+     '<hr>' + ppSectionHtml() + '<hr>' + docFieldsHtml() +
+     catSectionHtml() + wtokHtml() +
+     '<div id="wfCfg">' + wfHtml() + '</div>' +
+     '<hr><button id="ppSave">' + t("sv_save") + '</button>' +
+     '<div id="ppSaveStatus" class="status"></div></div>';
+    ebkBody.innerHTML =
+     '<hr>' + ebkSectionHtml() + '<hr>' +
+     '<div class="row"><div><label>' + t("acc_lbl") + '</label><select id="acc"></select></div>' +
+     '<div><label>' + t("defcat_lbl") + '</label><select id="defcat"></select></div></div>' +
+     '<div class="hint">' + t("cat_hint") + '</div>' +
+     '<div class="row"><div><label>' + t("tz_lbl") + '</label><input type="text" id="tz" value="Europe/Berlin"></div></div>' +
+     maxHtml() +
+     '<div class="check"><input type="checkbox" id="dry"><label style="margin:0" for="dry">' + t("dry_lbl") + '</label></div>' +
+     '<div class="check"><input type="checkbox" id="strict"><label style="margin:0" for="strict">' + t("strict_lbl") + '</label></div>' +
+     '<hr><button id="ebkSave">' + t("sv_save") + '</button>' +
+     '<div id="ebkSaveStatus" class="status"></div>';
+  } else {
+    ppBody.innerHTML = "";
+    ebkBody.innerHTML = "";
+  }
+
+  if (svcPerm){
+    if (!configured){
+      const up = document.getElementById("usePp");
+      if (up) up.onchange = function(){ data.usePp = this.checked; rerenderWizard(); };
+      const um = document.getElementById("useMi");
+      if (um) um.onchange = function(){ data.useMi = this.checked; rerenderWizard(); };
+      document.getElementById("scan").onclick = () => scanNet("scanout", "ppUrl", "ebkUrl");
+      document.getElementById("save").onclick = () => save("saveStatus");
+      document.getElementById("finish").onclick = finish;
+      document.getElementById("logoutWf").onclick = logout;
+    } else {
+      const upc = document.getElementById("usePpCfg");
+      if (upc) upc.onchange = function(){
+        document.getElementById("ppCfgRest").classList.toggle("hidden", !this.checked);
+        document.getElementById("ppOffNote").classList.toggle("hidden", this.checked);
+      };
+      document.getElementById("ppSave").onclick = () => save("ppSaveStatus");
+      document.getElementById("ebkSave").onclick = () => save("ebkSaveStatus");
+    }
+    if (document.getElementById("ppTest")) document.getElementById("ppTest").onclick = testPp;
+    if (document.getElementById("ebkTest")) document.getElementById("ebkTest").onclick = testEbk;
+    if (document.getElementById("catLoad")) document.getElementById("catLoad").onclick = loadCorrespondents;
+    if (document.getElementById("wgen")) document.getElementById("wgen").onclick = genTok;
+    if (document.getElementById("ctest")) document.getElementById("ctest").onclick = ctest;
+    if (document.getElementById("reveal")) document.getElementById("reveal").onclick = reveal;
   } else {
     document.getElementById("logoutNoSvc").onclick = logout;
   }
-  if (perm("log")){
+  if (logPerm){
     document.getElementById("logBtn").onclick = loadLog;
     document.getElementById("logRefresh").onclick = loadLog;
-    if (perm("log")) loadStats();
+    loadStats();
+    if (configured && svcPerm){
+      document.getElementById("histBtn").onclick = loadHistory;
+      document.getElementById("histRefresh").onclick = loadHistory;
+    }
   }
-  if (perm("services") && data.state && data.state.configured) {
-    document.getElementById("wf").classList.remove("hidden");
+  if (svcPerm && configured){
     setWfUrl(data.state.webhook_url || "");
   }
-  if (perm("services") && data.pp.url) document.getElementById("ppUrl").value = data.pp.url;
-  if (perm("services") && data.ebk.url) document.getElementById("ebkUrl").value = data.ebk.url;
+  if (svcPerm && data.pp && data.pp.url){ const el = document.getElementById("ppUrl"); if (el) el.value = data.pp.url; }
+  if (svcPerm && data.ebk && data.ebk.url){ const el = document.getElementById("ebkUrl"); if (el) el.value = data.ebk.url; }
   const teEl = document.getElementById("tokExp");
   if (teEl && data.state && data.state.token_expiry && data.state.token_expiry.days_left !== undefined) {
     teEl.value = data.state.token_expiry.days_left;
   }
   renderExpiry();
   updateSummary();
-  ["ppUrl","ppTok","ebkUrl","ebkTok","tokExp","acc","defcat","tag","reqtype","tz","wtok","dry","strict"]
+  ["ppUrl","ppTok","ebkUrl","ebkTok","tokExp","acc","defcat","tag","reqtype","tz","wtok","dry","strict","maxEur"]
     .forEach(id => { const el = document.getElementById(id); if (el) el.onchange = updateSummary; });
   const te = document.getElementById("tokExp");
   if (te) te.oninput = renderExpiry;
   updNavVis();
 }
+
 
 function expiryDateFromDays(days){
   if (isNaN(days) || days < 1) return "";
@@ -6507,20 +6931,22 @@ function fillSelect(id, items, noneLabel){
     items.map(i => "<option value='" + esc(i.id) + "'>" + esc(i.name) + "</option>").join("");
 }
 
-async function scanNet(){
-  const out = document.getElementById("scanout");
+async function scanNet(outId, ppField, ebkField){
+  const out = document.getElementById(outId);
+  if (!out) return;
   out.textContent = t("scanning");
   const r = await api("/api/scan", {});
   if (r.error){ out.className = "status err"; out.textContent = r.error; return; }
   let html = "";
-  (r.paperless||[]).forEach(u => html += "<span class='tag' onclick='pick(\"pp\",\"" + u + "\")'>" + esc(u) + " &#183; " + t("pp") + "</span>");
-  (r.ebk||[]).forEach(u => html += "<span class='tag' onclick='pick(\"ebk\",\"" + u + "\")'>" + esc(u) + " &#183; " + t("ebk") + "</span>");
+  (r.paperless||[]).forEach(u => html += "<span class='tag' onclick='pick2(\"" + ppField + "\",\"" + u + "\")'>" + esc(u) + " &#183; " + t("pp") + "</span>");
+  (r.ebk||[]).forEach(u => html += "<span class='tag' onclick='pick2(\"" + ebkField + "\",\"" + u + "\")'>" + esc(u) + " &#183; " + t("ebk") + "</span>");
   out.className = "status";
   out.innerHTML = html ? t("scan_pick") + "<br>" + html : t("scan_none");
 }
-window.pick = (svc, url) => {
-  document.getElementById(svc === "pp" ? "ppUrl" : "ebkUrl").value = url;
-};
+window.pick2 = (fieldId, url) => {
+  const el = document.getElementById(fieldId);
+  if (el) el.value = url;
+};;
 
 async function testPp(){
   const st = document.getElementById("ppStatus");
@@ -6723,32 +7149,39 @@ function genTok(){
 }
 
 function cfg(){
+  // Defensiv: je Modus liegen die Felder im Assistenten oder in den
+  // Einstellungs-Unterseiten - fehlende Felder zaehlen als leer.
+  const g = (id) => { const el = document.getElementById(id); return el ? el.value : ""; };
+  const chk = (id, dflt) => { const el = document.getElementById(id); return el ? el.checked : dflt; };
   return {
-    paperless_url: document.getElementById("ppUrl").value.trim(),
-    paperless_token: document.getElementById("ppTok").value.trim(),
-    ebk_url: document.getElementById("ebkUrl").value.trim(),
-    ebk_token: document.getElementById("ebkTok").value.trim(),
-    ebk_token_expiry: expiryDateFromDays(parseInt(document.getElementById("tokExp").value, 10)),
-    account_id: document.getElementById("acc").value,
+    use_paperless: usePpNow(),
+    paperless_url: g("ppUrl").trim(),
+    paperless_token: g("ppTok").trim(),
+    ebk_url: g("ebkUrl").trim(),
+    ebk_token: g("ebkTok").trim(),
+    ebk_token_expiry: expiryDateFromDays(parseInt(g("tokExp"), 10)),
+    account_id: g("acc"),
     // Achtung: die Bridge matcht nackte Unterkategorie-Namen ('bare'),
     // nicht den vollen Pfad aus der Anzeige
     default_category: ((data.categories || []).find(c =>
-      String(c.id) === String(document.getElementById("defcat").value)) || {}).bare || "",
+      String(c.id) === String(g("defcat"))) || {}).bare || "",
     category_map: buildCatMap(),
-    tag_name: document.getElementById("tag").value.trim() || "Paperless",
-    required_document_type: document.getElementById("reqtype").value.trim(),
-    timezone: document.getElementById("tz").value.trim() || "Europe/Berlin",
-    webhook_token: document.getElementById("wtok").value.trim(),
-    dry_run: document.getElementById("dry").checked,
-    amount_strict: document.getElementById("strict").checked,
-    max_booking_eur: (document.getElementById("maxEur") || {}).value?.trim() || "0",
-    update_channel: document.getElementById("selChan").value
+    tag_name: g("tag").trim() || "Paperless",
+    required_document_type: g("reqtype").trim(),
+    timezone: g("tz").trim() || "Europe/Berlin",
+    webhook_token: g("wtok").trim(),
+    dry_run: chk("dry", true),
+    amount_strict: chk("strict", true),
+    max_booking_eur: g("maxEur").trim() || "0",
+    update_channel: g("selChan") || "main"
   };
 }
 
 function updateSummary(){
+  const sumEl = document.getElementById("sum");
+  if (!sumEl) return;
   const c = cfg();
-  document.getElementById("sum").textContent =
+  sumEl.textContent =
     "Paperless:     " + c.paperless_url + "\n" +
     "ezBookkeeping: " + c.ebk_url + "\n" +
     "Account ID:    " + c.account_id + "\n" +
@@ -6777,10 +7210,11 @@ async function refreshState(){
   try { data.state = await api("/api/state"); } catch (e) { /* handled via login */ }
 }
 
-async function save(){
-  const st = document.getElementById("saveStatus");
+async function save(statusId){
+  const st = document.getElementById(statusId || "saveStatus");
+  if (!st) return;
   const c = cfg();
-  if (!c.webhook_token && !(data.state || {}).configured){
+  if (!c.webhook_token && c.use_paperless && !(data.state || {}).configured){
     st.className = "status err"; st.textContent = t("wtok_missing"); return;
   }
   st.textContent = t("saving");
@@ -6791,13 +7225,16 @@ async function save(){
       (r.healthz ? "" : t("saved_health_fail")) +
       (r.notes && r.notes.length ? "\n" + r.notes.join("\n") : "");
     const wf = document.getElementById("wf");
-    wf.classList.remove("hidden");
-    setWfUrl(r.webhook_url);
-    if (r.ebk_url) document.getElementById("ebkUrl").value = r.ebk_url;
-    if (r.paperless_url) document.getElementById("ppUrl").value = r.paperless_url;
-    wf.scrollIntoView({behavior: "smooth"});
+    if (wf){
+      wf.classList.remove("hidden");
+      setWfUrl(r.webhook_url);
+      wf.scrollIntoView({behavior: "smooth"});
+    }
+    if (r.ebk_url){ const el = document.getElementById("ebkUrl"); if (el) el.value = r.ebk_url; }
+    if (r.paperless_url){ const el = document.getElementById("ppUrl"); if (el) el.value = r.paperless_url; }
     await refreshState();
     renderExpiry();
+    if ((data.state || {}).configured && document.getElementById("statLine")) loadStats();
   } else {
     st.className = "status err";
     st.textContent = r.error || "failed";
@@ -6806,16 +7243,21 @@ async function save(){
 
 async function ctest(){
   const st = document.getElementById("testStatus");
+  if (!st) return;
+  const delEl = document.getElementById("delTest");
   st.textContent = t("ctest_run");
-  const r = await api("/api/test", {keep: !document.getElementById("delTest").checked});
+  const r = await api("/api/test", {keep: !(delEl || {}).checked});
   let extra = "";
   if (r.category_used) extra = " " + tf("cat_used", {c: r.category_used});
   if (r.error){ st.className = "status err"; st.textContent = r.error + extra; return; }
-  let msg = t("ct_pp") + ": " + (r.paperless_read ? t("ct_ok") : t("ct_fail")) + " | ";
+  let msg = "";
+  if (r.paperless_read !== null && r.paperless_read !== undefined)
+    msg += t("ct_pp") + ": " + (r.paperless_read ? t("ct_ok") : t("ct_fail")) + " | ";
   msg += t("ct_book") + ": " + (r.booked_id ? tf("ct_created", {i: r.booked_id}) : t("ct_fail"));
   if (r.deleted !== undefined) msg += " | " + (r.deleted ? t("ct_del") : t("ct_nodel"));
   msg += extra;
-  st.className = "status " + (r.paperless_read && r.booked_id ? "ok" : "err");
+  const ppOk = r.paperless_read === null || r.paperless_read === undefined || r.paperless_read;
+  st.className = "status " + (r.booked_id && ppOk ? "ok" : "err");
   st.textContent = msg;
 }
 
@@ -6828,6 +7270,31 @@ async function finish(){
   await api("/api/finish", {});
   document.getElementById("testStatus").className = "status ok";
   document.getElementById("testStatus").textContent = t("finish_msg");
+}
+
+async function loadHistory(){
+  const out = document.getElementById("histOut");
+  if (!out) return;
+  try {
+    const r = await api("/api/history", null);
+    const rf = document.getElementById("histRefresh");
+    if (rf) rf.classList.remove("hidden");
+    if (r.error){ out.className = "status err"; out.textContent = r.error; return; }
+    const items = r.items || [];
+    if (!items.length){ out.className = "status"; out.textContent = t("hist_none"); return; }
+    let html = '<table class="log"><tr>' + t("hist_cols").map(c => "<th>" + c + "</th>").join("") + "</tr>";
+    items.forEach(it => {
+      const d = it.time ? it.time.replace("T", " ").slice(0, 16) : "?";
+      html += "<tr><td>" + esc(d) + "</td><td>" +
+        esc(it.source === "mail" ? t("hist_mail") : t("hist_doc")) + "</td><td>" +
+        esc(it.title || "") + (it.sender ? " &#183; " + esc(it.sender) : "") + "</td><td>" +
+        esc((it.amount_cents / 100).toFixed(2) + " EUR") + "</td><td>" +
+        esc(it.category || "-") + "</td></tr>";
+    });
+    html += "</table>";
+    out.className = "status";
+    out.innerHTML = html;
+  } catch (e) { out.className = "status err"; out.textContent = String(e); }
 }
 
 async function loadStats(){
@@ -6902,6 +7369,12 @@ function prefillForm(){
   const c = (data.state || {}).config;
   if (typeof c.auto_update !== "undefined")
     document.getElementById("autoUpd").checked = !!c.auto_update;
+  if (c.auto_update_freq)
+    document.getElementById("auFreq").value = c.auto_update_freq;
+  if (c.auto_update_time)
+    document.getElementById("auTime").value = c.auto_update_time;
+  if (typeof c.auto_update_nightly !== "undefined")
+    document.getElementById("auNightly").checked = !!c.auto_update_nightly;
   if (!c) return;
   if (c.paperless_url) document.getElementById("ppUrl").value = c.paperless_url;
   if (c.ebk_url) document.getElementById("ebkUrl").value = c.ebk_url;
@@ -7141,6 +7614,8 @@ class Handler(BaseHTTPRequestHandler):
                 # reload. Tokens deliberately NOT included.
                 config = {
                     "paperless_url": env_read("PAPERLESS_URL"),
+                    "use_paperless": (env_read("PAPERLESS_ENABLED") or "true")
+                                     .strip().lower() not in ("0", "false", "no", "off"),
                     "ebk_url": env_read("EBK_URL"),
                     "account_id": env_read("EBK_ACCOUNT_ID"),
                     "default_category": env_read("EBK_DEFAULT_CATEGORY"),
@@ -7152,10 +7627,16 @@ class Handler(BaseHTTPRequestHandler):
                     "max_booking_eur": (env_read("MAX_BOOKING_EUR") or "0").strip() or "0",
                     "update_channel": env_read("UPDATE_CHANNEL") or "main",
                     "auto_update": (env_read("AUTO_UPDATE") or "false").lower() in ("1", "true", "yes", "on"),
+                    "auto_update_freq": env_read("AUTO_UPDATE_FREQ") or "daily",
+                    "auto_update_time": env_read("AUTO_UPDATE_TIME") or "04:30",
+                    "auto_update_nightly": (env_read("AUTO_UPDATE_NIGHTLY") or "false").lower() in ("1", "true", "yes", "on"),
                 }
             self._json(200, {"configured": configured,
                              "version": app_version(),
                              "bridge_running": service_active(BRIDGE_SERVICE),
+                             "paperless_enabled": (env_read("PAPERLESS_ENABLED") or "true")
+                                                   .strip().lower()
+                                                   not in ("0", "false", "no", "off"),
                              "dry_run": (env_read("DRY_RUN") or "true").lower() != "false"
                                         if configured else None,
                              "token_expiry": token_expiry_info(),
@@ -7188,6 +7669,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(403, {"error": "no permission for the log"})
                 return
             self._json(200, do_stats())
+        elif self.path == "/api/history":
+            if not self._authed():
+                self._json(401, {"error": "not logged in"})
+                return
+            if not self._perm("log"):
+                self._json(403, {"error": "no permission for the log"})
+                return
+            self._json(200, do_history())
         elif self.path == "/api/totpstate":
             if not self._authed():
                 self._json(401, {"error": "not logged in"})
@@ -7406,20 +7895,40 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._json(500, {"error": "could not write the .env"})
         elif self.path == "/api/autoupdate":
-            # Auto-Update (nur Main-Kanal; der systemd-Timer ruft
-            # 'update --auto' taeglich auf, der Guard im update-Befehl
-            # entscheidet anhand dieser .env-Zeile)
+            # Auto-Update: Schalter + Frequenz + Uhrzeit + Nightly-Freigabe.
+            # Der systemd-Timer ruft 'update --auto' auf, der Guard im
+            # update-Befehl entscheidet anhand dieser .env-Zeilen.
             if not self._perm("updates"):
                 self._json(403, {"error": "no permission for updates"})
                 return
             enabled = bool(payload.get("enabled"))
+            freq = str(payload.get("freq") or "daily").strip().lower()
+            if freq not in ("daily", "weekly", "monthly"):
+                self._json(400, {"error": "freq must be daily, weekly or monthly"})
+                return
+            raw_time = str(payload.get("time") or "04:30").strip()
+            m = re.match(r"^(\d{1,2}):(\d{2})$", raw_time)
+            if not m or not (0 <= int(m.group(1)) <= 23) or not (0 <= int(m.group(2)) <= 59):
+                self._json(400, {"error": "time must be HH:MM (e.g. 04:30)"})
+                return
+            au_time = "%02d:%s" % (int(m.group(1)), m.group(2))
+            nightly = bool(payload.get("nightly"))
             if not os.path.exists(ENV_PATH):
                 self._json(409, {"error": "not configured yet - saved with the main configuration"})
-            elif env_update("AUTO_UPDATE", "true" if enabled else "false"):
-                LOG("Auto-update %s" % ("enabled" if enabled else "disabled"))
-                self._json(200, {"ok": True, "enabled": enabled})
-            else:
+                return
+            ok = env_update("AUTO_UPDATE", "true" if enabled else "false") and \
+                env_update("AUTO_UPDATE_FREQ", freq) and \
+                env_update("AUTO_UPDATE_TIME", au_time) and \
+                env_update("AUTO_UPDATE_NIGHTLY", "true" if nightly else "false")
+            if not ok:
                 self._json(500, {"error": "could not write the .env"})
+                return
+            LOG("Auto-update %s (freq=%s, time=%s, nightly=%s)"
+                % ("enabled" if enabled else "disabled", freq, au_time, nightly))
+            timer_ok = ensure_autoupdate_timer(freq, au_time) if enabled else None
+            self._json(200, {"ok": True, "enabled": enabled, "freq": freq,
+                             "time": au_time, "nightly": nightly,
+                             "timer_ok": timer_ok})
         elif self.path == "/api/updatecheck":
             # lang waehlt die Changelog-Sprache (CHANGELOG_DE.md / CHANGELOG.md)
             if not self._perm("updates"):
@@ -7690,7 +8199,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.9g' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.9h' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by
@@ -7749,11 +8258,14 @@ case "$CHANNEL" in
 esac
 BRANCH="$CHANNEL"
 ALLOW_DG="$(grep '^UPDATE_ALLOW_DOWNGRADE=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
-# Auto-Update-Modus (systemd-Timer): nur Kanal main + AUTO_UPDATE=true.
+# Auto-Update-Modus (systemd-Timer): AUTO_UPDATE=true; der Nightly-Kanal
+# nur mit zusaetzlicher Freigabe AUTO_UPDATE_NIGHTLY=true (Warnhinweis
+# auf der Einrichtungsseite).
 if [ "${1:-}" = "--auto" ]; then
   AUTO_UPD="$(grep '^AUTO_UPDATE=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
-  if [ "$CHANNEL" != "main" ] || [ "$AUTO_UPD" != "true" ]; then
-    echo "auto-update: skipped (channel=$CHANNEL, AUTO_UPDATE=$AUTO_UPD)."
+  AUTO_NIGHT="$(grep '^AUTO_UPDATE_NIGHTLY=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+  if [ "$AUTO_UPD" != "true" ] || { [ "$CHANNEL" != "main" ] && [ "$AUTO_NIGHT" != "true" ]; }; then
+    echo "auto-update: skipped (channel=$CHANNEL, AUTO_UPDATE=$AUTO_UPD, nightly allowed=$AUTO_NIGHT)."
     exit 0
   fi
 fi
@@ -7916,22 +8428,31 @@ then
       && echo "  update command refreshed."
   fi
   sed -i '/^UPDATE_ALLOW_DOWNGRADE=/d' "$ENV_FILE" 2>/dev/null || true
-  # Auto-Update-Timer fehlt noch (aeltere Installation)? Selbst einrichten.
+  # Auto-Update-Timer fehlt noch (aeltere Installation)? Selbst einrichten -
+  # mit der in der .env gespeicherten Frequenz/Uhrzeit (Standard: taeglich 04:30).
   if [ ! -f /etc/systemd/system/paperledger-autoupdate.timer ]; then
+    AU_FREQ="$(grep '^AUTO_UPDATE_FREQ=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+    AU_TIME="$(grep '^AUTO_UPDATE_TIME=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+    [ -n "$AU_TIME" ] || AU_TIME="04:30"
+    case "$AU_FREQ" in
+      weekly)  AU_CAL="Mon *-*-* $AU_TIME:00" ;;
+      monthly) AU_CAL="*-*-01 $AU_TIME:00" ;;
+      *)       AU_CAL="*-*-* $AU_TIME:00" ;;
+    esac
     cat > /etc/systemd/system/paperledger-autoupdate.service <<'AU_SVC_EOF'
 [Unit]
-Description=Paperledger - automatic update (guard: channel main + AUTO_UPDATE)
+Description=Paperledger - automatic update (guard: AUTO_UPDATE in the .env)
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/update --auto
 AU_SVC_EOF
-    cat > /etc/systemd/system/paperledger-autoupdate.timer <<'AU_TMR_EOF'
+    cat > /etc/systemd/system/paperledger-autoupdate.timer <<AU_TMR_EOF
 [Unit]
-Description=Paperledger - daily automatic update check
+Description=Paperledger - automatic update check
 
 [Timer]
-OnCalendar=*-*-* 04:30:00
+OnCalendar=$AU_CAL
 Persistent=true
 
 [Install]
@@ -7939,7 +8460,7 @@ WantedBy=timers.target
 AU_TMR_EOF
     systemctl daemon-reload 2>/dev/null || true
     systemctl enable --now paperledger-autoupdate.timer 2>/dev/null || true
-    echo "  auto-update timer installed (daily 04:30; runs only with channel main + AUTO_UPDATE=true)."
+    echo "  auto-update timer installed ($AU_CAL; guard: AUTO_UPDATE=true, nightly additionally with AUTO_UPDATE_NIGHTLY=true)."
   fi
   echo "Update complete: $LOCAL_VER -> $REMOTE_VER (channel $CHANNEL, health check passed)."
   echo "Backup of the previous version: $BAK"

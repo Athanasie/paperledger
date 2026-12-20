@@ -10,6 +10,27 @@ and this project adheres to
 
 ### Added
 
+- First-run service selection: the setup wizard now asks which
+  services PaperLedger should use - Paperless-ngx and/or mail import
+  (ezBookkeeping is always required as the booking target). The wizard
+  only shows the dialogs for the selected services, and Paperless-ngx
+  is optional overall: without it the bridge runs as a pure mail
+  import (PAPERLESS_ENABLED=false), the webhook stays inactive and
+  no Paperless URL/token is required.
+- Operations view after setup: once configured, the main page shows
+  only test functions, history, statistics and the activity log. The
+  service configuration moved to the new settings sub-pages
+  "Paperless-ngx" and "ezBookkeeping" (navigation order: General,
+  Account, Mail, Mail import, Paperless-ngx, ezBookkeeping, Updates).
+- History: the last bookings made by PaperLedger (documents and
+  mails, from state.db via /api/history) as their own card on the
+  main page - only PaperLedger's own data, nothing read back from
+  ezBookkeeping.
+- Auto-update is configurable: frequency (daily, weekly on Mondays,
+  monthly on the 1st) and time (HH:MM) can be set on the Updates
+  page; the systemd timer is rewritten accordingly. A separate
+  warning-guarded switch enables auto-updates on the nightly channel
+  (AUTO_UPDATE_NIGHTLY) - without it, auto-update stays main-only.
 - Mail import, phase 1 (mail text): the bridge service can now watch
   the mailbox (IMAP from setup.ini) in a configurable interval and
   book amount and date from the mail text directly into ezBookkeeping
@@ -79,6 +100,15 @@ and this project adheres to
 
 ### Fixed
 
+- Mail import thread can no longer die silently: unexpected crashes
+  (like the former `time.sleep` AttributeError) are caught, logged AND
+  trigger the throttled error mail (notify_to) - the loop keeps
+  running instead of stopping without any message.
+- The logout button in setup step 4 now actually works (it shared
+  its element id with the top bar button, so clicks did nothing); the
+  top bar logout is wired explicitly as well.
+- 2FA: the disable button now sits left-aligned next to the activate
+  button instead of floating in a right-hand column.
 - Update page: "Latest changes" was empty after a release - the box
   showed only the empty `[Unreleased]` heading. It now shows the
   newest changelog section that has content (the current release

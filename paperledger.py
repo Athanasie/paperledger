@@ -80,8 +80,17 @@ class Config:
         self.host = os.environ.get("BRIDGE_HOST", "0.0.0.0")
         self.port = int(os.environ.get("BRIDGE_PORT", "8080"))
         self.webhook_token = self._req("WEBHOOK_TOKEN")
-        self.paperless_url = self._req("PAPERLESS_URL").rstrip("/")
-        self.paperless_token = self._req("PAPERLESS_TOKEN")
+        # Paperless ist optional: ohne PAPERLESS_ENABLED=false waere es
+        # Pflicht; deaktiviert laeuft die Bruecke als reiner Mail-Import
+        # und der Webhook bleibt inaktiv.
+        self.paperless_enabled = os.environ.get(
+            "PAPERLESS_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+        if self.paperless_enabled:
+            self.paperless_url = self._req("PAPERLESS_URL").rstrip("/")
+            self.paperless_token = self._req("PAPERLESS_TOKEN")
+        else:
+            self.paperless_url = os.environ.get("PAPERLESS_URL", "").strip().rstrip("/")
+            self.paperless_token = os.environ.get("PAPERLESS_TOKEN", "").strip()
         self.ebk_url = self._req("EBK_URL").rstrip("/")
         self.ebk_token = self._req("EBK_TOKEN")
         self.ebk_timezone = os.environ.get("EBK_TIMEZONE", "Europe/Berlin")
@@ -573,6 +582,31 @@ class State:
             return ""
         return max(hits)[:10]
 
+    def recent(self, limit: int = 50) -> list:
+        """Letzte Buchungen beider Quellen (Dokument/Mail), neueste zuerst -
+        Datenbasis der 'Verlauf'-Karte der Einrichtungsseite."""
+        rows = []
+        with self.lock:
+            try:
+                for r in self.conn.execute(
+                    "SELECT booked_at, title, '', amount_cents, category, "
+                    "ebk_transaction_id FROM bookings"):
+                    rows.append(("document",) + tuple(r))
+                for r in self.conn.execute(
+                    "SELECT booked_at, subject, from_addr, amount_cents, "
+                    "category, ebk_transaction_id FROM mail_bookings"):
+                    rows.append(("mail",) + tuple(r))
+            except sqlite3.OperationalError:
+                return []
+        rows.sort(key=lambda r: (r[1] or ""), reverse=True)
+        out = []
+        for source, booked_at, title, sender, cents, category, ebk_id in rows[:max(1, limit)]:
+            out.append({"source": source, "time": (booked_at or "")[:16],
+                        "title": title or "", "sender": sender or "",
+                        "amount_cents": cents or 0,
+                        "category": category or "", "ebk_id": ebk_id or ""})
+        return out
+
     def stats(self) -> dict:
         """Aggregierte Kennzahlen fuer die Einrichtungsseite."""
         out = {"bookings": 0, "mail_bookings": 0, "total_cents": 0, "last": ""}
@@ -795,6 +829,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         if self.path != "/webhook/paperless":
             self._send(404, {"error": "not found"})
+            return
+        if not self.cfg.paperless_enabled:
+            self._send(400, {"status": "error",
+                             "error": "Paperless-ngx is disabled on this "
+                                      "bridge (PAPERLESS_ENABLED=false) - "
+                                      "the webhook stays inactive."})
             return
         expected = self.cfg.webhook_token.encode("utf-8")
         received = (self.headers.get("X-Webhook-Token") or "").encode("utf-8")
@@ -1223,22 +1263,40 @@ def mail_run_once(cfg: Config, state: State, ebk, mark_seen: bool = True,
 
 def mail_loop(cfg: Config, state: State, ebk) -> None:
     """Endlosschleife des Mail-Imports; Konfiguration wird je Runde
-    neu gelesen (.env/setup.ini), der Dienst startet einmalig sofort."""
-    time.sleep(10)
+    neu gelesen (.env/setup.ini), der Dienst startet einmalig sofort.
+    Die gesamte Runde - inklusive der Ruhephasen - liegt im
+    try/except: ein einzelner Fehler (z.B. ein Absturz wie frueher bei
+    time.sleep) darf den Thread nie still_toeten, ohne dass er im
+    Protokoll landet und eine Fehler-Mail (notify_to) ausloest."""
     while True:
-        mc = MailImportConfig()
-        if mc.enabled and mc.ready:
+        try:
+            time.sleep(10)
+            mc = MailImportConfig()
+            if mc.enabled and mc.ready:
+                try:
+                    r = mail_run_once(cfg, state, ebk, mark_seen=True)
+                    if r.get("error"):
+                        LOG.warning("Mail-Import fehlgeschlagen: %s", r["error"])
+                    else:
+                        LOG.info("Mail-Import: %d Mail(s) geprueft, %d gebucht.",
+                                 r.get("checked", 0), r.get("booked", 0))
+                except Exception as exc:
+                    LOG.warning("Mail-Import fehlgeschlagen: %s", exc)
+                    notify_error(state, "mail poll", str(exc))
+            time.sleep(mc.interval if mc.ready else 300)
+        except Exception as exc:
+            # Unerwarteter Fehler im Thread selbst (nicht in einer einzelnen
+            # Mail-Verarbeitung): protokollieren, Fehler-Mail senden und
+            # mit verlaengerter Pause weiterlaufen statt sterben.
+            LOG.exception("Mail-Import-Thread: unerwarteter Fehler: %s", exc)
             try:
-                r = mail_run_once(cfg, state, ebk, mark_seen=True)
-                if r.get("error"):
-                    LOG.warning("Mail-Import fehlgeschlagen: %s", r["error"])
-                else:
-                    LOG.info("Mail-Import: %d Mail(s) geprueft, %d gebucht.",
-                             r.get("checked", 0), r.get("booked", 0))
-            except Exception as exc:
-                LOG.warning("Mail-Import fehlgeschlagen: %s", exc)
-                notify_error(state, "mail poll", str(exc))
-        time.sleep(mc.interval if mc.ready else 300)
+                notify_error(state, "mail thread", str(exc))
+            except Exception:
+                pass
+            try:
+                time.sleep(120)
+            except Exception:
+                return
 
 
 def serve(cfg: Config) -> None:
@@ -1253,7 +1311,7 @@ def serve(cfg: Config) -> None:
     LOG.info("Brueckendienst laeuft auf %s:%d (Dry-Run: %s).",
              cfg.host, cfg.port, cfg.dry_run)
     LOG.info("Paperless: %s | ezBookkeeping: %s | Zeitzone: %s",
-             cfg.paperless_url, cfg.ebk_url, cfg.ebk_timezone)
+             cfg.paperless_url or "(deaktiviert)", cfg.ebk_url, cfg.ebk_timezone)
     mc = MailImportConfig()
     if mc.enabled:
         if mc.ready:
@@ -1469,6 +1527,17 @@ def selftest() -> int:
         st.counter_inc("errors")
         st.counter_inc("errors", 2)
         check("Counter: 3 nach Inkrementen", st.counter_get("errors"), 3)
+        st.record(4711, "100", "Stromrechnung", 2500, "Strom")
+        rec = st.recent()
+        check("Verlauf: 2 Eintraege (Mail + Dokument)", len(rec), 2)
+        check("Verlauf: beide Quellen",
+              sorted(r["source"] for r in rec), ["document", "mail"])
+        check("Verlauf: Dokument-Eintrag",
+              (r for r in rec if r["source"] == "document").__next__()["amount_cents"], 2500)
+        check("Verlauf: Absender bei Mail-Eintrag",
+              (r for r in rec if r["source"] == "mail").__next__()["sender"],
+              "rechnung@stadtwerke-musterstadt.de")
+        check("Verlauf: Limit greift", len(st.recent(1)), 1)
         st.conn.close()
 
     if failures:

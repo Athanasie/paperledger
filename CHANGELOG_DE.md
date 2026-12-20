@@ -12,6 +12,29 @@ und dieses Projekt folgt
 
 ### Hinzugefügt
 
+- Dienstauswahl bei der Ersteinrichtung: Der Assistent fragt jetzt,
+  welche Dienste PaperLedger nutzen soll - Paperless-ngx und/oder
+  Mail-Import (ezBookkeeping wird immer benötigt, dort landen die
+  Buchungen). Der Assistent zeigt nur die Dialoge der gewählten
+  Dienste, und Paperless-ngx ist insgesamt optional: Ohne Paperless
+  läuft die Brücke als reiner Mail-Import (PAPERLESS_ENABLED=false),
+  der Webhook bleibt inaktiv, URL und Token sind nicht erforderlich.
+- Betriebsansicht nach der Einrichtung: Nach dem Speichern zeigt die
+  Hauptseite nur noch Testfunktionen, Verlauf, Statistik und
+  Protokoll. Die Dienste-Konfiguration ist in die neuen
+  Einstellungs-Unterseiten „Paperless-ngx" und „ezBookkeeping"
+  gewandert (Nav-Reihenfolge: Allgemein, Konto, Mail, Mail-Import,
+  Paperless-ngx, ezBookkeeping, Updates).
+- Verlauf: Die letzten von PaperLedger erzeugten Buchungen
+  (Dokumente und Mails, aus der state.db über /api/history) als
+  eigene Karte auf der Hauptseite - ausschließlich eigene Vorgänge,
+  nichts wird aus ezBookkeeping zurückgelesen.
+- Auto-Update konfigurierbar: Häufigkeit (täglich, wöchentlich
+  montags, monatlich am 1.) und Uhrzeit (HH:MM) lassen sich auf der
+  Updates-Seite einstellen; der systemd-Timer wird entsprechend
+  neu geschrieben. Ein separater, mit Warnung versehener Schalter
+  erlaubt Auto-Updates im Nightly-Kanal (AUTO_UPDATE_NIGHTLY) -
+  ohne ihn bleibt das Auto-Update auf Main beschränkt.
 - Mail-Import, Phase 1 (Mailtext): Der Brückendienst kann das
   Postfach (IMAP aus der setup.ini) in einem einstellbaren Intervall
   beobachten und Betrag und Datum aus dem Mailtext direkt in
@@ -86,6 +109,17 @@ und dieses Projekt folgt
 
 ### Behoben
 
+- Der Mail-Import-Thread kann nicht mehr still sterben: Unerwartete
+  Abstürze (wie der frühere `time.sleep`-AttributeError) werden
+  abgefangen, protokolliert UND lösen die gedrosselte Fehler-Mail
+  (notify_to) aus - die Schleife läuft weiter, statt ohne Meldung
+  stehen zu bleiben.
+- Der Abmelden-Button in Einrichtungsschritt 4 funktioniert jetzt
+  tatsächlich (er teilte sich die Element-ID mit dem Top-Button,
+  Klicks hatten also keine Wirkung); der Top-Logout ist zusätzlich
+  ausdrücklich verdrahtet.
+- 2FA: Der Deaktivieren-Button steht jetzt linksbündig neben dem
+  Aktivieren-Button statt in einer rechten Spalte.
 - Update-Seite: „Letzte Änderungen" war nach einem Release leer - die
   Box zeigte nur die leere Überschrift `[Unreleased]`. Sie zeigt
   jetzt den neuesten Changelog-Abschnitt MIT Inhalt (direkt nach
