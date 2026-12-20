@@ -9,6 +9,15 @@ and this project adheres to
 ## [Unreleased]
 
 ### Added
+### Added
+- Nightly-only test button on the mail import page: "Process ALL
+  mails" re-processes every mail in the mailbox - deliberately WITHOUT
+  the duplicate protection (message-ID lock and unseen filter are
+  skipped), with real bookings. For testing (e.g. the receipts); a
+  confirmation dialog warns about the duplicate bookings. Only visible
+  on the nightly channel; protected like the webhook (token), the run
+  happens in the bridge service itself.
+
 - Receipts on ezBookkeeping bookings: the invoice PDF (documents and
   mail attachments, up to 3 pages) or a rendering of the mail
   (subject, sender, date, text) is uploaded as a picture and attached

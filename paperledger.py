@@ -1425,6 +1425,30 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send(404, {"error": "not found"})
 
     def do_POST(self):  # noqa: N802
+        if self.path == "/internal/mailforce":
+            # Test-Button der Einrichtungsseite (Nightly): verarbeitet alle
+            # Mails im Postfach erneut - OHNE Dubletten-Sperre, mit echter
+            # Buchung. Geschuetzt wie der Webhook (X-Webhook-Token), nur
+            # aus dem Container selbst erreichbar gedacht.
+            expected = self.cfg.webhook_token.encode("utf-8")
+            received = (self.headers.get("X-Webhook-Token") or "").encode("utf-8")
+            if not expected or not hmac.compare_digest(expected, received):
+                LOG.warning("Mailforce-Aufruf mit ungueltigem Token abgewiesen (%s).",
+                            self.client_address[0])
+                self._send(401, {"error": "unauthorized"})
+                return
+            LOG.info("Mailforce: verarbeite ALLE Mails erneut (Test, ohne "
+                     "Dubletten-Sperre).")
+            try:
+                result = mail_run_once(self.cfg, self.state, self.backends,
+                                      mark_seen=True, dry=False,
+                                      readonly=False, force=True)
+                self._send(200, result)
+            except Exception as exc:  # noqa: BLE001 - durchreichen genuegt
+                LOG.exception("Mailforce-Lauf fehlgeschlagen: %s", exc)
+                notify_error(self.state, "mailforce", str(exc))
+                self._send(500, {"error": str(exc)})
+            return
         if self.path != "/webhook/paperless":
             self._send(404, {"error": "not found"})
             return
@@ -1721,10 +1745,13 @@ def mail_pdf_attachment(msg):
 
 
 def process_mail(cfg: Config, state: State, backends, msg,
-                dry=None, mode="auto") -> dict:
+                dry=None, mode="auto", force: bool = False) -> dict:
     """Analysiert EINE Mail und bucht sie gemaess den Regeln. `dry`
     erzwingt den Probelauf unabhaengig von DRY_RUN; Modus 'auto':
-    PDF-Anhang -> Paperless-Upload, sonst Mailtext-Direktbuchung."""
+    PDF-Anhang -> Paperless-Upload, sonst Mailtext-Direktbuchung.
+    `force` ueberspringt die Dubletten-Sperre (Message-ID) - NUR fuer
+    den manuellen Test-Button der Einrichtungsseite (Nightly): die
+    gleiche Mail wird dann bewusst erneut gebucht."""
     if dry is None:
         dry = cfg.dry_run
     from_addr = email_utils.parseaddr(str(msg.get("From") or ""))[1]
@@ -1734,7 +1761,7 @@ def process_mail(cfg: Config, state: State, backends, msg,
     haystack = "%s %s" % (from_addr, subject)
     rule = cfg.match_rule(haystack)
     targets = booking_targets(cfg, rule)
-    booked = {} if dry else state.mail_booked_targets(message_id)
+    booked = {} if (dry or force) else state.mail_booked_targets(message_id)
     todo = [t for t in targets if t not in booked]
     if not dry and not todo:
         return {"status": "duplicate", "subject": subject, "from": from_addr}
@@ -1901,9 +1928,13 @@ def mail_connect(mc: MailImportConfig):
 
 
 def mail_run_once(cfg: Config, state: State, backends, mark_seen: bool = True,
-                  dry: bool = False, readonly: bool = False, limit: int = 0) -> dict:
+                  dry: bool = False, readonly: bool = False, limit: int = 0,
+                  force: bool = False) -> dict:
     """Ein Abruf: Mails im Postfach pruefen, passende buchen.
-    Test-Modus: readonly, nichts buchen (dry), nichts markieren."""
+    Test-Modus: readonly, nichts buchen (dry), nichts markieren.
+    `force`: auch bereits verarbeitete Mails (Seen-Flag und Message-ID-
+    Sperre ignorieren) erneut verarbeiten - Test-Button der Einrichtungs-
+    seite, erzeugt bewusst Doppelte Buchungen."""
     mc = MailImportConfig()
     if not mc.ready:
         return {"error": "mail account not configured (IMAP host/user/password)"}
@@ -1915,7 +1946,7 @@ def mail_run_once(cfg: Config, state: State, backends, mark_seen: bool = True,
         if typ != "OK":
             return {"error": "folder '%s' not selectable" % mc.folder}
         criteria = []
-        if mc.unseen_only and not readonly:
+        if mc.unseen_only and not readonly and not force:
             criteria.append("(UNSEEN)")
         since = date.today() - timedelta(days=mc.since_days)
         criteria.append('(SINCE "%s")' % since.strftime("%d-%b-%Y"))
@@ -1938,7 +1969,7 @@ def mail_run_once(cfg: Config, state: State, backends, mark_seen: bool = True,
                 continue
             try:
                 r = process_mail(cfg, state, backends, msg, dry=dry,
-                                 mode=mc.mode)
+                                 mode=mc.mode, force=force)
             except Exception as exc:
                 LOG.exception("Mail-Import: Fehler bei '%s': %s", subject, exc)
                 notify_error(state, "mail '%s'" % subject, str(exc))
@@ -2303,6 +2334,23 @@ def selftest() -> int:
     check("Mail: PDF-Modus mit Anhang -> Upload-Ankuendigung",
           process_mail(cfg, None, None, pmsg, dry=True,
                        mode="pdf").get("status"), "would_upload")
+
+    # Mailforce (Test-Button, Nightly): die Dubletten-Sperre wird mit
+    # force=True bewusst umgangen - eine bereits gebuchte Message-ID
+    # wird erneut verarbeitet statt als 'duplicate' abgelehnt.
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as _td:
+        _st = State(os.path.join(_td, "state.db"))
+        _mid = mail_message_id(msg)
+        _st.mail_record(_mid, "99", "Ihre Rechnung",
+                        "rechnung@stadtwerke-musterstadt.de", 14387, "Strom")
+        check("Mailforce: verarbeitete Mail -> duplicate ohne force",
+              process_mail(cfg, _st, None, msg, dry=False,
+                           mode="text").get("status"), "duplicate")
+        check("Mailforce: force verarbeitet erneut (trotz Sperre)",
+              process_mail(cfg, _st, None, msg, dry=True, force=True,
+                           mode="text").get("status"), "dry_run")
+        _st.conn.close()
 
     # Rechnungsnummer + Betragsschranke + Doppelungs-/Statistik-Abfragen
     check("Rechnungsnummer (deutsch)",

@@ -1582,6 +1582,25 @@ def do_mailimport_test(limit=10):
         return {"error": str(exc)}
 
 
+def do_mailimport_force():
+    """Test-Button (Nightly): verarbeitet ALLE Mails im Postfach erneut -
+    ohne Dubletten-Sperre, mit echter Buchung (bewusst Doppelte). Der Lauf
+    passiert im Brueckendienst, der die echte Konfiguration inklusive
+    Buchungs-Zugriff haelt; hier wird nur der interne Aufruf gereicht."""
+    token = env_read("WEBHOOK_TOKEN") or ""
+    if not token:
+        return {"error": "no webhook token configured"}
+    st, body = call_api(
+        "POST", "http://127.0.0.1:%d/internal/mailforce" % BRIDGE_PORT,
+        headers={"X-Webhook-Token": token}, payload={}, timeout=600)
+    if st == 0:
+        return {"error": "bridge service not reachable (is it running?): %s"
+                % body.get("error", body)}
+    if st != 200:
+        return {"error": body.get("error") or ("HTTP %s" % st)}
+    return body
+
+
 def do_stats():
     """Kennzahlen fuer die Protokoll-Karte: Buchungszahlen/-summen aus
     der state.db plus freier Speicherplatz im App-Verzeichnis."""
@@ -3346,6 +3365,7 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     <div class="row" style="margin-top:10px">
       <div><button class="sec" id="miSave"></button></div>
       <div><button class="sec" id="miTest"></button></div>
+      <div id="miForceBox" class="hidden"><button class="sec" id="miForce"></button></div>
     </div>
     <div class="status" id="miStatus"></div>
     <div id="miResults" class="status"></div>
@@ -3797,6 +3817,9 @@ de: {
   mi_save: "Speichern",
   mi_saved: "Gespeichert - der Brückendienst wurde neu gestartet.",
   mi_test: "Letzte Mails analysieren (ohne Buchung)",
+  mi_force: "ALLE Mails verarbeiten (Test – ohne Dubletten-Schutz)",
+  mi_force_q: "Verarbeitet ALLE Mails im Postfach erneut – ohne Prüfung, ob sie schon gebucht wurden. Blacklist und Betreff-Keywords gelten weiterhin, aber es werden bewusst DOPPELTE Buchungen erzeugt. Wirklich fortfahren?",
+  mi_forced: "{n} Mail(s) geprüft, {m} gebucht.",
   mi_tested: "{n} Mail(s) analysiert - nichts wurde gebucht, keine Flags gesetzt.",
   mi_notready: "Achtung: Das Postfach (IMAP) ist nicht eingerichtet - zuerst auf der Unterseite 'Mail' konfigurieren.",
   mi_ready: "Postfach bereit (Ordner '{f}').",
@@ -4139,6 +4162,9 @@ en: {
   mi_save: "Save",
   mi_saved: "Saved - the bridge service was restarted.",
   mi_test: "Analyse the last mails (no booking)",
+  mi_force: "Process ALL mails (test – no duplicate protection)",
+  mi_force_q: "Processes ALL mails in the mailbox again – without checking whether they were already booked. Blacklist and subject keywords still apply, but DUPLICATE bookings are created on purpose. Really continue?",
+  mi_forced: "{n} mail(s) checked, {m} booked.",
   mi_tested: "{n} mail(s) analysed - nothing was booked, no flags set.",
   mi_notready: "Note: the mailbox (IMAP) is not configured - set it up on the 'Mail' sub-page first.",
   mi_ready: "Mailbox ready (folder '{f}').",
@@ -4192,6 +4218,10 @@ function applyBanner(){
   const ch = ((((data.state || {}).config) || {}).update_channel) || PAGE_CHANNEL || "main";
   const key = (ch === "nightly") ? "nightly_alpha" : "alpha";
   document.getElementById("alphaBox").innerHTML = "<b>" + t(key) + "</b> " + t(key + "_text");
+  // Nightly-only-Elemente (z.B. der Mailforce-Test-Button): nur im
+  // Nightly-Kanal anzeigen - Main-Instanzen sehen sie nie.
+  const fb = document.getElementById("miForceBox");
+  if (fb) fb.classList.toggle("hidden", ch !== "nightly");
 }
 
 function applyI18n(){
@@ -4318,6 +4348,7 @@ function applyI18n(){
   document.getElementById("miUnseenLbl").textContent = t("mi_unseen");
   document.getElementById("miSave").textContent = t("mi_save");
   document.getElementById("miTest").textContent = t("mi_test");
+  document.getElementById("miForce").textContent = t("mi_force");
   document.getElementById("mailTo").textContent = t("mail_to");
 }
 
@@ -4451,6 +4482,31 @@ function mailImportStatusText(r){
   if (r.status === "would_upload") return tf("mi_r_wouldupload", {f: r.filename || "?"});
   if (r.status === "duplicate") return t("mi_r_dupe");
   return (r.error || r.status || "?");
+}
+
+async function forceMailImport(){
+  const st = document.getElementById("miStatus");
+  const out = document.getElementById("miResults");
+  const b = document.getElementById("miForce");
+  if (b.disabled) return;
+  if (!window.confirm(t("mi_force_q"))) return;
+  b.disabled = true;
+  st.className = "status"; st.textContent = t("testing");
+  out.textContent = "";
+  try {
+    const r = await api("/api/mailimporttest", {force: true});
+    if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
+    st.className = "status ok";
+    st.textContent = tf("mi_forced", {n: r.checked || 0, m: r.booked || 0});
+    let html = '<table class="log"><tr><th>' + esc(t("mi_col_subj")) + '</th><th>' +
+      esc(t("mi_col_from")) + '</th><th>' + esc(t("mi_col_state")) + '</th></tr>';
+    (r.results || []).forEach(x => {
+      html += "<tr><td>" + esc(x.subject || "") + "</td><td>" + esc(x.from || "") +
+        "</td><td>" + esc(mailImportStatusText(x)) + "</td></tr>";
+    });
+    html += "</table>";
+    out.innerHTML = html;
+  } finally { b.disabled = false; }
 }
 
 async function testMailImport(){
@@ -4721,6 +4777,7 @@ document.getElementById("mailSave").onclick = saveMail;
 document.getElementById("mailTest").onclick = testMail;
 document.getElementById("miSave").onclick = saveMailImport;
 document.getElementById("miTest").onclick = testMailImport;
+document.getElementById("miForce").onclick = forceMailImport;
 document.getElementById("totpOn").onclick = totpStart;
 document.getElementById("totpOff").onclick = totpAskOff;
 document.getElementById("totpGo").onclick = totpGoFn;
@@ -7077,7 +7134,11 @@ class Handler(BaseHTTPRequestHandler):
             if not self._perm("mailimport"):
                 self._json(403, {"error": "no permission for the mail import"})
                 return
-            self._json(200, do_mailimport_test())
+            if payload.get("force"):
+                # Nightly-Test-Button: ALLE Mails erneut, echte Buchung
+                self._json(200, do_mailimport_force())
+            else:
+                self._json(200, do_mailimport_test())
         elif self.path == "/api/totpstart":
             # generate a secret that is NOT yet active; it becomes active
             # only after a successful /api/totpverify. Bound to the session.

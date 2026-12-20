@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0e"
+VERSION="0.1.0f"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -2436,6 +2436,30 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send(404, {"error": "not found"})
 
     def do_POST(self):  # noqa: N802
+        if self.path == "/internal/mailforce":
+            # Test-Button der Einrichtungsseite (Nightly): verarbeitet alle
+            # Mails im Postfach erneut - OHNE Dubletten-Sperre, mit echter
+            # Buchung. Geschuetzt wie der Webhook (X-Webhook-Token), nur
+            # aus dem Container selbst erreichbar gedacht.
+            expected = self.cfg.webhook_token.encode("utf-8")
+            received = (self.headers.get("X-Webhook-Token") or "").encode("utf-8")
+            if not expected or not hmac.compare_digest(expected, received):
+                LOG.warning("Mailforce-Aufruf mit ungueltigem Token abgewiesen (%s).",
+                            self.client_address[0])
+                self._send(401, {"error": "unauthorized"})
+                return
+            LOG.info("Mailforce: verarbeite ALLE Mails erneut (Test, ohne "
+                     "Dubletten-Sperre).")
+            try:
+                result = mail_run_once(self.cfg, self.state, self.backends,
+                                      mark_seen=True, dry=False,
+                                      readonly=False, force=True)
+                self._send(200, result)
+            except Exception as exc:  # noqa: BLE001 - durchreichen genuegt
+                LOG.exception("Mailforce-Lauf fehlgeschlagen: %s", exc)
+                notify_error(self.state, "mailforce", str(exc))
+                self._send(500, {"error": str(exc)})
+            return
         if self.path != "/webhook/paperless":
             self._send(404, {"error": "not found"})
             return
@@ -2732,10 +2756,13 @@ def mail_pdf_attachment(msg):
 
 
 def process_mail(cfg: Config, state: State, backends, msg,
-                dry=None, mode="auto") -> dict:
+                dry=None, mode="auto", force: bool = False) -> dict:
     """Analysiert EINE Mail und bucht sie gemaess den Regeln. `dry`
     erzwingt den Probelauf unabhaengig von DRY_RUN; Modus 'auto':
-    PDF-Anhang -> Paperless-Upload, sonst Mailtext-Direktbuchung."""
+    PDF-Anhang -> Paperless-Upload, sonst Mailtext-Direktbuchung.
+    `force` ueberspringt die Dubletten-Sperre (Message-ID) - NUR fuer
+    den manuellen Test-Button der Einrichtungsseite (Nightly): die
+    gleiche Mail wird dann bewusst erneut gebucht."""
     if dry is None:
         dry = cfg.dry_run
     from_addr = email_utils.parseaddr(str(msg.get("From") or ""))[1]
@@ -2745,7 +2772,7 @@ def process_mail(cfg: Config, state: State, backends, msg,
     haystack = "%s %s" % (from_addr, subject)
     rule = cfg.match_rule(haystack)
     targets = booking_targets(cfg, rule)
-    booked = {} if dry else state.mail_booked_targets(message_id)
+    booked = {} if (dry or force) else state.mail_booked_targets(message_id)
     todo = [t for t in targets if t not in booked]
     if not dry and not todo:
         return {"status": "duplicate", "subject": subject, "from": from_addr}
@@ -2912,9 +2939,13 @@ def mail_connect(mc: MailImportConfig):
 
 
 def mail_run_once(cfg: Config, state: State, backends, mark_seen: bool = True,
-                  dry: bool = False, readonly: bool = False, limit: int = 0) -> dict:
+                  dry: bool = False, readonly: bool = False, limit: int = 0,
+                  force: bool = False) -> dict:
     """Ein Abruf: Mails im Postfach pruefen, passende buchen.
-    Test-Modus: readonly, nichts buchen (dry), nichts markieren."""
+    Test-Modus: readonly, nichts buchen (dry), nichts markieren.
+    `force`: auch bereits verarbeitete Mails (Seen-Flag und Message-ID-
+    Sperre ignorieren) erneut verarbeiten - Test-Button der Einrichtungs-
+    seite, erzeugt bewusst Doppelte Buchungen."""
     mc = MailImportConfig()
     if not mc.ready:
         return {"error": "mail account not configured (IMAP host/user/password)"}
@@ -2926,7 +2957,7 @@ def mail_run_once(cfg: Config, state: State, backends, mark_seen: bool = True,
         if typ != "OK":
             return {"error": "folder '%s' not selectable" % mc.folder}
         criteria = []
-        if mc.unseen_only and not readonly:
+        if mc.unseen_only and not readonly and not force:
             criteria.append("(UNSEEN)")
         since = date.today() - timedelta(days=mc.since_days)
         criteria.append('(SINCE "%s")' % since.strftime("%d-%b-%Y"))
@@ -2949,7 +2980,7 @@ def mail_run_once(cfg: Config, state: State, backends, mark_seen: bool = True,
                 continue
             try:
                 r = process_mail(cfg, state, backends, msg, dry=dry,
-                                 mode=mc.mode)
+                                 mode=mc.mode, force=force)
             except Exception as exc:
                 LOG.exception("Mail-Import: Fehler bei '%s': %s", subject, exc)
                 notify_error(state, "mail '%s'" % subject, str(exc))
@@ -3314,6 +3345,23 @@ def selftest() -> int:
     check("Mail: PDF-Modus mit Anhang -> Upload-Ankuendigung",
           process_mail(cfg, None, None, pmsg, dry=True,
                        mode="pdf").get("status"), "would_upload")
+
+    # Mailforce (Test-Button, Nightly): die Dubletten-Sperre wird mit
+    # force=True bewusst umgangen - eine bereits gebuchte Message-ID
+    # wird erneut verarbeitet statt als 'duplicate' abgelehnt.
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as _td:
+        _st = State(os.path.join(_td, "state.db"))
+        _mid = mail_message_id(msg)
+        _st.mail_record(_mid, "99", "Ihre Rechnung",
+                        "rechnung@stadtwerke-musterstadt.de", 14387, "Strom")
+        check("Mailforce: verarbeitete Mail -> duplicate ohne force",
+              process_mail(cfg, _st, None, msg, dry=False,
+                           mode="text").get("status"), "duplicate")
+        check("Mailforce: force verarbeitet erneut (trotz Sperre)",
+              process_mail(cfg, _st, None, msg, dry=True, force=True,
+                           mode="text").get("status"), "dry_run")
+        _st.conn.close()
 
     # Rechnungsnummer + Betragsschranke + Doppelungs-/Statistik-Abfragen
     check("Rechnungsnummer (deutsch)",
@@ -5057,6 +5105,25 @@ def do_mailimport_test(limit=10):
                                 readonly=True, limit=limit)
     except Exception as exc:
         return {"error": str(exc)}
+
+
+def do_mailimport_force():
+    """Test-Button (Nightly): verarbeitet ALLE Mails im Postfach erneut -
+    ohne Dubletten-Sperre, mit echter Buchung (bewusst Doppelte). Der Lauf
+    passiert im Brueckendienst, der die echte Konfiguration inklusive
+    Buchungs-Zugriff haelt; hier wird nur der interne Aufruf gereicht."""
+    token = env_read("WEBHOOK_TOKEN") or ""
+    if not token:
+        return {"error": "no webhook token configured"}
+    st, body = call_api(
+        "POST", "http://127.0.0.1:%d/internal/mailforce" % BRIDGE_PORT,
+        headers={"X-Webhook-Token": token}, payload={}, timeout=600)
+    if st == 0:
+        return {"error": "bridge service not reachable (is it running?): %s"
+                % body.get("error", body)}
+    if st != 200:
+        return {"error": body.get("error") or ("HTTP %s" % st)}
+    return body
 
 
 def do_stats():
@@ -6823,6 +6890,7 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     <div class="row" style="margin-top:10px">
       <div><button class="sec" id="miSave"></button></div>
       <div><button class="sec" id="miTest"></button></div>
+      <div id="miForceBox" class="hidden"><button class="sec" id="miForce"></button></div>
     </div>
     <div class="status" id="miStatus"></div>
     <div id="miResults" class="status"></div>
@@ -7274,6 +7342,9 @@ de: {
   mi_save: "Speichern",
   mi_saved: "Gespeichert - der Brückendienst wurde neu gestartet.",
   mi_test: "Letzte Mails analysieren (ohne Buchung)",
+  mi_force: "ALLE Mails verarbeiten (Test – ohne Dubletten-Schutz)",
+  mi_force_q: "Verarbeitet ALLE Mails im Postfach erneut – ohne Prüfung, ob sie schon gebucht wurden. Blacklist und Betreff-Keywords gelten weiterhin, aber es werden bewusst DOPPELTE Buchungen erzeugt. Wirklich fortfahren?",
+  mi_forced: "{n} Mail(s) geprüft, {m} gebucht.",
   mi_tested: "{n} Mail(s) analysiert - nichts wurde gebucht, keine Flags gesetzt.",
   mi_notready: "Achtung: Das Postfach (IMAP) ist nicht eingerichtet - zuerst auf der Unterseite 'Mail' konfigurieren.",
   mi_ready: "Postfach bereit (Ordner '{f}').",
@@ -7616,6 +7687,9 @@ en: {
   mi_save: "Save",
   mi_saved: "Saved - the bridge service was restarted.",
   mi_test: "Analyse the last mails (no booking)",
+  mi_force: "Process ALL mails (test – no duplicate protection)",
+  mi_force_q: "Processes ALL mails in the mailbox again – without checking whether they were already booked. Blacklist and subject keywords still apply, but DUPLICATE bookings are created on purpose. Really continue?",
+  mi_forced: "{n} mail(s) checked, {m} booked.",
   mi_tested: "{n} mail(s) analysed - nothing was booked, no flags set.",
   mi_notready: "Note: the mailbox (IMAP) is not configured - set it up on the 'Mail' sub-page first.",
   mi_ready: "Mailbox ready (folder '{f}').",
@@ -7669,6 +7743,10 @@ function applyBanner(){
   const ch = ((((data.state || {}).config) || {}).update_channel) || PAGE_CHANNEL || "main";
   const key = (ch === "nightly") ? "nightly_alpha" : "alpha";
   document.getElementById("alphaBox").innerHTML = "<b>" + t(key) + "</b> " + t(key + "_text");
+  // Nightly-only-Elemente (z.B. der Mailforce-Test-Button): nur im
+  // Nightly-Kanal anzeigen - Main-Instanzen sehen sie nie.
+  const fb = document.getElementById("miForceBox");
+  if (fb) fb.classList.toggle("hidden", ch !== "nightly");
 }
 
 function applyI18n(){
@@ -7795,6 +7873,7 @@ function applyI18n(){
   document.getElementById("miUnseenLbl").textContent = t("mi_unseen");
   document.getElementById("miSave").textContent = t("mi_save");
   document.getElementById("miTest").textContent = t("mi_test");
+  document.getElementById("miForce").textContent = t("mi_force");
   document.getElementById("mailTo").textContent = t("mail_to");
 }
 
@@ -7928,6 +8007,31 @@ function mailImportStatusText(r){
   if (r.status === "would_upload") return tf("mi_r_wouldupload", {f: r.filename || "?"});
   if (r.status === "duplicate") return t("mi_r_dupe");
   return (r.error || r.status || "?");
+}
+
+async function forceMailImport(){
+  const st = document.getElementById("miStatus");
+  const out = document.getElementById("miResults");
+  const b = document.getElementById("miForce");
+  if (b.disabled) return;
+  if (!window.confirm(t("mi_force_q"))) return;
+  b.disabled = true;
+  st.className = "status"; st.textContent = t("testing");
+  out.textContent = "";
+  try {
+    const r = await api("/api/mailimporttest", {force: true});
+    if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
+    st.className = "status ok";
+    st.textContent = tf("mi_forced", {n: r.checked || 0, m: r.booked || 0});
+    let html = '<table class="log"><tr><th>' + esc(t("mi_col_subj")) + '</th><th>' +
+      esc(t("mi_col_from")) + '</th><th>' + esc(t("mi_col_state")) + '</th></tr>';
+    (r.results || []).forEach(x => {
+      html += "<tr><td>" + esc(x.subject || "") + "</td><td>" + esc(x.from || "") +
+        "</td><td>" + esc(mailImportStatusText(x)) + "</td></tr>";
+    });
+    html += "</table>";
+    out.innerHTML = html;
+  } finally { b.disabled = false; }
 }
 
 async function testMailImport(){
@@ -8198,6 +8302,7 @@ document.getElementById("mailSave").onclick = saveMail;
 document.getElementById("mailTest").onclick = testMail;
 document.getElementById("miSave").onclick = saveMailImport;
 document.getElementById("miTest").onclick = testMailImport;
+document.getElementById("miForce").onclick = forceMailImport;
 document.getElementById("totpOn").onclick = totpStart;
 document.getElementById("totpOff").onclick = totpAskOff;
 document.getElementById("totpGo").onclick = totpGoFn;
@@ -10554,7 +10659,11 @@ class Handler(BaseHTTPRequestHandler):
             if not self._perm("mailimport"):
                 self._json(403, {"error": "no permission for the mail import"})
                 return
-            self._json(200, do_mailimport_test())
+            if payload.get("force"):
+                # Nightly-Test-Button: ALLE Mails erneut, echte Buchung
+                self._json(200, do_mailimport_force())
+            else:
+                self._json(200, do_mailimport_test())
         elif self.path == "/api/totpstart":
             # generate a secret that is NOT yet active; it becomes active
             # only after a successful /api/totpverify. Bound to the session.
@@ -10813,7 +10922,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0e' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0f' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

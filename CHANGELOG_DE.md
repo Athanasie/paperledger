@@ -11,6 +11,15 @@ und dieses Projekt folgt
 ## [Unreleased]
 
 ### Hinzugefügt
+### Hinzugefügt
+- Nightly-only Test-Button auf der Mail-Import-Seite: "ALLE Mails
+  verarbeiten" arbeitet jedes Mail im Postfach erneut ab - bewusst
+  OHNE Dubletten-Schutz (Message-ID-Sperre und Unseen-Filter werden
+  uebergangen), mit echten Buchungen. Zum Testen (z.B. der Belege);
+  ein Bestaetigungsdialog warnt vor den Doppelten Buchungen. Nur im
+  Nightly-Kanal sichtbar; wie der Webhook token-geschuetzt, der Lauf
+  passiert im Brueckendienst selbst.
+
 - Belege an ezBookkeeping-Buchungen: Das Rechnungs-PDF (Dokumente und
   Mail-Anhänge, bis zu 3 Seiten) bzw. ein Rendering der Mail (Betreff,
   Absender, Datum, Text) wird als Bild hochgeladen und an die Buchung
