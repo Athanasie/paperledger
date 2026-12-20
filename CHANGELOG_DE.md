@@ -10,6 +10,20 @@ und dieses Projekt folgt
 
 ## [Unreleased]
 
+### Behoben
+
+- Die Anmeldung mit einem Account OHNE das 'Dienste'-Recht blieb auf
+  der Login-Seite haengen: Der Server liefert die Dienst-Konfiguration
+  nur an Accounts mit diesem Recht, und das Vorbelegen des Formulars
+  crashte an der null-Konfiguration - der Fehler-Handler zeigte dann
+  erneut die Login-Seite und tarnte so einen Darstellungs-Fehler als
+  Anmelde-Problem. Das Vorbelegen kommt jetzt auch ohne Konfiguration
+  klar und entfaellt ohne das Recht komplett (die Formular-Felder
+  existieren dort ohnehin nicht). Und Darstellungs-Fehler zeigen
+  künftig eine klare Fehlerseite mit Details statt der Login-Maske -
+  diese Fehlerklasse kann sich nicht mehr verkleiden. Mit dem echten
+  Seiten-Code in einer JS-Engine reproduziert und verifiziert.
+
 ### Geändert
 
 - Konto- und Standardkategorie-Felder folgen jetzt dem Buchungsziel:

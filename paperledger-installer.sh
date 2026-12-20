@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.9ab"
+VERSION="0.0.9ac"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -6802,6 +6802,8 @@ de: {
   no_perm_svc: "Kein Recht f\u00fcr die Dienst-Konfiguration",
   no_perm_svc_hint: "Dieser Account darf die Dienste-Konfiguration nicht \u00e4ndern. Ein Account mit dem Recht 'Dienste' kann die Einrichtung sehen und speichern.",
   log_hint: "Zeigt ausschlie\u00dflich die Meldungen des eigenen Dienstes inklusive Update-L\u00e4ufen (journalctl) - keine Daten aus Paperless-ngx oder ezBookkeeping."
+  err_title: "Fehler beim Aufbau der Seite",
+  err_hint: "Die Anmeldung war erfolgreich, aber beim Darstellen der Seite ist ein Fehler aufgetreten. Details stehen oben und in der Browser-Konsole (F12) - bitte melde den Fehler, damit er behoben werden kann."
 },
 en: {
   alpha: "BETA SOFTWARE (v__PL_VERSION__) - IN ACTIVE TESTING.",
@@ -7125,6 +7127,8 @@ en: {
   no_perm_svc: "No permission for the service configuration",
   no_perm_svc_hint: "This account may not change the service configuration. An account with the 'Services' permission can see and save the setup.",
   log_hint: "Shows only the messages of the paperledger service itself, including update runs (journalctl) - no data from Paperless-ngx or ezBookkeeping."
+  err_title: "Error while building the page",
+  err_hint: "The login succeeded, but rendering the page failed. Details are shown above and in the browser console (F12) - please report it."
 }};
 
 let LANG = localStorage.getItem("pl_lang");
@@ -9108,17 +9112,29 @@ async function init(){
     prefillForm();
     const un = (data.state || {}).update_notice;
     if (un && un.to) showUpdateNotice(un);
-  } catch (e) { showLogin(""); }
+  } catch (e) {
+    if (String(e).indexOf("not logged in") !== -1) return;
+    // Kein Session-Problem: Die Anmeldung war erfolgreich, aber das
+    // Rendern schlug fehl. Das darf sich NICHT als Login-Seite
+    // tarnen - sonst sucht man das Problem an der falschen Stelle.
+    app.innerHTML =
+     '<div class="card"><h2>' + t("err_title") + '</h2>' +
+     '<div class="status err" style="white-space:pre-wrap">' +
+     esc(String(e && e.stack || e)) + '</div>' +
+     '<div class="hint">' + t("err_hint") + '</div></div>';
+  }
 }
 
 function prefillForm(){
   // Nach einem Seiten-Reload das Formular aus der gespeicherten
   // Konfiguration fuellen. Geheimnisse (Tokens) kommen nie zurueck -
   // ihre Felder zeigen einen Hinweis und leer = gespeicherten Wert behalten.
+  // config ist null, wenn die Instanz unkonfiguriert ist ODER der Account
+  // kein Services-Recht hat - jeder Zugriff muss das aushalten.
   if ((data.state || {}).version)
     document.getElementById("verOut").textContent = data.state.version;
   updMainBtnVis();
-  const c = (data.state || {}).config;
+  const c = ((data.state || {}).config) || {};
   if (typeof c.auto_update !== "undefined")
     document.getElementById("autoUpd").checked = !!c.auto_update;
   if (c.auto_update_freq)
@@ -9127,7 +9143,9 @@ function prefillForm(){
     document.getElementById("auTime").value = c.auto_update_time;
   if (typeof c.auto_update_nightly !== "undefined")
     document.getElementById("auNightly").checked = !!c.auto_update_nightly;
-  if (!c) return;
+  // Ohne Services-Recht existieren die Formular-Elemente (Wizard bzw.
+  // Dienste-Reiter) nicht im DOM - ihr Vorbelegen muss komplett entfallen.
+  if (!perm("services")) return;
   if (c.paperless_url) document.getElementById("ppUrl").value = c.paperless_url;
   if (c.ebk_url) document.getElementById("ebkUrl").value = c.ebk_url;
   if (c.sparky_url){ const el = document.getElementById("spUrl"); if (el) el.value = c.sparky_url; }
@@ -10189,7 +10207,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.9ab' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.9ac' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

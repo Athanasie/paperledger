@@ -8,6 +8,19 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- Login with an account WITHOUT the "services" permission stayed on
+  the login page: the server delivers the service configuration only
+  to accounts with that right, and the form pre-fill crashed on the
+  null config - the error handler then showed the login page again,
+  disguising a rendering bug as a login problem. The pre-fill now
+  handles a missing config and skips the form fields entirely without
+  the permission (they are not in the page anyway). And rendering
+  errors now show a clear error page with the details instead of the
+  login mask, so this class of bug can never masquerade again.
+  Reproduced and verified against the real page code in a JS engine.
+
 ### Changed
 
 - The account and default-category fields now follow the booking
