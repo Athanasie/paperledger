@@ -16,6 +16,15 @@ und dieses Projekt folgt
   geändert und warum, verlinktes Issue und eine Checkliste
   (Nightly-Branch, beide Changelogs, Syntax-Prüfungen, keine Secrets,
   Projekt-Scope, End-to-End-Installation).
+- README (EN/DE): Fehlerbehebungs-/FAQ-Abschnitt mit den bisher
+  aufgetretenen Stolpersteinen - Webhook-Schalter „Payload als JSON
+  senden" aus (stilles 400), Platzhalternamen in Paperless-ngx 3.x,
+  Brücke vs. Einrichtungsseite (URL), „Dokument hinzugefügt" feuert
+  nur für neue Dokumente, das 128-KB-Argumentlimit des Installers,
+  langsame Downloads durch DNS-Filter, der ezBookkeeping-
+  Token-Button (Config-Neustart und PWA-Cache pro Ursprung), nur
+  Unterkategorien für Buchungen (422) und die Unterscheidung von
+  Test- und Produktiv-Instanz.
 - README (EN/DE): Screenshot-Abschnitte mit der Einrichtungsseite
   (Live-Validierung), dem Options-/Update-Bereich und dem
   Aktivitätsprotokoll (EN) sowie der Kategorie-Zuordnung je Absender,

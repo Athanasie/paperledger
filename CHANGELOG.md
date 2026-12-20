@@ -14,6 +14,14 @@ and this project adheres to
   changed and why, linked issue, and a checklist (nightly branch,
   both changelogs, syntax checks, no secrets, project scope,
   end-to-end install).
+- README (EN/DE): troubleshooting/FAQ section with the stumbling
+  blocks observed so far - webhook "Send payload as JSON" toggle off
+  (silent 400), Paperless-ngx 3.x placeholder names, bridge vs setup
+  page URL, "Document added" only firing for new documents, the
+  128 KB installer argument limit, slow downloads through DNS
+  filters, the ezBookkeeping API token button (config restart and
+  per-origin PWA cache), sub-category-only bookings (422) and
+  telling test/productive instances apart.
 - README (EN/DE): screenshots section with the setup page (live
   validation), the options/update section and the activity log (EN)
   and the per-correspondent category assignment, the Paperless-ngx

@@ -356,6 +356,66 @@ curl -X POST http://<bridge-host>:8080/webhook/paperless \
   -d '{"event": "document_added", "id": "42", "title": "Test invoice"}'
 ```
 
+## Troubleshooting (FAQ)
+
+**The webhook fails with "400 Bad Request" and the bridge log shows
+nothing.**
+The "Send webhook payload as JSON" toggle in the Paperless workflow
+action is off. Without it Paperless sends form data instead of JSON,
+and the bridge rejects that silently. Both toggles in the webhook
+action must be on ("Use parameters for webhook content" and "Send
+webhook payload as JSON").
+
+**The webhook fails with 400 and the log says "no usable document ID".**
+The placeholders. Paperless-ngx 3.x knows `{{ doc_id }}` and
+`{{ doc_title }}` - `{{ id }}` and `{{ title }}` do not exist and are
+sent as empty values. Copy the parameters exactly from the setup page
+(step 4).
+
+**The webhook fails, but which URL is the right one?**
+The workflow must call the **bridge** at
+`http://<container-ip>:8080/webhook/paperless` - plain HTTP, port 8080.
+The setup page (8081, HTTPS) is a different service and does not accept
+webhooks.
+
+**Existing documents are not booked.**
+The "Document added" trigger fires only for documents added AFTER the
+workflow was created. For existing documents use the manual test
+(curl command) from the setup page.
+
+**`bash -c "$(curl ...)"` fails with "Argument list too long".**
+Linux limits a single argument to 128 KB and the installer is one big
+self-contained file. Use the one-liner from this README
+(`bash <(curl -fsSL <url>)`) or download the file first and run it.
+
+**Updates are extremely slow or stall.**
+DNS-based ad and privacy filters commonly throttle or block
+`raw.githubusercontent.com`. PaperLedger downloads via the GitHub
+contents API (`api.github.com`) instead - but if your DNS filter
+interferes with that too, downloads crawl. Check the download times in
+the update log; every download prints its duration.
+
+**ezBookkeeping: the "Generate token" button does not appear.**
+`enable_api_token = true` must be under `[security]` in the
+`ezbookkeeping.ini`, followed by a service restart. The button
+visibility comes from `server_settings.js`, which the ezBookkeeping
+PWA caches **per origin** - the hostname and the IP address are two
+separate caches. If the button appears via the IP but not via the
+hostname: hard reload or unregister the service worker
+(F12 -> Application -> Service Workers -> Unregister).
+
+**Bookings or the 0.01 EUR test booking fail with HTTP 422.**
+ezBookkeeping only accepts **sub-categories** for bookings. The
+setup page shows the full path for clarity ("Verschiedenes > Andere
+Ausgaben") but saves the plain sub-category name - selecting a
+top-level category cannot work.
+
+**Which instance did I just update?**
+With more than one container (test and productive), check the IP in the
+setup page URL or run `cat /opt/paperledger/VERSION` in the container
+console before and after - the console prompt alone does not tell the
+instances apart.
+
 ## Recommended practice
 
 1. Start with `DRY_RUN=true` and send some invoices through the pipeline
