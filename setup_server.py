@@ -1825,7 +1825,7 @@ def do_backup(payload):
 def do_history(limit=50):
     """Verlauf: die letzten eigenen Buchungen (Dokumente + Mails) aus der
     state.db - ausschliesslich PaperLedger-Vorgaenge, keine Daten aus
-    Paperless-ngx oder ezBookkeeping."""
+    den angebundenen Diensten."""
     items = []
     try:
         import paperledger as pl
@@ -2928,8 +2928,8 @@ def do_log():
     paperledger) MERGED with the journal of the transient update unit
     (paperledger-update) - so update runs (downloads, health check,
     "Update complete") show up in the activity log as well. Only what
-    paperledger itself logged - nothing is read from Paperless-ngx or
-    ezBookkeeping.
+    paperledger itself logged - nothing is read from the connected
+    services.
     """
     out = {"ok": False, "items": [], "dry_run": None}
     out["dry_run"] = (env_read("DRY_RUN") or "true").lower() != "false"
@@ -3492,7 +3492,7 @@ de: {
   ver_available: "Neue Version verf\u00fcgbar: {i} -> {r}. Mit 'Update durchf\u00fchren' direkt hier installieren (oder 'update' in der Container-Konsole).",
   main_btn: "Zur letzten Main-Version wechseln",
   dg_title: "Zur letzten stabilen Version wechseln?",
-  dg_text: "Der Update-Kanal wird auf Main gestellt und der n\u00e4chste 'update'-Lauf im Container installiert die letzte stabile Version - auch wenn sie \u00e4lter ist als die installierte Nightly (Downgrade). Funktionen j\u00fcngerer Nightly-Versionen k\u00f6nnen danach fehlen oder sich anders verhalten. Es wird automatisch ein Backup angelegt und bei einem Fehler zur\u00fcckgerollt; Buchungen in ezBookkeeping werden nicht ver\u00e4ndert. Der Wechsel wird nicht automatisch ausgef\u00fchrt: Starte danach das Update \u00fcber 'Update durchf\u00fchren' auf dieser Seite (oder 'update' in der Container-Konsole).",
+  dg_text: "Der Update-Kanal wird auf Main gestellt und der n\u00e4chste 'update'-Lauf im Container installiert die letzte stabile Version - auch wenn sie \u00e4lter ist als die installierte Nightly (Downgrade). Funktionen j\u00fcngerer Nightly-Versionen k\u00f6nnen danach fehlen oder sich anders verhalten. Es wird automatisch ein Backup angelegt und bei einem Fehler zur\u00fcckgerollt; Buchungen in den Buchungszielen werden nicht ver\u00e4ndert. Der Wechsel wird nicht automatisch ausgef\u00fchrt: Starte danach das Update \u00fcber 'Update durchf\u00fchren' auf dieser Seite (oder 'update' in der Container-Konsole).",
   dg_chk: "Ich m\u00f6chte bewusst zur stabilen Version zur\u00fcckkehren (Downgrade durchf\u00fchren)",
   dg_cancel: "Abbrechen",
   dg_go: "Wechsel durchf\u00fchren",
@@ -3527,7 +3527,7 @@ de: {
   use_pp_lbl: "Paperless-ngx einrichten (Dokumente &#8594; Buchungen \u00fcber den Webhook)",
   use_pp_toggle: "Paperless-ngx nutzen",
   use_mi_lbl: "Mail-Import einrichten (Rechnungen aus dem Postfach buchen)",
-  use_tgt_note: "Das ausgew\u00e4hlte Buchungsziel erh\u00e4lt die Buchungen aus Paperless-ngx und dem Mail-Import. Beim Umschalten bleiben die Zugangsdaten beider Dienste erhalten.",
+  use_tgt_note: "Das ausgew\u00e4hlte Buchungsziel erh\u00e4lt die Buchungen aus Paperless-ngx und dem Mail-Import. Beim Umschalten bleiben die Zugangsdaten aller Dienste erhalten.",
   nav_booking: "Buchhaltung",
   tgt_lbl: "Buchungsziel",
   tgt_ebk: "ezBookkeeping (API-Token)",
@@ -3560,7 +3560,7 @@ de: {
   hist_mail: "Mail",
   pp_off: "Deaktiviert - der Webhook bleibt inaktiv. Zugangsdaten und Einstellungen bleiben gespeichert; jederzeit wieder einschaltbar.",
   sv_save: "Speichern &amp; Dienst neu starten",
-  ctest_btn_mail: "Verbindungstest ausf\u00fchren (0,01-EUR-Testbuchung in ezBookkeeping)",
+  ctest_btn_mail: "Verbindungstest ausf\u00fchren (0,01-EUR-Testbuchung ins Buchungsziel)",
   bu_nav: "Backups",
   bu_hint: "Ein Backup enth\u00e4lt .env (Dienste + Token), setup.ini (Mail-Konto), setup.auth (Accounts) und state.db (Verlauf) als komprimierte Datei im Container - inklusive Geheimnisse, also nicht aus dem Container kopieren oder weitergeben. Vor jeder Wiederherstellung wird automatisch ein Sicherheits-Backup des aktuellen Zustands angelegt; die Br\u00fccke wird daf\u00fcr kurz neu gestartet.",
   bu_create: "Backup anlegen",
@@ -3746,7 +3746,7 @@ de: {
   perm_log: "Protokoll",
   perm_mailimport: "Mail-Import",
   mi_nav: "Mail-Import",
-  mi_hint: "Der Brückendienst prüft das Postfach im Intervall auf neue Rechnungsmails und bucht Betrag und Datum aus dem <b>Mailtext</b> direkt in ezBookkeeping (Kategorie und Konto je Absender, Dry-Run gilt auch hier). PDF-Anhänge werden je nach Modus nach Paperless-ngx hochgeladen. <b>Blacklist</b> und <b>Betreff-Keywords</b> schraenken ein, was verarbeitet wird - Keywords greifen immer, mit Standard-Begriffen als Voreinstellung.",
+  mi_hint: "Der Brückendienst prüft das Postfach im Intervall auf neue Rechnungsmails und bucht Betrag und Datum aus dem <b>Mailtext</b> direkt ins Buchungsziel (Kategorie und Konto je Absender, Dry-Run gilt auch hier). PDF-Anhänge werden je nach Modus nach Paperless-ngx hochgeladen. <b>Blacklist</b> und <b>Betreff-Keywords</b> schraenken ein, was verarbeitet wird - Keywords greifen immer, mit Standard-Begriffen als Voreinstellung.",
   mi_enabled: "Mail-Import aktivieren",
   mi_interval: "Prüf-Intervall in Sekunden (min. 60)",
   mi_mode: "Verarbeitung von PDF-Anhängen",
@@ -3780,7 +3780,7 @@ de: {
   mi_r_dupe: "bereits verarbeitet",
   no_perm_svc: "Kein Recht f\u00fcr die Dienst-Konfiguration",
   no_perm_svc_hint: "Dieser Account darf die Dienste-Konfiguration nicht \u00e4ndern. Ein Account mit dem Recht 'Dienste' kann die Einrichtung sehen und speichern.",
-  log_hint: "Zeigt ausschlie\u00dflich die Meldungen des eigenen Dienstes inklusive Update-L\u00e4ufen (journalctl) - keine Daten aus Paperless-ngx oder ezBookkeeping.",
+  log_hint: "Zeigt ausschlie\u00dflich die Meldungen des eigenen Dienstes inklusive Update-L\u00e4ufen (journalctl) - keine Daten aus den angebundenen Diensten.",
   err_title: "Fehler beim Aufbau der Seite",
   err_hint: "Die Anmeldung war erfolgreich, aber beim Darstellen der Seite ist ein Fehler aufgetreten. Details stehen oben und in der Browser-Konsole (F12) - bitte melde den Fehler, damit er behoben werden kann."
 },
@@ -3832,7 +3832,7 @@ en: {
   ver_available: "New version available: {i} -> {r}. Install it directly here with 'Perform update' (or run 'update' in the container console).",
   main_btn: "Switch to the latest Main release",
   dg_title: "Switch to the latest stable release?",
-  dg_text: "The update channel is set to Main and the next 'update' run in the container installs the latest stable release - even if it is older than the installed nightly build (downgrade). Features of newer nightly builds may be missing or behave differently afterwards. A backup is created automatically and rolled back on failure; bookings in ezBookkeeping are not changed. The switch is not performed automatically: run the update via 'Perform update' on this page afterwards (or 'update' in the container console).",
+  dg_text: "The update channel is set to Main and the next 'update' run in the container installs the latest stable release - even if it is older than the installed nightly build (downgrade). Features of newer nightly builds may be missing or behave differently afterwards. A backup is created automatically and rolled back on failure; bookings in the booking targets are not changed. The switch is not performed automatically: run the update via 'Perform update' on this page afterwards (or 'update' in the container console).",
   dg_chk: "I knowingly want to return to the stable release (perform the downgrade)",
   dg_cancel: "Cancel",
   dg_go: "Switch now",
@@ -3867,7 +3867,7 @@ en: {
   use_pp_lbl: "Set up Paperless-ngx (documents &#8594; bookings via the webhook)",
   use_pp_toggle: "Use Paperless-ngx",
   use_mi_lbl: "Set up mail import (book invoices from the mailbox)",
-  use_tgt_note: "The selected booking target receives the bookings from Paperless-ngx and the mail import. Switching keeps the credentials of both services.",
+  use_tgt_note: "The selected booking target receives the bookings from Paperless-ngx and the mail import. Switching keeps the credentials of all services.",
   nav_booking: "Booking",
   tgt_lbl: "Booking target",
   tgt_ebk: "ezBookkeeping (API token)",
@@ -3900,7 +3900,7 @@ en: {
   hist_mail: "Mail",
   pp_off: "Disabled - the webhook stays inactive. Credentials and settings stay stored and it can be switched back on at any time.",
   sv_save: "Save &amp; restart the service",
-  ctest_btn_mail: "Run connection test (0.01 EUR test booking in ezBookkeeping)",
+  ctest_btn_mail: "Run connection test (0.01 EUR test booking into the booking target)",
   bu_nav: "Backups",
   bu_hint: "A backup contains .env (services + tokens), setup.ini (mail account), setup.auth (accounts) and state.db (history) as a compressed file inside the container - including secrets, so do not copy it out or share it. Before every restore a safety backup of the current state is created automatically; the bridge service restarts briefly for that.",
   bu_create: "Create backup",
@@ -4086,7 +4086,7 @@ en: {
   perm_log: "Log",
   perm_mailimport: "Mail import",
   mi_nav: "Mail import",
-  mi_hint: "The bridge service checks the mailbox at the interval for new mails from approved senders and books amount and date from the <b>mail text</b> directly into ezBookkeeping (category and account per correspondent as usual, dry-run applies here too). PDF attachments are not evaluated yet - that follows in phase 2 via Paperless-ngx. Safety rule: without a sender whitelist nothing is booked.",
+  mi_hint: "The bridge service checks the mailbox at the interval for new invoice mails and books amount and date from the <b>mail text</b> directly into the booking target (category and account per correspondent; dry-run applies here too). Depending on the mode, PDF attachments are uploaded to Paperless-ngx. <b>Blacklist</b> and <b>subject keywords</b> restrict what gets processed - keywords always apply, with default terms preselected.",
   mi_enabled: "Enable the mail import",
   mi_interval: "Check interval in seconds (min. 60)",
   mi_mode: "How to handle PDF attachments",
@@ -4120,7 +4120,7 @@ en: {
   mi_r_dupe: "already processed",
   no_perm_svc: "No permission for the service configuration",
   no_perm_svc_hint: "This account may not change the service configuration. An account with the 'Services' permission can see and save the setup.",
-  log_hint: "Shows only the messages of the paperledger service itself, including update runs (journalctl) - no data from Paperless-ngx or ezBookkeeping.",
+  log_hint: "Shows only the messages of the paperledger service itself, including update runs (journalctl) - no data from the connected services.",
   err_title: "Error while building the page",
   err_hint: "The login succeeded, but rendering the page failed. Details are shown above and in the browser console (F12) - please report it."
 }};

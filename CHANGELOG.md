@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- Wording generalized: texts that spoke only of Paperless-ngx and
+  ezBookkeeping now cover SparkyBudget as an equal booking target -
+  the activity log hint and the history/log docstrings ("no data from
+  the connected services"), the mail import hint (books into the
+  booking target; the English text still described the phase-1
+  whitelist), the target switch note ("credentials of all services"),
+  the mail connection test and the downgrade dialog. The systemd unit
+  describes itself as "automatic bookings (documents and mails)" and
+  the installer header/summary mention both booking targets.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added

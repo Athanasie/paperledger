@@ -8,6 +8,19 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.1.0/),
 und dieses Projekt folgt
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Geändert
+- Formulierungen generalisiert: Texte, die nur von Paperless-ngx und
+  ezBookkeeping sprachen, nennen SparkyBudget jetzt gleichberechtigt mit -
+  der Protokoll-Hinweis und die Verlauf-/Log-Docstrings ("keine Daten
+  aus den angebundenen Diensten"), der Mail-Import-Hinweis (bucht ins
+  Buchungsziel; der englische Text beschrieb noch die Phase-1-Whitelist),
+  die Zielwechsel-Notiz ("Zugangsdaten aller Dienste"), der
+  Mail-Verbindungstest und der Downgrade-Dialog. Die systemd-Unit
+  beschreibt sich als "automatic bookings (documents and mails)" und
+  Installer-Kopf und -Zusammenfassung nennen beide Buchungsziele.
+
 ## [0.1.0] - 2026-12-20
 
 ### Hinzugefügt
