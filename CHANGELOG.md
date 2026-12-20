@@ -40,6 +40,13 @@ and this project adheres to
   the installer header/summary mention both booking targets.
 
 ### Fixed
+- Receipt upload: the ezBookkeeping endpoint is /api/v1/transaction/
+  pictures/upload.json (SINGULAR 'transaction', per the ezBookkeeping
+  source) - the first implementation used 'transactions' and got a
+  404 on every upload. A 404 warning now also names the other cause:
+  transaction pictures must be enabled in ezbookkeeping.ini ([features]
+  enable_transaction_picture = true - default is off).
+
 - Receipt uploads failed on proxies with a small request body limit:
   scanned pages rendered as 120 DPI PNGs are easily larger than 1 MB
   (the nginx default client_max_body_size) - the proxy then drops the

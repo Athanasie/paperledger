@@ -42,6 +42,14 @@ und dieses Projekt folgt
   Installer-Kopf und -Zusammenfassung nennen beide Buchungsziele.
 
 ### Behoben
+- Beleg-Upload: Der ezBookkeeping-Endpunkt lautet /api/v1/transaction/
+  pictures/upload.json (SINGULAER 'transaction', lt. ezBookkeeping-
+  Quelle) - die erste Implementierung nutzte 'transactions' und
+  bekam bei jedem Upload ein 404. Die 404-Warnung nennt jetzt auch
+  die zweite Ursache: Transaktionsbilder muessen in der
+  ezbookkeeping.ini aktiviert sein ([features]
+  enable_transaction_picture = true - Standard ist aus).
+
 - Beleg-Uploads scheiterten an Proxys mit kleinem Body-Limit: Als
   120-DPI-PNGs sind gescannte Seiten schnell groesser als 1 MB (nginx-
   Standard client_max_body_size) - der Proxy bricht die Verbindung

@@ -471,14 +471,21 @@ def ebk_attach_pictures(cfg: "Config", backends: dict, pages: list) -> list:
                             "'%s' keine Bild-ID - Bild wird uebersprungen "
                             "(alte ezBookkeeping-Version?).", name)
         except HTTPError as exc:
-            # z.B. 413: Request-Body zu gross (Reverse Proxy /
-            # client_max_body_size oder EBK-Gruppenlimit)
+            # 413: Request-Body zu gross (Reverse Proxy /
+            # client_max_body_size); 404: Transaktionsbilder in der
+            # ezbookkeeping.ini nicht aktiviert ([features]
+            # enable_transaction_picture = true) oder zu alte Version.
             LOG.warning("Buchungsbelege: Bild '%s' (%d KB) wurde von "
                         "ezBookkeeping abgewiesen (HTTP %s) - die Buchung "
-                        "erfolgt ohne (vollstaendigen) Beleg. Bei 413: "
-                        "Body-Limit des Reverse Proxys pruefen "
-                        "(nginx: client_max_body_size).",
-                        name, size_kb, exc.code)
+                        "erfolgt ohne (vollstaendigen) Beleg. %s",
+                        name, size_kb, exc.code,
+                        "Bei 413: Body-Limit des Reverse Proxys pruefen "
+                        "(nginx: client_max_body_size)."
+                        if exc.code == 413 else
+                        "Bei 404: in der ezbookkeeping.ini [features] "
+                        "'enable_transaction_picture = true' setzen (und "
+                        "ezBookkeeping neu starten) - alte Versionen "
+                        "unterstuetzen keine Transaktionsbilder.")
         except Exception as exc:
             LOG.warning("Buchungsbelege: Bild '%s' (%d KB) konnte nicht zu "
                         "ezBookkeeping hochgeladen werden (%s: %s) - die "
@@ -590,16 +597,18 @@ class EzBookkeeping:
 
     def upload_picture(self, image_bytes: bytes, filename: str) -> str:
         """Laedt ein Bild (JPEG) als Buchungsbeleg hoch und liefert die
-        pictureId zurueck (multipart/form-data, Feld 'picture' - siehe
-        ezBookkeeping-API 'transactions/pictures/upload.json'). ezBookkeeping
-        akzeptiert nur Bildformate (jpg/png/gif/webp), keine PDFs."""
+        pictureId zurueck (multipart/form-data, Feld 'picture'). Pfad
+        lt. ezBookkeeping-Quelle (cmd/webserver.go): SINGULAR 'transaction'
+        - '/api/v1/transaction/pictures/upload.json'. Die Route existiert
+        nur, wenn in der ezbookkeeping.ini [features]
+        enable_transaction_picture = true gesetzt ist (Standard: aus)."""
         boundary = "----paperledger" + uuid.uuid4().hex
         head = ("--%s\r\nContent-Disposition: form-data; name=\"picture\"; "
                 "filename=\"%s\"\r\nContent-Type: image/jpeg\r\n\r\n"
                 % (boundary, filename)).encode("ascii")
         tail = ("\r\n--%s--\r\n" % boundary).encode("ascii")
         req = urlreq.Request(
-            self.base + "/transactions/pictures/upload.json",
+            self.base + "/transaction/pictures/upload.json",
             data=head + image_bytes + tail, method="POST")
         req.add_header("Content-Type",
                        "multipart/form-data; boundary=%s" % boundary)
