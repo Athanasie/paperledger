@@ -33,6 +33,14 @@ und dieses Projekt folgt
   Installer-Kopf und -Zusammenfassung nennen beide Buchungsziele.
 
 ### Behoben
+### Behoben
+- Belege-Bootstrap: Der update-Befehl installiert poppler-utils jetzt
+  bei JEDEM Aufruf - auch bei 'Already up to date'. Die mit 0.1.0c
+  ausgelieferte Installation lief nur beim Einspielen einer neuen
+  Version, aber der update-Befehl wird ja erst AM ENDE eines Updates
+  ersetzt - das erste Update auf 0.1.0c lief somit noch mit dem alten
+  Befehl ohne den Block, der Container blieb ohne pdftoppm.
+
 - Backups: Die Spalte "Erstellt" zeigte die Container-Zeit (UTC) - die
   Zeitstempel werden jetzt in der konfigurierten Zeitzone formatiert
   (EBK_TIMEZONE, wie beim Auto-Update-Timer) und entsprechen der

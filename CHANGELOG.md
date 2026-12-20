@@ -31,6 +31,14 @@ and this project adheres to
   the installer header/summary mention both booking targets.
 
 ### Fixed
+### Fixed
+- Receipt bootstrap: the update command installs poppler-utils on EVERY
+  run now - including 'Already up to date'. The installation shipped
+  with 0.1.0c only ran when a new version was applied, but the update
+  command itself is replaced at the END of an update - so the first
+  update to 0.1.0c still ran the old command without the block and
+  the container stayed without pdftoppm.
+
 - Backups: the "created" column showed the container time (UTC) -
   the timestamps are now formatted in the configured timezone
   (EBK_TIMEZONE, like the auto-update timer) and match the local time.

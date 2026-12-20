@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0c"
+VERSION="0.1.0d"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -10783,7 +10783,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0c' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0d' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by
@@ -10957,6 +10957,19 @@ if [ "$CHANNEL" = "nightly" ] && dl VERSION "main" "$TMP/VERSION.main"; then
   fi
 fi
 
+# Self-Heal VOR dem Version-Abgleich-Exit: poppler-utils nachziehen
+# (pdftoppm rendert Rechnungs-PDFs zu PNG fuer die Buchungsbelege bei
+# ezBookkeeping - EBK nimmt nur Bilder). Laeuft bei JEDEM update-Aufruf,
+# auch ohne neue Version - der Bootstrap des Belege-Features ging mit
+# aelteren update-Befehlen ohne diesen Block. Best effort: schlaegt es
+# fehl, bucht die Bruecke weiterhin, nur ohne Beleg.
+if ! command -v pdftoppm >/dev/null 2>&1; then
+  echo "  installing poppler-utils (receipt rendering) ..."
+  apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq poppler-utils >/dev/null 2>&1 \
+    && echo "  poppler-utils installed." \
+    || echo "  NOTE: poppler-utils could not be installed - bookings work, but no receipts are attached to ezBookkeeping bookings."
+fi
+
 if [ "$REMOTE_VER" = "$LOCAL_VER" ]; then
   echo "Already up to date ($LOCAL_VER, channel $CHANNEL)."
   exit 0
@@ -11012,16 +11025,6 @@ echo "  installing ..."
 install -m 0644 "$TMP/paperledger.py" "$APP_DIR/paperledger.py"
 install -m 0644 "$TMP/setup_server.py" "$APP_DIR/setup_server.py"
 install -m 0644 "$TMP/VERSION" "$APP_DIR/VERSION"
-
-# poppler-utils nachziehen (pdftoppm rendert Rechnungs-PDFs zu PNG fuer
-# die Buchungsbelege bei ezBookkeeping - EBK nimmt nur Bilder). Best effort:
-# schlaegt es fehl, bucht die Bruecke weiterhin, nur ohne Beleg.
-if ! command -v pdftoppm >/dev/null 2>&1; then
-  echo "  installing poppler-utils (receipt rendering) ..."
-  apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq poppler-utils >/dev/null 2>&1 \
-    && echo "  poppler-utils installed." \
-    || echo "  NOTE: poppler-utils could not be installed - bookings work, but no receipts are attached to ezBookkeeping bookings."
-fi
 
 echo "  restarting services ..."
 systemctl daemon-reload 2>/dev/null || true
