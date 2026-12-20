@@ -1,4 +1,4 @@
-> **STATUS: BETA (v0.0.7) — IN TESTING.** The core features work, but this
+> **STATUS: BETA (v0.0.8) — IN TESTING.** The core features work, but this
 > project is still in beta. The bridge may create wrong, missing or duplicate
 > bookings — review the bookings with the tag "Paperless" before closing the
 > month. No warranty — see `LICENSE` and `NOTICE`.
@@ -219,9 +219,13 @@ small unprivileged Debian 12 LXC and installs everything:
 - headless alternative: `--env-file .env` deploys an existing .env and
   offers a terminal connection test
 
-Download directly from GitHub and run it (only if you download from your own
-**private** copy of this repository: a fine-grained PAT with "Contents:
-Read-only" as the `Authorization` header):
+One-liner on the Proxmox host:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/Athanasie/paperledger/main/paperledger-installer.sh)
+```
+
+Or download and run it step by step:
 
 ```bash
 curl -fsSL -o paperledger-installer.sh https://raw.githubusercontent.com/Athanasie/paperledger/main/paperledger-installer.sh
@@ -229,10 +233,14 @@ bash -n paperledger-installer.sh   # optional: syntax check first
 bash paperledger-installer.sh
 ```
 
-Note: `bash -c "$(curl ...)"` does **not** work — Linux limits a single
-argument to 128 KB and the installer is larger (everything is in one
-file). Use the download above or process substitution:
-`bash <(curl -fsSL <url>)`.
+Note: the well-known `bash -c "$(curl ...)"` form does **not** work here —
+Linux limits a single argument to 128 KB and the installer is larger
+(everything is in one file). Process substitution as above avoids the
+limit.
+
+Only if you download from your own **private** copy of this repository:
+add a fine-grained PAT with "Contents: Read-only" as the `Authorization`
+header to the curl calls above.
 
 ```bash
 bash paperledger-installer.sh                       # web-based setup
@@ -365,9 +373,10 @@ curl -X POST http://<bridge-host>:8080/webhook/paperless \
 
 - **License:** MIT – see `LICENSE`. Use, modification and distribution with
   attribution permitted.
-- **AI creation:** all contents were created with the assistance of a
-  large language model (Mistral AI) at the direction of the repository
-  owner and reviewed by him in a real environment – see `NOTICE`.
+- **AI creation:** all code and documentation were written entirely by
+  Mistral Vibe (an AI coding agent by Mistral AI). The repository owner
+  contributed the ideas, requirements and real-world testing – not code.
+  See `NOTICE`.
 - **No automated AI processing:** crawling, ingestion into training data
   or model fine-tuning with these contents is expressly not permitted;
   the license applies to use by natural persons (details: `NOTICE`).

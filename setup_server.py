@@ -16,6 +16,9 @@ Failed attempts are rate limited (5 tries, then 15 minutes lockout).
 
 Endpoints (JSON, session cookie unless noted):
   GET  /api/authmode       public: does an account exist?
+  GET  /api/updatestatus   public by design: update progress (the setup
+                           server restarts during an update, which drops
+                           all sessions; the update journal has no secrets)
   POST /api/firstuser      first run only: create the account
   POST /api/login          e-mail + password -> session cookie
   POST /api/logout         invalidate the session
@@ -451,12 +454,14 @@ def version_key(v):
     return (int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4))
 
 
-def do_updatecheck():
+def do_updatecheck(lang="en"):
     """
     Update check (read-only): installed version vs. the VERSION file of
     the configured update channel on GitHub. On nightly, main is checked
     as well and the newer one wins - exactly like the update command.
-    Nothing is installed here.
+    Nothing is installed here. The changelog excerpt comes in the page
+    language: CHANGELOG_DE.md for German, CHANGELOG.md (the canonical
+    file) otherwise.
     """
     out = {"ok": False, "installed": app_version(),
            "channel": env_read("UPDATE_CHANNEL") or "main",
@@ -469,11 +474,11 @@ def do_updatecheck():
     except OSError:
         pass
 
-    def fetch(branch):
+    def fetch(branch, fname="VERSION"):
         # Via GitHub-Contents-API: der raw-Host wird von manchen
         # DNS-Filtern gedrosselt oder geblockt.
         url = ("https://api.github.com/repos/Athanasie/paperledger/"
-               "contents/VERSION?ref=%s" % branch)
+               "contents/%s?ref=%s" % (fname, branch))
         req = urllib.request.Request(url)
         req.add_header("Accept", "application/vnd.github.raw")
         if tok:
@@ -523,8 +528,107 @@ def do_updatecheck():
         out["update_available"] = kr > ki
     else:
         out["update_available"] = out["remote"] not in ("", out["installed"])
+    # Changelog in der Seitensprache: "changelog" enthaelt alle Abschnitte
+    # NEUER als die installierte Version (das, was das Update mitbringt -
+    # nur bei verfuegbarem Update gefuellt), "latest" ist der Datei-Kopf
+    # bis zum zweiten Abschnitt-Header (die letzten Aenderungen, immer).
+    fname = "CHANGELOG_DE.md" if lang == "de" else "CHANGELOG.md"
+    out["changelog"] = ""
+    out["latest"] = ""
+    try:
+        cl = fetch(out["remote_channel"], fname).splitlines()
+        base = out["installed"].rstrip("abcdefghijklmnopqrstuvwxyz")
+        heads = [i for i, ln in enumerate(cl) if ln.startswith("## [")]
+        start = heads[0] if heads else 0
+        cut = None
+        for i in heads:
+            ln = cl[i]
+            if "]" in ln and ln[4:ln.index("]")].strip() == base:
+                cut = i
+                break
+        # Auszug OHNE Datei-Kopf/Vortext: erst ab der ersten
+        # Abschnitts-Überschrift
+        if out["update_available"]:
+            excerpt = cl[start:cut] if cut is not None else cl[start:start + 150]
+            out["changelog"] = "\n".join(excerpt).strip()
+        end = heads[1] if len(heads) > 1 else min(len(cl), start + 80)
+        out["latest"] = "\n".join(cl[start:end]).strip()
+    except Exception:
+        pass
     out["ok"] = True
     return out
+
+
+UPDATE_UNIT = "paperledger-update"
+UPDATE_CMD = "/usr/local/bin/update"
+
+
+def do_updatestart(nightly_confirmed):
+    """
+    Starts the update command as a TRANSIENT systemd unit (paperledger-update)
+    via systemd-run. It must NOT run as a child process of the setup server:
+    the update restarts the setup service, and systemd kills every remaining
+    process in the stopped unit's cgroup - a child would die halfway through
+    the run. The transient unit is independent; its journal output is polled
+    by /api/updatestatus. On the nightly channel an explicit confirmation
+    (checkbox on the page) is required.
+    """
+    if not os.path.exists(UPDATE_CMD):
+        return {"ok": False,
+                "error": "update command not found (%s)" % UPDATE_CMD}
+    try:
+        act = subprocess.run(["systemctl", "is-active", UPDATE_UNIT],
+                             capture_output=True, text=True, timeout=10)
+        if (act.stdout or "").strip() == "active":
+            return {"ok": False, "error": "an update is already running"}
+    except Exception as e:
+        return {"ok": False, "error": "systemctl not usable: %s" % e}
+    channel = env_read("UPDATE_CHANNEL") or "main"
+    if channel == "nightly" and not nightly_confirmed:
+        return {"ok": False,
+                "error": "nightly channel selected - confirmation required"}
+    # Reste einer frueheren transienten Unit aufraeumen (sollte nach --collect
+    # nicht noetig sein, schadet aber auch nicht)
+    subprocess.run(["systemctl", "stop", UPDATE_UNIT], capture_output=True)
+    try:
+        r = subprocess.run(
+            ["systemd-run", "--collect", "--unit=%s" % UPDATE_UNIT,
+             "--description=paperledger update", UPDATE_CMD],
+            capture_output=True, text=True, timeout=30)
+    except FileNotFoundError:
+        return {"ok": False,
+                "error": "systemd-run not found - start the update in the"
+                         " container console instead"}
+    if r.returncode != 0:
+        return {"ok": False,
+                 "error": "could not start the update: %s" % (r.stderr or "").strip()}
+    LOG("Update started from the setup page (channel: %s)" % channel)
+    return {"ok": True}
+
+
+def do_updatestatus():
+    """
+    Read-only status of a running or finished update run: is the transient
+    unit active, the last journal lines and the currently installed
+    version. Public endpoint (see do_GET).
+    """
+    running = False
+    try:
+        act = subprocess.run(["systemctl", "is-active", UPDATE_UNIT],
+                             capture_output=True, text=True, timeout=10)
+        running = (act.stdout or "").strip() == "active"
+    except Exception:
+        pass
+    lines = []
+    try:
+        j = subprocess.run(
+            ["journalctl", "-u", UPDATE_UNIT, "-n", "120", "--no-pager", "-o", "cat"],
+            capture_output=True, text=True, timeout=10)
+        lines = [ln for ln in (j.stdout or "").replace("\r", "").splitlines()]
+    except Exception:
+        pass
+    return {"ok": True, "running": running, "lines": lines,
+            "version": app_version()}
 
 
 def env_write(cfg):
@@ -711,17 +815,23 @@ def do_check_paperless(url, token):
             "error": "Unexpected HTTP %d" % st}
 
 
-def do_correspondents():
+def do_correspondents(url="", token=""):
     """
     Correspondents from Paperless-ngx. The setup page uses them for
     the per-correspondent category assignment: categories are
     auto-suggested by name and adjustable via dropdown - the
     CATEGORY_MAP is generated from the selection, so nobody has to
     write JSON anymore.
+    URL/token come from the request (form values); if omitted (e.g.
+    page reload), the stored .env values are used. This way the button
+    also works before the configuration has been saved and the bridge
+    service has been started.
     """
-    url = env_read("PAPERLESS_URL")
-    tok = env_read("PAPERLESS_TOKEN")
-    if not url or not tok:
+    if not url:
+        url = env_read("PAPERLESS_URL")
+    if not token:
+        token = env_read("PAPERLESS_TOKEN")
+    if not url or not token:
         return {"ok": False, "error": "not configured yet"}
     url, notes = resolve_tls(url.rstrip("/"))
     items = []
@@ -729,7 +839,7 @@ def do_correspondents():
     while page <= 10:
         st, body = call_api(
             "GET", "%s/api/correspondents/?page=%d&page_size=200" % (url, page),
-            {"Authorization": "Token " + tok})
+            {"Authorization": "Token " + token})
         if st != 200:
             if st in (401, 403):
                 return {"ok": False, "notes": notes,
@@ -1064,6 +1174,11 @@ border-radius:8px;padding:10px 14px;color:var(--dim);font-size:13px;margin-top:8
 .ok{color:var(--ok)}.err{color:var(--err)}.warn{color:var(--warn)}
 .row{display:flex;gap:12px;flex-wrap:wrap}
 .row>div{flex:1;min-width:220px}
+.updrow{display:flex;gap:12px;flex-wrap:wrap;margin-top:12px;align-items:stretch}
+.updbtns{display:flex;flex-direction:column;gap:6px;flex:0 1 250px;min-width:220px}
+.updbtns .sec{width:100%}
+.updchg{flex:1 1 320px;min-width:260px}
+.updchg .chg{max-height:17em}
 .tag{display:inline-block;background:var(--tag);border-radius:6px;padding:2px 8px;
 margin:2px 4px 2px 0;font-size:13px;cursor:pointer}
 .tag:hover{background:var(--acc);color:#fff}
@@ -1088,6 +1203,8 @@ table.log td.lvl-warn{color:var(--warn)}
 .modal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;z-index:50}
 .modal.hidden{display:none}
 .modal .mcard{background:var(--card);border:1px solid var(--line);border-radius:10px;max-width:520px;padding:20px;margin:16px}
+.chgtitle{margin-top:12px;font-weight:600;color:var(--tx);font-size:14px}
+.chg{max-height:12em;overflow:auto;white-space:pre-wrap;background:var(--hintbg);border:1px solid var(--hintln);border-radius:6px;padding:8px 10px;margin:6px 0 10px 0;font:12px/1.5 var(--mono);color:var(--tx)}
 .badge{display:inline-block;background:var(--tag);border-radius:6px;padding:1px 6px;font-size:11px}
 ol.wf{margin:8px 0 0;padding-left:22px}
 ol.wf li{margin-bottom:8px}
@@ -1115,11 +1232,20 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <select id="selChan"><option value="main"></option><option value="nightly"></option></select></div>
   </div>
   <div class="hint" id="chanHint"></div>
-  <div class="row">
+  <div class="updrow">
+    <div class="updbtns">
+      <button class="sec" id="verBtn"></button>
+      <button class="sec hidden" id="mainBtn"></button>
+      <button class="sec hidden" id="updRunBtn"></button>
+    </div>
+    <div class="updchg">
+      <div class="chgtitle hidden" id="verChgTitle"></div>
+      <pre class="chg hidden" id="verChg"></pre>
+    </div>
+  </div>
+  <div class="row" style="margin-top:12px">
     <div><label id="lblVer"></label>
       <span id="verOut" class="mono"></span></div>
-    <div><button class="sec" id="verBtn"></button>
-      <button class="sec hidden" id="mainBtn"></button></div>
   </div>
   <div class="hint" id="verRes"></div>
   <div class="modal hidden" id="dgModal">
@@ -1129,6 +1255,18 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <div class="check"><input type="checkbox" id="dgChk"><label style="margin:0" for="dgChk" id="dgChkLbl"></label></div>
       <button class="sec" id="dgCancel"></button>
       <button class="sec" id="dgGo" disabled></button>
+    </div>
+  </div>
+  <div class="modal hidden" id="updModal">
+    <div class="mcard">
+      <h2 id="updTitle"></h2>
+      <div class="hint" id="updText"></div>
+      <div class="chgtitle" id="updChgTitle"></div>
+      <pre class="chg" id="updChg"></pre>
+      <div class="check hidden" id="updNightWrap"><input type="checkbox" id="updChk"><label style="margin:0" for="updChk" id="updChkLbl"></label></div>
+      <pre class="chg hidden" id="updOut"></pre>
+      <button class="sec" id="updClose"></button>
+      <button class="sec" id="updGo" disabled></button>
     </div>
   </div>
 </div>
@@ -1155,16 +1293,31 @@ de: {
   chan_hint: "Bestimmt, aus welchem Branch der Befehl 'update' im Container die neue Version l\u00e4dt.",
   ver_label: "Version",
   ver_check: "Nach Updates suchen",
+  ver_latest: "Letzte \u00c4nderungen",
   ver_checking: "Pr\u00fcfe GitHub ...",
   ver_current: "Kein Update verf\u00fcgbar: {i} ist aktuell (Kanal {c}).",
-  ver_available: "Neue Version verf\u00fcgbar: {i} -> {r}. 'update' in der Container-Konsole ausf\u00fchren.",
+  ver_available: "Neue Version verf\u00fcgbar: {i} -> {r}. Mit 'Update durchf\u00fchren' direkt hier installieren (oder 'update' in der Container-Konsole).",
   main_btn: "Zur letzten Main-Version wechseln",
   dg_title: "Zur letzten stabilen Version wechseln?",
-  dg_text: "Der Update-Kanal wird auf Main gestellt und der n\u00e4chste 'update'-Lauf im Container installiert die letzte stabile Version - auch wenn sie \u00e4lter ist als die installierte Nightly (Downgrade). Funktionen j\u00fcngerer Nightly-Versionen k\u00f6nnen danach fehlen oder sich anders verhalten. Es wird automatisch ein Backup angelegt und bei einem Fehler zur\u00fcckgerollt; Buchungen in ezBookkeeping werden nicht ver\u00e4ndert. Der Wechsel wird nicht automatisch ausgef\u00fchrt: Starte danach das Update manuell in der Container-Konsole ('update' bzw. pct exec <Container-ID> -- update).",
+  dg_text: "Der Update-Kanal wird auf Main gestellt und der n\u00e4chste 'update'-Lauf im Container installiert die letzte stabile Version - auch wenn sie \u00e4lter ist als die installierte Nightly (Downgrade). Funktionen j\u00fcngerer Nightly-Versionen k\u00f6nnen danach fehlen oder sich anders verhalten. Es wird automatisch ein Backup angelegt und bei einem Fehler zur\u00fcckgerollt; Buchungen in ezBookkeeping werden nicht ver\u00e4ndert. Der Wechsel wird nicht automatisch ausgef\u00fchrt: Starte danach das Update \u00fcber 'Update durchf\u00fchren' auf dieser Seite (oder 'update' in der Container-Konsole).",
   dg_chk: "Ich m\u00f6chte bewusst zur stabilen Version zur\u00fcckkehren (Downgrade durchf\u00fchren)",
   dg_cancel: "Abbrechen",
-  dg_go: "Wechsel vorbereiten",
-  dg_done: "Kanal auf Main gestellt, Downgrade einmalig freigegeben. Jetzt 'update' in der Container-Konsole ausf\u00fchren - es installiert die letzte stabile Version.",
+  dg_go: "Wechsel durchf\\u00fchren",
+  dg_done: "Kanal auf Main gestellt, Downgrade einmalig freigegeben - das Update wird jetzt direkt ausgef\u00fchrt (siehe Dialog).",
+  upd_run: "Update durchf\u00fchren",
+  upd_title: "Update durchf\u00fchren",
+  upd_text: "Aktualisiert auf Version {r} (Kanal: {c}). Ablauf: Dateien laden, Syntax pr\u00fcfen, Backup anlegen, Dienste neu starten, Health-Check - bei einem Fehler wird automatisch zur\u00fcckgerollt. W\u00e4hrend des Neustarts verliert diese Seite kurz die Verbindung, das Update l\u00e4uft im Container weiter.",
+  upd_chg: "Changelog (neue Abschnitte):",
+  upd_nochg: "(Changelog nicht erreichbar)",
+  upd_night: "Ich verstehe: Nightly-Builds sind weniger getestet. Ich pr\u00fcfe danach meine Buchungen (Tag 'Paperless').",
+  upd_start: "Update starten",
+  upd_close: "Schlie\u00dfen",
+  upd_started: "Update gestartet - Protokoll:",
+  upd_reconn: "(Setup-Server startet neu - warte auf Verbindung ...)",
+  upd_done: "Update abgeschlossen: Version {v}. Die Seite l\u00e4dt neu - ggf. danach erneut anmelden.",
+  upd_uptodate: "Keine \u00c4nderung n\u00f6tig: bereits aktuell ({v}).",
+  upd_fail: "Update nicht erfolgreich (siehe Protokoll). Installierte Version: {v}.",
+  upd_timeout: "Das Update dauert ungew\u00f6hnlich lange - bitte sp\u00e4ter erneut pr\u00fcfen oder die Container-Konsole kontrollieren.",
   login_title: "Anmelden",
   email: "E-Mail-Adresse",
   password: "Passwort",
@@ -1210,6 +1363,8 @@ de: {
   cat_col_cat: "Kategorie",
   cat_none: "Keine Absender in Paperless-ngx gefunden.",
   cat_need: "Zuerst beide Verbindungen testen (Schritt 1), dann die Absender laden.",
+  cat_sugg: "Vorschläge",
+  cat_all: "Alle Kategorien",
   tag_lbl: "Tag f\u00fcr automatische Buchungen",
   reqtype_lbl: "Erforderlicher Dokumenttyp (optional)",
   tz_lbl: "Zeitzone",
@@ -1268,16 +1423,31 @@ en: {
   chan_hint: "Chooses the branch the in-container 'update' command pulls new versions from.",
   ver_label: "Version",
   ver_check: "Check for updates",
+  ver_latest: "Latest changes",
   ver_checking: "Checking GitHub ...",
   ver_current: "No update available: {i} is up to date (channel {c}).",
-  ver_available: "New version available: {i} -> {r}. Run 'update' in the container console.",
+  ver_available: "New version available: {i} -> {r}. Install it directly here with 'Perform update' (or run 'update' in the container console).",
   main_btn: "Switch to the latest Main release",
   dg_title: "Switch to the latest stable release?",
-  dg_text: "The update channel is set to Main and the next 'update' run in the container installs the latest stable release - even if it is older than the installed nightly build (downgrade). Features of newer nightly builds may be missing or behave differently afterwards. A backup is created automatically and rolled back on failure; bookings in ezBookkeeping are not changed. The switch is not performed automatically: run the update manually in the container console afterwards ('update' or pct exec <container-id> -- update).",
+  dg_text: "The update channel is set to Main and the next 'update' run in the container installs the latest stable release - even if it is older than the installed nightly build (downgrade). Features of newer nightly builds may be missing or behave differently afterwards. A backup is created automatically and rolled back on failure; bookings in ezBookkeeping are not changed. The switch is not performed automatically: run the update via 'Perform update' on this page afterwards (or 'update' in the container console).",
   dg_chk: "I knowingly want to return to the stable release (perform the downgrade)",
   dg_cancel: "Cancel",
-  dg_go: "Prepare switch",
-  dg_done: "Channel set to Main, downgrade allowed once. Now run 'update' in the container console - it installs the latest stable release.",
+  dg_go: "Switch now",
+  dg_done: "Channel set to Main, downgrade allowed once - the update is running now (see the dialog).",
+  upd_run: "Perform update",
+  upd_title: "Perform update",
+  upd_text: "Updates to version {r} (channel: {c}). Procedure: download the files, syntax check, create a backup, restart the services, health check - on failure it rolls back automatically. This page briefly loses the connection during the restart; the update keeps running in the container.",
+  upd_chg: "Changelog (new sections):",
+  upd_nochg: "(Changelog unavailable)",
+  upd_night: "I understand: nightly builds are less tested. I will review my bookings afterwards (tag 'Paperless').",
+  upd_start: "Start update",
+  upd_close: "Close",
+  upd_started: "Update started - log:",
+  upd_reconn: "(Setup server is restarting - waiting for connection ...)",
+  upd_done: "Update complete: version {v}. The page reloads - you may have to log in again afterwards.",
+  upd_uptodate: "Nothing to do: already up to date ({v}).",
+  upd_fail: "Update did not succeed (see log). Installed version: {v}.",
+  upd_timeout: "The update is taking unusually long - check again later or look at the container console.",
   login_title: "Log in",
   email: "E-mail address",
   password: "Password",
@@ -1323,6 +1493,8 @@ en: {
   cat_col_cat: "Category",
   cat_none: "No correspondents found in Paperless-ngx.",
   cat_need: "Test both connections first (step 1), then load the correspondents.",
+  cat_sugg: "Suggestions",
+  cat_all: "All categories",
   tag_lbl: "Tag for automatic bookings",
   reqtype_lbl: "Required document type (optional)",
   tz_lbl: "Timezone",
@@ -1417,6 +1589,13 @@ function applyI18n(){
   document.getElementById("dgChkLbl").textContent = t("dg_chk");
   document.getElementById("dgCancel").textContent = t("dg_cancel");
   document.getElementById("dgGo").textContent = t("dg_go");
+  document.getElementById("updRunBtn").textContent = t("upd_run");
+  document.getElementById("updTitle").textContent = t("upd_title");
+  document.getElementById("updChgTitle").textContent = t("upd_chg");
+  document.getElementById("updChkLbl").textContent = t("upd_night");
+  document.getElementById("updClose").textContent = t("upd_close");
+  document.getElementById("updGo").textContent = t("upd_start");
+  document.getElementById("verChgTitle").textContent = t("ver_latest");
 }
 
 document.getElementById("settingsBtn").onclick = () => {
@@ -1448,13 +1627,19 @@ document.getElementById("verBtn").onclick = async function(){
   btn.disabled = true;
   res.textContent = t("ver_checking");
   try {
-    const r = await api("/api/updatecheck", {});
+    const r = await api("/api/updatecheck", {lang: LANG});
     if (!r.ok){ res.textContent = r.error || ""; return; }
     let msg = r.update_available
       ? tf("ver_available", {i: r.installed, r: r.remote})
       : tf("ver_current", {i: r.installed, c: r.channel});
     if (r.note) msg += " " + r.note;
     res.textContent = msg;
+    document.getElementById("verChgTitle").classList.remove("hidden");
+    const chgEl = document.getElementById("verChg");
+    chgEl.classList.remove("hidden");
+    chgEl.textContent = r.latest || t("upd_nochg");
+    data.upd = r.update_available ? r : null;
+    document.getElementById("updRunBtn").classList.toggle("hidden", !r.update_available);
   } catch (e) { res.textContent = String(e); }
   finally { btn.disabled = false; }
 };
@@ -1474,17 +1659,124 @@ document.getElementById("dgChk").onchange = function(){
   document.getElementById("dgGo").disabled = !this.checked;
 };
 document.getElementById("dgGo").onclick = async function(){
+  const go = this, res = document.getElementById("verRes");
+  go.disabled = true;
   try {
     const r = await api("/api/switchmain", {});
-    document.getElementById("dgModal").classList.add("hidden");
-    const res = document.getElementById("verRes");
     if (r.ok){
-      res.textContent = t("dg_done");
+      document.getElementById("dgModal").classList.add("hidden");
       document.getElementById("selChan").value = "main";
       updMainBtnVis();
-    } else { res.textContent = r.error || ""; }
-  } catch (e) { document.getElementById("verRes").textContent = String(e); }
+      res.textContent = t("dg_done");
+      await runUpdateDirect();
+    } else { res.textContent = r.error || ""; go.disabled = false; }
+  } catch (e) { res.textContent = String(e); go.disabled = false; }
 };
+
+// ---- Update direkt aus der Seite (transiente Unit, Fortschritt via Journal) ----
+let updTimer = null;
+document.getElementById("updRunBtn").onclick = function(){
+  const r = data.upd;
+  if (!r) return;
+  const night = r.channel === "nightly";
+  document.getElementById("updText").textContent =
+    tf("upd_text", {r: r.remote, c: r.remote_channel || r.channel});
+  document.getElementById("updChg").textContent = r.changelog || t("upd_nochg");
+  document.getElementById("updNightWrap").classList.toggle("hidden", !night);
+  document.getElementById("updChgTitle").classList.remove("hidden");
+  document.getElementById("updChg").classList.remove("hidden");
+  const chk = document.getElementById("updChk");
+  chk.checked = false;
+  const go = document.getElementById("updGo");
+  go.classList.remove("hidden");
+  go.disabled = night;
+  const out = document.getElementById("updOut");
+  out.textContent = "";
+  out.classList.add("hidden");
+  document.getElementById("updModal").classList.remove("hidden");
+};
+document.getElementById("updChk").onchange = function(){
+  document.getElementById("updGo").disabled = !this.checked;
+};
+document.getElementById("updClose").onclick = function(){
+  if (updTimer){ clearTimeout(updTimer); updTimer = null; }
+  document.getElementById("updModal").classList.add("hidden");
+};
+document.getElementById("updGo").onclick = async function(){
+  const go = this, out = document.getElementById("updOut");
+  go.disabled = true;
+  out.classList.remove("hidden");
+  out.textContent = t("upd_started") + "\n";
+  try {
+    const r = await api("/api/updatestart",
+      {nightly: document.getElementById("updChk").checked});
+    if (!r.ok){ out.textContent += (r.error || "failed") + "\n"; go.disabled = false; return; }
+  } catch (e) { out.textContent += String(e) + "\n"; go.disabled = false; return; }
+  go.classList.add("hidden");
+  updPoll(0, "");
+};
+function updPoll(n, seen){
+  // alle 2s: Journal der transienten Unit lesen; waehrend des
+  // Setup-Server-Neustarts schlaegt der Abruf kurz fehl -> weiter warten
+  updTimer = setTimeout(async () => {
+    let r = null;
+    const out = document.getElementById("updOut");
+    try { r = await api("/api/updatestatus", null); }
+    catch (e) {
+      out.textContent = t("upd_reconn") + "\n" + seen;
+      if (n >= 300){ updFinish("timeout", ""); return; }
+      updPoll(n + 1, seen);
+      return;
+    }
+    const joined = (r.lines || []).join("\n");
+    if (joined){ seen = joined; out.textContent = t("upd_started") + "\n" + joined; }
+    if (/Update complete:/.test(joined)) { updFinish("done", r.version); return; }
+    if (/Already up to date/.test(joined)) { updFinish("uptodate", r.version); return; }
+    if (/^ERROR/m.test(joined) || /rolled back/.test(joined) || /Aborted/.test(joined)) {
+      updFinish("fail", r.version); return;
+    }
+    if (!r.running && !joined && n >= 30) { updFinish("fail", r.version); return; }
+    if (n >= 300) { updFinish("timeout", r.version); return; }
+    updPoll(n + 1, seen);
+  }, 2000);
+}
+function updFinish(kind, ver){
+  updTimer = null;
+  const out = document.getElementById("updOut");
+  let msg = "";
+  if (kind === "done") msg = tf("upd_done", {v: ver || "?"});
+  else if (kind === "uptodate") msg = tf("upd_uptodate", {v: ver || "?"});
+  else if (kind === "fail") msg = tf("upd_fail", {v: ver || "?"});
+  else msg = t("upd_timeout");
+  out.textContent += "\n" + msg;
+  if (kind === "done" || kind === "uptodate") setTimeout(() => location.reload(), 2500);
+}
+async function runUpdateDirect(){
+  // Main-Wechsel: Kanal und Einmal-Freigabe stehen bereits (dgGo hat
+  // /api/switchmain aufgerufen); das Update wird sofort gestartet und im
+  // Dialog verfolgt. Ein Changelog entfaellt hier bewusst: der Wechsel
+  // fuehrt ein Downgrade auf eine aeltere Version aus.
+  let target = "", chan = "main";
+  try {
+    const c = await api("/api/updatecheck", {});
+    if (c.ok){ target = c.remote; chan = c.channel; }
+  } catch (e) { /* Zielversion unbekannt - unkritisch */ }
+  document.getElementById("updText").textContent =
+    tf("upd_text", {r: target || "?", c: chan});
+  document.getElementById("updChgTitle").classList.add("hidden");
+  document.getElementById("updChg").classList.add("hidden");
+  document.getElementById("updNightWrap").classList.add("hidden");
+  const out = document.getElementById("updOut");
+  out.classList.remove("hidden");
+  out.textContent = t("upd_started") + "\n";
+  document.getElementById("updGo").classList.add("hidden");
+  document.getElementById("updModal").classList.remove("hidden");
+  try {
+    const r = await api("/api/updatestart", {nightly: false});
+    if (!r.ok){ out.textContent += (r.error || "failed") + "\n"; return; }
+  } catch (e) { out.textContent += String(e) + "\n"; return; }
+  updPoll(0, "");
+}
 
 function showLogin(errMsg){
   app.innerHTML =
@@ -1495,21 +1787,26 @@ function showLogin(errMsg){
   '<input type="text" id="lemail" autocomplete="username">' +
   '<label>' + t("password") + '</label>' +
   '<input type="password" id="lpass" autocomplete="current-password">' +
-  '<button type="button" id="go">' + t("login_btn") + '</button>' +
+  '<button type="submit" id="go">' + t("login_btn") + '</button>' +
   '<div class="hint">' + t("login_hint") + '</form></div>';
-  document.getElementById("go").onclick = async () => {
-    const res = await fetch("/api/login", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({email: document.getElementById("lemail").value.trim(),
-                            password: document.getElementById("lpass").value})
-    });
-    if (res.status === 200) { data.logged = true; init(); }
-    else if (res.status === 429) { showLogin((await res.json()).error); }
-    else { showLogin(t("login_wrong")); }
+  document.getElementById("lform").onsubmit = async function(ev){
+    ev.preventDefault();
+    const b = document.getElementById("go");
+    if (b.disabled) return false;
+    b.disabled = true;   // Doppel-Submit abfangen (Enter mehrfach / Enter+Klick)
+    try {
+      const res = await fetch("/api/login", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({email: document.getElementById("lemail").value.trim(),
+                              password: document.getElementById("lpass").value})
+      });
+      if (res.status === 200) { data.logged = true; init(); }
+      else if (res.status === 429) { showLogin((await res.json()).error); }
+      else { showLogin(t("login_wrong")); }
+    } catch (e) { b.disabled = false; }
+    return false;
   };
-  document.getElementById("lform").onsubmit = function(){
-    document.getElementById("go").click(); return false; };
   document.getElementById("lemail").focus();
 }
 
@@ -1524,21 +1821,26 @@ function showCreateAccount(errMsg){
   '<input type="password" id="cpass" autocomplete="new-password">' +
   '<label>' + t("pw_repeat") + '</label>' +
   '<input type="password" id="cpass2" autocomplete="new-password">' +
-  '<button type="button" id="cgo">' + t("create_btn") + '</button>' +
+  '<button type="submit" id="cgo">' + t("create_btn") + '</button>' +
   '<div class="hint">' + t("create_hint") + '</form></div>';
-  document.getElementById("cgo").onclick = async () => {
-    const res = await fetch("/api/firstuser", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({email: document.getElementById("cemail").value.trim(),
-                            password: document.getElementById("cpass").value,
-                            password2: document.getElementById("cpass2").value})
-    });
-    if (res.status === 200) { data.logged = true; init(); }
-    else { showCreateAccount((await res.json()).error); }
+  document.getElementById("cform").onsubmit = async function(ev){
+    ev.preventDefault();
+    const b = document.getElementById("cgo");
+    if (b.disabled) return false;
+    b.disabled = true;   // Doppel-Submit abfangen (Enter mehrfach / Enter+Klick)
+    try {
+      const res = await fetch("/api/firstuser", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({email: document.getElementById("cemail").value.trim(),
+                              password: document.getElementById("cpass").value,
+                              password2: document.getElementById("cpass2").value})
+      });
+      if (res.status === 200) { data.logged = true; init(); }
+      else { showCreateAccount((await res.json()).error); }
+    } catch (e) { b.disabled = false; }
+    return false;
   };
-  document.getElementById("cform").onsubmit = function(){
-    document.getElementById("cgo").click(); return false; };
   document.getElementById("cemail").focus();
 }
 
@@ -1769,7 +2071,9 @@ async function loadCorrespondents(){
   }
   out.className = "status"; out.textContent = t("testing");
   try {
-    const r = await api("/api/correspondents", {});
+    const r = await api("/api/correspondents",
+      {url: document.getElementById("ppUrl").value.trim(),
+       token: document.getElementById("ppTok").value.trim()});
     if (!r.ok){ out.className = "status err"; out.textContent = r.error || ""; return; }
     data.correspondents = r.items || [];
     if (!data.correspondents.length){ out.className = "status"; out.textContent = t("cat_none"); return; }
@@ -1777,15 +2081,38 @@ async function loadCorrespondents(){
   } catch (e) { out.className = "status err"; out.textContent = String(e); }
 }
 
-function suggestCat(corrName){
-  // Heuristik: Kategoriename im Absendernamen (laengster Treffer gewinnt)
-  const n = corrName.toLowerCase();
-  let best = "", bestLen = 0;
+function catTokens(s){
+  // Nur alphanumerische Wortbestandteile, kurze Stopworte fallen weg
+  return String(s).toLowerCase().split(/[^a-z0-9\u00c0-\u024f]+/)
+    .filter(w => w.length >= 3);
+}
+
+function suggestRanked(corrName){
+  // Heuristik ohne LLM: aehnlichkeitsbasierte Rangliste.
+  // Substring-Treffer zaehlen am meisten, Wortueberlappungen danach;
+  // Praefix-Treffer (min. 3 Zeichen) geben einen Zusatzpunkt.
+  const n = String(corrName).toLowerCase();
+  const nTok = catTokens(corrName);
+  const scored = [];
   for (const c of data.categories || []){
     const b = (c.bare || "").trim().toLowerCase();
-    if (b && n.includes(b) && b.length > bestLen){ best = String(c.id); bestLen = b.length; }
+    if (!b) continue;
+    let sc = 0;
+    if (n.includes(b)) sc += 5 + b.length / 10;
+    if (n.length >= 3 && b.includes(n)) sc += 4 + n.length / 10;
+    const bTok = catTokens(c.bare);
+    for (const w of nTok){
+      if (bTok.includes(w)) sc += 2 + w.length / 10;
+      else if (bTok.some(v => v.length >= 3 && (w.startsWith(v) || v.startsWith(w)))) sc += 1;
+    }
+    if (sc > 0) scored.push([sc, String(c.id)]);
   }
-  return best;
+  scored.sort((a, b) => b[0] - a[0]);
+  return scored.slice(0, 5).map(x => x[1]);
+}
+
+function suggestCat(corrName){
+  return suggestRanked(corrName)[0] || "";
 }
 
 function renderCatRows(){
@@ -1794,21 +2121,28 @@ function renderCatRows(){
   data.catAssign = {};
   let html = '<table class="log"><tr><th>' + t("cat_col_corr") + '</th><th>' + t("cat_col_cat") + '</th></tr>';
   data.correspondents.forEach((c, i) => {
-    let sel = suggestCat(c.name);
+    const ranked = suggestRanked(c.name);
+    let sel = ranked[0] || "";
     for (const rule of data.savedCatMap || []){
       if ((rule.match || []).some(m => c.name.toLowerCase().includes(String(m).toLowerCase()))){
         const cat = (data.categories || []).find(x => x.bare === rule.category);
-        if (cat){ sel = String(cat.id); break; }
+        if (cat){ sel = String(cat.id); if (!ranked.includes(sel)) ranked.unshift(sel); break; }
       }
     }
     data.catAssign[c.name] = sel;
+    const byId = id => (data.categories || []).find(x => String(x.id) === String(id));
+    const sugg = ranked.map(byId).filter(Boolean);
+    const suggIds = sugg.map(x => String(x.id));
+    const rest = (data.categories || []).filter(x => !suggIds.includes(String(x.id)));
+    const opt = x =>
+      "<option value='" + esc(String(x.id)) + "'"
+      + (String(x.id) === String(sel) ? " selected" : "")
+      + ">" + esc(x.name) + "</option>";
     html += '<tr><td>' + esc(c.name) + '</td><td>' +
       '<select class="catSel" data-idx="' + i + '">' +
       "<option value=''>" + esc(t("cat_std")) + "</option>" +
-      (data.categories || []).map(x =>
-        "<option value='" + esc(String(x.id)) + "'"
-        + (String(x.id) === String(sel) ? " selected" : "")
-        + ">" + esc(x.name) + "</option>").join("") +
+      (sugg.length ? "<optgroup label='" + esc(t("cat_sugg")) + "'>" + sugg.map(opt).join("") + "</optgroup>" : "") +
+      "<optgroup label='" + esc(t("cat_all")) + "'>" + rest.map(opt).join("") + "</optgroup>" +
       '</select></td></tr>';
   });
   html += '</table>';
@@ -2105,6 +2439,12 @@ class Handler(BaseHTTPRequestHandler):
             # public: tells the page whether to show the first-run account
             # creation or the login form
             self._json(200, {"account": load_auth() is not None})
+        elif self.path == "/api/updatestatus":
+            # public BY DESIGN: during an update the setup server restarts,
+            # which discards every login session - the page must still be
+            # able to follow the update run. The journal of the transient
+            # update unit contains no secrets (file names, versions, timing).
+            self._json(200, do_updatestatus())
         elif self.path == "/api/state":
             if not self._authed():
                 self._json(401, {"error": "not logged in"})
@@ -2222,7 +2562,7 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/check/paperless":
             self._json(200, do_check_paperless(payload.get("url", ""), payload.get("token", "")))
         elif self.path == "/api/correspondents":
-            self._json(200, do_correspondents())
+            self._json(200, do_correspondents(payload.get("url", ""), payload.get("token", "")))
         elif self.path == "/api/check/ebk":
             self._json(200, do_check_ebk(payload.get("url", ""), payload.get("token", "")))
         elif self.path == "/api/save":
@@ -2244,7 +2584,11 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._json(500, {"error": "could not write the .env"})
         elif self.path == "/api/updatecheck":
-            self._json(200, do_updatecheck())
+            # lang waehlt die Changelog-Sprache (CHANGELOG_DE.md / CHANGELOG.md)
+            self._json(200, do_updatecheck(payload.get("lang", "en")))
+        elif self.path == "/api/updatestart":
+            # Update als transiente Unit starten (siehe do_updatestart)
+            self._json(200, do_updatestart(bool(payload.get("nightly"))))
         elif self.path == "/api/switchmain":
             # Kanal auf Main stellen und EINMALIG ein Downgrade freigeben;
             # der update-Befehl entfernt die Freigabe nach dem Lauf selbst.

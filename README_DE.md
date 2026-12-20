@@ -1,4 +1,4 @@
-> **STATUS: BETA (v0.0.7) — IN TESTPHASE.** Die Kernfunktionen stehen, aber
+> **STATUS: BETA (v0.0.8) — IN TESTPHASE.** Die Kernfunktionen stehen, aber
 > dieses Projekt befindet sich weiterhin in der Beta-Phase. Die Brücke kann
 > falsche, fehlende oder doppelte Buchungen erzeugen — prüfen Sie die
 > Buchungen mit dem Tag „Paperless“, bevor Sie den Monat abschließen.
@@ -221,9 +221,13 @@ alles vollständig automatisch:
 - Alternative ohne Oberfläche: `--env-file .env` spielt eine bestehende
   `.env` ein und bietet einen Verbindungstest im Terminal
 
-Direkt von GitHub laden und ausführen (nur wenn Sie von Ihrer eigenen
-**privaten** Kopie dieses Repositories laden: Fine-grained PAT mit
-„Contents: Read-only" als `Authorization`-Header):
+Einzeiler auf dem Proxmox-Host:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/Athanasie/paperledger/main/paperledger-installer.sh)
+```
+
+Oder Schritt für Schritt herunterladen und ausführen:
 
 ```bash
 curl -fsSL -o paperledger-installer.sh https://raw.githubusercontent.com/Athanasie/paperledger/main/paperledger-installer.sh
@@ -231,10 +235,14 @@ bash -n paperledger-installer.sh   # optional: vorher Syntax pruefen
 bash paperledger-installer.sh
 ```
 
-Hinweis: `bash -c "$(curl ...)"` funktioniert **nicht** — Linux begrenzt ein
-einzelnes Argument auf 128 KB, und der Installer ist größer (alles steckt in
-einer Datei). Stattdessen Download wie oben oder Prozess-Substitution:
-`bash <(curl -fsSL <url>)`.
+Hinweis: Die bekannte Form `bash -c "$(curl ...)"` funktioniert hier
+**nicht** — Linux begrenzt ein einzelnes Argument auf 128 KB, und der
+Installer ist größer (alles steckt in einer Datei). Die
+Prozess-Substitution wie oben umgeht das Limit.
+
+Nur wenn Sie von Ihrer eigenen **privaten** Kopie dieses Repositories
+laden: Fine-grained PAT mit „Contents: Read-only" als
+`Authorization`-Header an die obigen curl-Aufrufe anhängen.
 
 ```bash
 bash paperledger-installer.sh                       # Einrichtung per Weboberfläche
@@ -371,9 +379,10 @@ curl -X POST http://<bruecken-host>:8080/webhook/paperless \
 
 - **Lizenz:** MIT — siehe `LICENSE`. Nutzung, Änderung und Weitergabe mit
   Namensnennung erlaubt.
-- **KI-Erstellung:** Alle Inhalte wurden mit Unterstützung eines großen
-  Sprachmodells (Mistral AI) auf Anweisung des Repository-Inhabers erstellt
-  und von ihm in einer echten Umgebung geprüft — siehe `NOTICE`.
+- **KI-Erstellung:** Der gesamte Code und die gesamte Dokumentation wurden
+  von Mistral Vibe (KI-Coding-Agent von Mistral AI) geschrieben. Der
+  Repository-Inhaber hat die Ideen, Anforderungen und die Testarbeit
+  beigetragen — keinen Code. Siehe `NOTICE`.
 - **Keine automatisierte KI-Verarbeitung:** Crawling, Aufnahme in
   Trainingsdaten oder Nachtrainieren von Modellen mit diesen Inhalten ist
   ausdrücklich nicht gestattet; die Lizenz gilt für die Nutzung durch

@@ -6,6 +6,104 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.8] - 2026-12-20
+
+### Added
+
+- Changelog: German translation `CHANGELOG_DE.md` (the English
+  `CHANGELOG.md` stays canonical). The setup page now shows the latest
+  changes directly after the update check - in the language selected
+  on the page, without opening a file on GitHub - and the update
+  dialog's changelog excerpt uses the page language as well.
+- Setup page: the "Switch to the latest Main release" dialog no longer
+  just prepares the downgrade - after the mandatory confirmation it now
+  starts the update directly and follows it in the same progress dialog
+  (channel switch + one-time downgrade permission, then the update run).
+  The update command consumes the permission and removes it after the
+  run, as before.
+
+- Community files: `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1),
+  `CONTRIBUTING.md` (branch model, code rules, PR checklist),
+  `SECURITY.md` (supported versions, private vulnerability reporting,
+  trust model) and issue templates (bug report and feature request forms,
+  GitHub Discussions link). GitHub's community standards checklist is
+  now complete.
+
+- Setup page: updates can now be started directly from the page. "Check
+  for updates" shows a "Perform update" button when a newer version
+  exists; a dialog shows the changelog of the new sections and - on the
+  nightly channel - requires a mandatory confirmation checkbox. The
+  update runs as a transient systemd unit (paperledger-update, started
+  via systemd-run) so it survives the service restarts it performs;
+  the page follows its journal output and reloads when done (a new
+  login may be required, because the restart discards sessions).
+  /api/updatestatus is public by design for that reason and returns
+  only update log lines, running state and the installed version.
+  The console command `update` keeps working as an alternative.
+
+### Changed
+
+- Setup page / options: the update section follows a two-column layout -
+  the action buttons (check for updates, switch to Main, perform update)
+  on the left, the "Latest changes" box on the right. The version badge
+  and the check result sit below. Columns wrap below ~500 px panel
+  width, so nothing overflows on small screens.
+- Setup page: the per-correspondent category dropdowns now show the top 5
+  name-based suggestions in a separate "Suggestions" group at the top
+  (the best match stays preselected), followed by all categories. The
+  suggestion heuristic now scores substring matches, word overlaps and
+  prefix matches instead of only checking whether the category name is
+  contained in the correspondent name. No LLM involved - pure name
+  similarity. Saved CATEGORY_MAP rules still take precedence.
+
+### Fixed
+
+- Setup page: the changelog excerpts (update dialog and "Latest
+  changes") no longer include the file preamble (title and intro
+  paragraphs). The excerpt now starts at the first section heading
+  ("## [Unreleased]") and, in the update dialog, ends before the
+  section of the installed version - only the concrete changes the
+  update brings are shown. The update dialog text also states the
+  target version clearly ("Updates to version X" instead of the
+  ambiguous "Installs version X").
+- Setup page: pressing Enter in the login and the first-visit account
+  creation form actually submits now. The earlier fix wrapped the fields
+  in a real form but kept the buttons as type="button" - and implicit
+  submission (Enter) only fires for forms WITHOUT a submit button when
+  they have exactly one field; with two or more fields it does nothing.
+  The buttons are real submit buttons now, the logic runs in the submit
+  handler, and the button disables itself for the duration of the
+  request to prevent double submits.
+- Setup page: the "Load correspondents from Paperless-ngx" button now
+  works before the configuration has been saved and the bridge service
+  has been started. `/api/correspondents` previously read URL and token
+  exclusively from the stored .env (which does not exist before the
+  first save), so the button always returned "not configured yet". It
+  now takes the Paperless URL and token from the request (the values
+  in the form) and falls back to the stored .env only when they are
+  omitted - the same pattern as the connection tests.
+- Installer: the console autologin overrides were never uploaded. The
+  autologin block runs right after container creation (before the
+  "Staging files" step) and wrote to `$TMP/stage/` before that directory
+  existed - the heredoc failed, the staged file was missing and the three
+  `pct push` uploads failed (logged in the Proxmox task log). The stage
+  directory is now created together with the temp directory, and a staged
+  file check makes the installer fail loudly if writing an override ever
+  fails again (`pct push` returns 0 even when the upload fails). Only
+  installs without a root password are affected.
+
+### Changed
+
+- README (EN/DE): the installation section now leads with a ready-to-copy
+  one-line install command using process substitution (`bash <(curl ...)`,
+  with the concrete URL). The classic `bash -c "$(curl ...)"` form is
+  explained as non-working for this installer (128 KB single-argument
+  limit); the private-copy PAT note moved to a separate paragraph.
+- Attribution sharpened in README (EN/DE), NOTICE and the GitHub release:
+  the entire code and documentation were written by Mistral Vibe (an AI
+  coding agent by Mistral AI); the repository owner contributed the ideas,
+  requirements and real-world testing, not code.
+
 ## [0.0.7] - 2026-12-20
 
 ### Changed
@@ -277,7 +375,8 @@ and this project adheres to
   light/dark/system theme.
 - README (EN/DE), `env.example`, LICENSE, NOTICE, alpha disclaimer.
 
-[Unreleased]: https://github.com/Athanasie/paperledger/compare/v0.0.5...HEAD
+[Unreleased]: https://github.com/Athanasie/paperledger/compare/v0.0.8...HEAD
+[0.0.8]: https://github.com/Athanasie/paperledger/compare/v0.0.7...v0.0.8
 [0.0.7]: https://github.com/Athanasie/paperledger/compare/v0.0.6...v0.0.7
 [0.0.6]: https://github.com/Athanasie/paperledger/compare/v0.0.5...v0.0.6
 [0.0.5]: https://github.com/Athanasie/paperledger/compare/v0.0.4...v0.0.5
