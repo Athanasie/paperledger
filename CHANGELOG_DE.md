@@ -8,6 +8,15 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.1.0/),
 und dieses Projekt folgt
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Hinzugefügt
+
+- Pull-Request-Vorlage (`.github/PULL_REQUEST_TEMPLATE.md`): Was wurde
+  geändert und warum, verlinktes Issue und eine Checkliste
+  (Nightly-Branch, beide Changelogs, Syntax-Prüfungen, keine Secrets,
+  Projekt-Scope, End-to-End-Installation).
+
 ## [0.0.8] - 2026-12-20
 
 ### Hinzugefügt

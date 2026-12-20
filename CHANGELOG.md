@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Pull request template (`.github/PULL_REQUEST_TEMPLATE.md`): what
+  changed and why, linked issue, and a checklist (nightly branch,
+  both changelogs, syntax checks, no secrets, project scope,
+  end-to-end install).
+
 ## [0.0.8] - 2026-12-20
 
 ### Added
