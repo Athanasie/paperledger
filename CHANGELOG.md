@@ -10,6 +10,13 @@ and this project adheres to
 
 ### Changed
 
+- The account and default-category fields now follow the booking
+  target: with only SparkyBudget selected, the ezBookkeeping fields
+  ("account for expenses", "default category") are hidden (and vice
+  versa) - in the wizard and in the settings. The stored values are
+  kept: hiding only affects the form, and saving an empty field
+  keeps the stored value as before.
+
 - Version scheme: after `0.0.9z` the letter suffix continues with two
   letters (`0.0.9aa`, `0.0.9ab`, ...), spreadsheet-style. The version
   comparison in the setup page and the update command handles

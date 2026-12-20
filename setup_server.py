@@ -5017,9 +5017,9 @@ function render(){
      (data.useMi ? '<div class="hint">' + t("use_mi_note") + '</div>' : '') +
      '</div>';
     html += '<div class="card"><h2>2 &#183; ' + t("steps")[1] + '</h2>' +
-     '<div class="row"><div><label>' + t("acc_lbl") + '</label><select id="acc"></select></div>' +
+     '<div class="row' + (activeEbk() ? '' : ' hidden') + '"><div><label>' + t("acc_lbl") + '</label><select id="acc"></select></div>' +
      '<div><label>' + t("defcat_lbl") + '</label><select id="defcat"></select></div></div>' +
-     '<div class="row"><div><label>' + t("sp_acc_lbl") + '</label><select id="spAcc"></select></div>' +
+     '<div class="row' + (activeSparky() ? '' : ' hidden') + '"><div><label>' + t("sp_acc_lbl") + '</label><select id="spAcc"></select></div>' +
      '<div><label>' + t("sp_defcat_lbl") + '</label><select id="spDefcat"></select></div></div>' +
      '<div class="hint">' + t("cat_hint") + '</div>' +
      (usePp ? catSectionHtml() : '') +
@@ -5094,9 +5094,9 @@ function render(){
      '<div class="hint">' + t("use_tgt_note") + '</div>' +
      (activeEbk() ? '<hr>' + ebkSectionHtml() : '') +
      (activeSparky() ? '<hr>' + sparkySectionHtml() : '') + '<hr>' +
-     '<div class="row"><div><label>' + t("acc_lbl") + '</label><select id="acc"></select></div>' +
+     '<div class="row' + (activeEbk() ? '' : ' hidden') + '"><div><label>' + t("acc_lbl") + '</label><select id="acc"></select></div>' +
      '<div><label>' + t("defcat_lbl") + '</label><select id="defcat"></select></div></div>' +
-     '<div class="row"><div><label>' + t("sp_acc_lbl") + '</label><select id="spAcc"></select></div>' +
+     '<div class="row' + (activeSparky() ? '' : ' hidden') + '"><div><label>' + t("sp_acc_lbl") + '</label><select id="spAcc"></select></div>' +
      '<div><label>' + t("sp_defcat_lbl") + '</label><select id="spDefcat"></select></div></div>' +
      '<div class="hint">' + t("cat_hint") + '</div>' +
      '<div class="row"><div><label>' + t("tz_lbl") + '</label><input type="text" id="tz" value="Europe/Berlin"></div></div>' +

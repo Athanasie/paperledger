@@ -12,6 +12,14 @@ und dieses Projekt folgt
 
 ### Geändert
 
+- Konto- und Standardkategorie-Felder folgen jetzt dem Buchungsziel:
+  Ist nur SparkyBudget ausgewaehlt, werden die ezBookkeeping-Felder
+  ('Konto fuer Ausgaben', 'Standardkategorie') ausgeblendet (und
+  umgekehrt) - im Assistenten und in den Einstellungen. Gespeicherte
+  Werte bleiben erhalten: Das Ausblenden betrifft nur das Formular,
+  und Speichern mit leerem Feld behaelt wie bisher den gespeicherten
+  Wert.
+
 - Versionsschema: Nach `0.0.9z` geht der Buchstaben-Suffix mit zwei
   Buchstaben weiter (`0.0.9aa`, `0.0.9ab`, ...), wie in einer
   Tabellenkalkulation. Der Versionsvergleich in der Einrichtungsseite
