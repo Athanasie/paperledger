@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.8i"
+VERSION="0.0.8j"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -3681,6 +3681,7 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
   </div>
   <div class="row setnav" style="margin:12px 0">
     <div><button class="sec" id="navGeneral"></button></div>
+    <div><button class="sec" id="navUpdates"></button></div>
     <div><button class="sec" id="navMail"></button></div>
   </div>
   <div id="pageGeneral">
@@ -3692,6 +3693,25 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     <div><label id="lblWarn"></label>
       <input type="text" id="warnDays" style="max-width:110px"></div>
   </div>
+  <hr>
+  <h3 id="lbl2fa"></h3>
+  <div class="hint" id="totpState"></div>
+  <div class="row" style="margin-top:10px">
+    <div><button class="sec" id="totpOn"></button></div>
+    <div><button class="sec hidden" id="totpOff"></button></div>
+  </div>
+  <div class="hidden" id="totpBox">
+    <div class="hint" id="totpHint"></div>
+    <div id="totpQr" style="margin:10px 0"></div>
+    <div class="mono" id="totpSecret" style="word-break:break-all"></div>
+    <div class="row" style="margin-top:10px">
+      <div><label id="lblTotpCode"></label><input type="text" id="totpCode" inputmode="numeric" maxlength="6" style="max-width:140px"></div>
+    </div>
+    <button class="sec" id="totpGo"></button>
+    <div class="status" id="totpStatus"></div>
+  </div>
+  </div>
+  <div class="hidden" id="pageUpdates">
   <div class="row">
     <div><label id="lblChan"></label>
       <select id="selChan"><option value="main"></option><option value="nightly"></option></select></div>
@@ -3713,23 +3733,6 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <span id="verOut" class="mono"></span></div>
   </div>
   <div class="hint" id="verRes"></div>
-  <hr>
-  <h3 id="lbl2fa"></h3>
-  <div class="hint" id="totpState"></div>
-  <div class="row" style="margin-top:10px">
-    <div><button class="sec" id="totpOn"></button></div>
-    <div><button class="sec hidden" id="totpOff"></button></div>
-  </div>
-  <div class="hidden" id="totpBox">
-    <div class="hint" id="totpHint"></div>
-    <div id="totpQr" style="margin:10px 0"></div>
-    <div class="mono" id="totpSecret" style="word-break:break-all"></div>
-    <div class="row" style="margin-top:10px">
-      <div><label id="lblTotpCode"></label><input type="text" id="totpCode" inputmode="numeric" maxlength="6" style="max-width:140px"></div>
-    </div>
-    <button class="sec" id="totpGo"></button>
-    <div class="status" id="totpStatus"></div>
-  </div>
   </div>
   <div class="hidden" id="pageMail">
   <div class="hint" id="mailHint" style="margin-top:0"></div>
@@ -3929,6 +3932,7 @@ de: {
   mail_section: "Mail-Konto",
   set_back: "Schlie\u00dfen",
   nav_general: "Allgemein",
+  nav_updates: "Updates",
   totp_hdr: "Zwei-Faktor-Authentifizierung (2FA)",
   totp_label: "2FA-Code (6 Stellen)",
   totp_on: "Aktivieren",
@@ -4105,6 +4109,7 @@ en: {
   mail_section: "Mail account",
   set_back: "Close",
   nav_general: "General",
+  nav_updates: "Updates",
   totp_hdr: "Two-factor authentication (2FA)",
   totp_label: "2FA code (6 digits)",
   totp_on: "Enable",
@@ -4211,6 +4216,7 @@ function applyI18n(){
   document.getElementById("setTitle").textContent = t("settings");
   document.getElementById("setBack").textContent = t("set_back");
   document.getElementById("navGeneral").textContent = t("nav_general");
+  document.getElementById("navUpdates").textContent = t("nav_updates");
   document.getElementById("navMail").textContent = t("mail_section");
   document.getElementById("lbl2fa").textContent = t("totp_hdr");
   document.getElementById("totpOn").textContent = t("totp_on");
@@ -4361,8 +4367,10 @@ async function totpGoFn(){
 
 function showSetPage(p){
   document.getElementById("pageGeneral").classList.toggle("hidden", p !== "general");
+  document.getElementById("pageUpdates").classList.toggle("hidden", p !== "updates");
   document.getElementById("pageMail").classList.toggle("hidden", p !== "mail");
   document.getElementById("navGeneral").classList.toggle("on", p === "general");
+  document.getElementById("navUpdates").classList.toggle("on", p === "updates");
   document.getElementById("navMail").classList.toggle("on", p === "mail");
   if (p === "general") totpLoad();
   if (p === "mail" && data.logged) loadMail(false);
@@ -4376,6 +4384,7 @@ document.getElementById("setBack").onclick = function(){
   document.getElementById("settingsCard").classList.add("hidden");
 };
 document.getElementById("navGeneral").onclick = () => showSetPage("general");
+document.getElementById("navUpdates").onclick = () => showSetPage("updates");
 document.getElementById("navMail").onclick = () => showSetPage("mail");
 document.getElementById("mailSave").onclick = saveMail;
 document.getElementById("mailTest").onclick = testMail;
@@ -5707,7 +5716,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.8i' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.8j' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

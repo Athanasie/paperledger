@@ -77,6 +77,9 @@ and this project adheres to
   byte mode, ECC level M, versions 1-10) and was verified
   module-by-module against a reference implementation; no
   third-party code ships in the product.
+- Settings page: the update channel, version display and the
+  changelog/update actions moved to their own "Updates" sub-page -
+  "General" now holds appearance, language and 2FA only.
 
 ## [0.0.8] - 2026-12-20
 

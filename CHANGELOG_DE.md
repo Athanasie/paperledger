@@ -84,6 +84,10 @@ und dieses Projekt folgt
   (reine Standardbibliothek, Byte-Modus, ECC-Stufe M, Versionen 1-10)
   und wurde Modul für Modul gegen eine Referenz-Implementierung
   geprüft; im Produkt steckt kein Drittanbieter-Code.
+- Einstellungsseite: Update-Kanal, Versionsanzeige und die
+  Changelog-/Update-Aktionen sind auf eine eigene Unterseite
+  „Updates" gewandert - „Allgemein" hält nur noch Darstellung,
+  Sprache und 2FA.
 
 ## [0.0.8] - 2026-12-20
 
