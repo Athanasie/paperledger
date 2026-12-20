@@ -14,6 +14,11 @@ and this project adheres to
   changed and why, linked issue, and a checklist (nightly branch,
   both changelogs, syntax checks, no secrets, project scope,
   end-to-end install).
+- Activity log: the journal of the transient update unit
+  (paperledger-update) is merged into the bridge service log, so
+  update runs (downloads, health check, "Update complete") show up
+  in the activity log as well - previously only the service
+  restarts caused by an update were visible.
 
 ## [0.0.8] - 2026-12-20
 

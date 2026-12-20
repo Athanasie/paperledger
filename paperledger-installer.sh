@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.8a"
+VERSION="0.0.8b"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -2806,8 +2806,11 @@ def do_finish():
 def do_log():
     """
     Activity log: the bridge's own service journal (journalctl -u
-    paperledger). Only what the paperledger service itself logged -
-    nothing is read from Paperless-ngx or ezBookkeeping.
+    paperledger) MERGED with the journal of the transient update unit
+    (paperledger-update) - so update runs (downloads, health check,
+    "Update complete") show up in the activity log as well. Only what
+    paperledger itself logged - nothing is read from Paperless-ngx or
+    ezBookkeeping.
     """
     out = {"ok": False, "items": [], "dry_run": None}
     out["dry_run"] = (env_read("DRY_RUN") or "true").lower() != "false"
@@ -2816,7 +2819,8 @@ def do_log():
         return out
     try:
         r = subprocess.run(
-            ["journalctl", "-u", BRIDGE_SERVICE, "--no-pager", "-n", "200",
+            ["journalctl", "-u", BRIDGE_SERVICE, "-u", UPDATE_UNIT,
+             "--no-pager", "-n", "300",
              "-o", "json", "--output-fields",
              "__REALTIME_TIMESTAMP,PRIORITY,MESSAGE"],
             capture_output=True, text=True, timeout=15)
@@ -3131,7 +3135,7 @@ de: {
   log_none: "Noch keine Eintr\u00e4ge - der Dienst hat bisher keine Vorg\u00e4nge protokolliert.",
   log_dry: "Achtung: Der Dienst l\u00e4uft im Dry-Run - es werden keine Buchungen erzeugt.",
   log_cols: ["Zeit", "Vorgang"],
-  log_hint: "Zeigt ausschlie\u00dflich die Meldungen des eigenen Dienstes (journalctl) - keine Daten aus Paperless-ngx oder ezBookkeeping."
+  log_hint: "Zeigt ausschlie\u00dflich die Meldungen des eigenen Dienstes inklusive Update-L\u00e4ufen (journalctl) - keine Daten aus Paperless-ngx oder ezBookkeeping."
 },
 en: {
   alpha: "BETA SOFTWARE (v__PL_VERSION__) - IN ACTIVE TESTING.",
@@ -3261,7 +3265,7 @@ en: {
   log_none: "No entries yet - the service has not logged any activity so far.",
   log_dry: "Note: the service runs in dry-run mode - no bookings are created.",
   log_cols: ["Time", "Event"],
-  log_hint: "Shows only the messages of the paperledger service itself (journalctl) - no data from Paperless-ngx or ezBookkeeping."
+  log_hint: "Shows only the messages of the paperledger service itself, including update runs (journalctl) - no data from Paperless-ngx or ezBookkeeping."
 }};
 
 let LANG = localStorage.getItem("pl_lang");
@@ -4367,7 +4371,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.8a' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.8b' > "$TMP/stage/VERSION"
 
 
 cat > "$TMP/stage/update" <<'UPDATE_EOF'

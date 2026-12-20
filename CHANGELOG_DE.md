@@ -16,6 +16,11 @@ und dieses Projekt folgt
   geändert und warum, verlinktes Issue und eine Checkliste
   (Nightly-Branch, beide Changelogs, Syntax-Prüfungen, keine Secrets,
   Projekt-Scope, End-to-End-Installation).
+- Aktivitätsprotokoll: das Journal der transienten Update-Unit
+  (paperledger-update) fließt in das Brückendienst-Protokoll mit ein -
+  Update-Läufe (Downloads, Health-Check, „Update complete") erscheinen
+  damit ebenfalls im Protokoll. Vorher waren nur die von einem Update
+  verursachten Dienst-Neustarts sichtbar.
 
 ## [0.0.8] - 2026-12-20
 
