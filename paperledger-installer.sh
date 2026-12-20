@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.7d"
+VERSION="0.0.7e"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -2941,6 +2941,8 @@ de: {
   cat_col_cat: "Kategorie",
   cat_none: "Keine Absender in Paperless-ngx gefunden.",
   cat_need: "Zuerst beide Verbindungen testen (Schritt 1), dann die Absender laden.",
+  cat_sugg: "Vorschläge",
+  cat_all: "Alle Kategorien",
   tag_lbl: "Tag f\u00fcr automatische Buchungen",
   reqtype_lbl: "Erforderlicher Dokumenttyp (optional)",
   tz_lbl: "Zeitzone",
@@ -3054,6 +3056,8 @@ en: {
   cat_col_cat: "Category",
   cat_none: "No correspondents found in Paperless-ngx.",
   cat_need: "Test both connections first (step 1), then load the correspondents.",
+  cat_sugg: "Suggestions",
+  cat_all: "All categories",
   tag_lbl: "Tag for automatic bookings",
   reqtype_lbl: "Required document type (optional)",
   tz_lbl: "Timezone",
@@ -3510,15 +3514,38 @@ async function loadCorrespondents(){
   } catch (e) { out.className = "status err"; out.textContent = String(e); }
 }
 
-function suggestCat(corrName){
-  // Heuristik: Kategoriename im Absendernamen (laengster Treffer gewinnt)
-  const n = corrName.toLowerCase();
-  let best = "", bestLen = 0;
+function catTokens(s){
+  // Nur alphanumerische Wortbestandteile, kurze Stopworte fallen weg
+  return String(s).toLowerCase().split(/[^a-z0-9\u00c0-\u024f]+/)
+    .filter(w => w.length >= 3);
+}
+
+function suggestRanked(corrName){
+  // Heuristik ohne LLM: aehnlichkeitsbasierte Rangliste.
+  // Substring-Treffer zaehlen am meisten, Wortueberlappungen danach;
+  // Praefix-Treffer (min. 3 Zeichen) geben einen Zusatzpunkt.
+  const n = String(corrName).toLowerCase();
+  const nTok = catTokens(corrName);
+  const scored = [];
   for (const c of data.categories || []){
     const b = (c.bare || "").trim().toLowerCase();
-    if (b && n.includes(b) && b.length > bestLen){ best = String(c.id); bestLen = b.length; }
+    if (!b) continue;
+    let sc = 0;
+    if (n.includes(b)) sc += 5 + b.length / 10;
+    if (n.length >= 3 && b.includes(n)) sc += 4 + n.length / 10;
+    const bTok = catTokens(c.bare);
+    for (const w of nTok){
+      if (bTok.includes(w)) sc += 2 + w.length / 10;
+      else if (bTok.some(v => v.length >= 3 && (w.startsWith(v) || v.startsWith(w)))) sc += 1;
+    }
+    if (sc > 0) scored.push([sc, String(c.id)]);
   }
-  return best;
+  scored.sort((a, b) => b[0] - a[0]);
+  return scored.slice(0, 5).map(x => x[1]);
+}
+
+function suggestCat(corrName){
+  return suggestRanked(corrName)[0] || "";
 }
 
 function renderCatRows(){
@@ -3527,21 +3554,28 @@ function renderCatRows(){
   data.catAssign = {};
   let html = '<table class="log"><tr><th>' + t("cat_col_corr") + '</th><th>' + t("cat_col_cat") + '</th></tr>';
   data.correspondents.forEach((c, i) => {
-    let sel = suggestCat(c.name);
+    const ranked = suggestRanked(c.name);
+    let sel = ranked[0] || "";
     for (const rule of data.savedCatMap || []){
       if ((rule.match || []).some(m => c.name.toLowerCase().includes(String(m).toLowerCase()))){
         const cat = (data.categories || []).find(x => x.bare === rule.category);
-        if (cat){ sel = String(cat.id); break; }
+        if (cat){ sel = String(cat.id); if (!ranked.includes(sel)) ranked.unshift(sel); break; }
       }
     }
     data.catAssign[c.name] = sel;
+    const byId = id => (data.categories || []).find(x => String(x.id) === String(id));
+    const sugg = ranked.map(byId).filter(Boolean);
+    const suggIds = sugg.map(x => String(x.id));
+    const rest = (data.categories || []).filter(x => !suggIds.includes(String(x.id)));
+    const opt = x =>
+      "<option value='" + esc(String(x.id)) + "'"
+      + (String(x.id) === String(sel) ? " selected" : "")
+      + ">" + esc(x.name) + "</option>";
     html += '<tr><td>' + esc(c.name) + '</td><td>' +
       '<select class="catSel" data-idx="' + i + '">' +
       "<option value=''>" + esc(t("cat_std")) + "</option>" +
-      (data.categories || []).map(x =>
-        "<option value='" + esc(String(x.id)) + "'"
-        + (String(x.id) === String(sel) ? " selected" : "")
-        + ">" + esc(x.name) + "</option>").join("") +
+      (sugg.length ? "<optgroup label='" + esc(t("cat_sugg")) + "'>" + sugg.map(opt).join("") + "</optgroup>" : "") +
+      "<optgroup label='" + esc(t("cat_all")) + "'>" + rest.map(opt).join("") + "</optgroup>" +
       '</select></td></tr>';
   });
   html += '</table>';
@@ -4031,7 +4065,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.7d' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.7e' > "$TMP/stage/VERSION"
 
 
 cat > "$TMP/stage/update" <<'UPDATE_EOF'

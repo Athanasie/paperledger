@@ -8,6 +8,16 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- Setup page: the per-correspondent category dropdowns now show the top 5
+  name-based suggestions in a separate "Suggestions" group at the top
+  (the best match stays preselected), followed by all categories. The
+  suggestion heuristic now scores substring matches, word overlaps and
+  prefix matches instead of only checking whether the category name is
+  contained in the correspondent name. No LLM involved - pure name
+  similarity. Saved CATEGORY_MAP rules still take precedence.
+
 ### Fixed
 
 - Setup page: the "Load correspondents from Paperless-ngx" button now
