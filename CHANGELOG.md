@@ -47,6 +47,8 @@ and this project adheres to
   Reproduced and verified against the real page code in a JS engine.
 
 ### Changed
+- The page header is just "Paperledger" now - the suffix "setup
+  (Paperless-ngx -> ezBookkeeping)" is gone.
 
 - The account and default-category fields now follow the booking
   target: with only SparkyBudget selected, the ezBookkeeping fields

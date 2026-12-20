@@ -44,6 +44,8 @@ und dieses Projekt folgt
   Seiten-Code in einer JS-Engine reproduziert und verifiziert.
 
 ### Geändert
+- Der Seitenkopf heisst jetzt nur noch 'Paperledger' - der Zusatz
+  'Einrichtung (Paperless-ngx -> ezBookkeeping)' entfaellt.
 
 - Konto- und Standardkategorie-Felder folgen jetzt dem Buchungsziel:
   Ist nur SparkyBudget ausgewaehlt, werden die ezBookkeeping-Felder

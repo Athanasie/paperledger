@@ -4018,7 +4018,7 @@ async function api(path, body) {
 
 function applyI18n(){
   document.getElementById("alphaBox").innerHTML = "<b>" + t("alpha") + "</b> " + t("alpha_text");
-  document.getElementById("subtitle").innerHTML = "&#183; " + t("subtitle");
+  document.getElementById("subtitle").innerHTML = "";
   document.getElementById("settingsBtn").textContent = t("settings");
   document.getElementById("logoutBtn").textContent = t("logout");
   document.getElementById("lblLang").textContent = t("language");

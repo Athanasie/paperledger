@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.9ae"
+VERSION="0.0.9af"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -7159,7 +7159,7 @@ async function api(path, body) {
 
 function applyI18n(){
   document.getElementById("alphaBox").innerHTML = "<b>" + t("alpha") + "</b> " + t("alpha_text");
-  document.getElementById("subtitle").innerHTML = "&#183; " + t("subtitle");
+  document.getElementById("subtitle").innerHTML = "";
   document.getElementById("settingsBtn").textContent = t("settings");
   document.getElementById("logoutBtn").textContent = t("logout");
   document.getElementById("lblLang").textContent = t("language");
@@ -10221,7 +10221,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.9ae' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.9af' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by
