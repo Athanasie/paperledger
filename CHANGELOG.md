@@ -131,6 +131,11 @@ and this project adheres to
 - A "Log out" button next to the settings button in the page header
   - previously logging out was only possible at the end of the
   setup steps.
+- Mail test: if the configured sender address uses a different
+  domain than the SMTP account itself, the test result now warns
+  about it - such mails reliably end up in the spam folder
+  (SPF/DKIM do not match) and should be sent with an address of
+  the SMTP account instead.
 
 ### Fixed
 

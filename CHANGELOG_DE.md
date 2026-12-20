@@ -145,6 +145,10 @@ und dieses Projekt folgt
 - „Abmelden"-Button neben dem Einstellungen-Button in der Kopfzeile
   - vorher war das Abmelden nur am Ende der Einrichtungsschritte
   möglich.
+- Mail-Test: Nutzt die konfigurierte Absender-Adresse eine andere
+  Domain als das SMTP-Konto selbst, warnt der Test jetzt davor -
+  solche Mails landen zuverlässig im Spam (SPF/DKIM passen nicht)
+  und sollten mit einer Adresse des SMTP-Kontos versendet werden.
 
 ### Behoben
 

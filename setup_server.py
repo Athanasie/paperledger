@@ -1273,15 +1273,29 @@ def do_mailtest(recipient):
     if not recipient:
         return {"error": "no login account - unknown recipient"}
     res = {"smtp": "", "imap": ""}
+    # SPF/DKIM-Hinweis: Absender-Domain ungleich SMTP-Konto-Domain ist
+    # die haeufigste Ursache dafuer, dass die Mail zuverlaessig im Spam
+    # landet (der Provider des Empfaengers sieht eine nicht passende
+    # Absender-Domain ohne eigene Signatur).
+    from_dom = (cfg["mail_from"] or "").split("@")[-1].lower()
+    acct_dom = (cfg["smtp_user"] or "").split("@")[-1].lower()
+    dom_warn = ""
+    if cfg["mail_from"] and acct_dom and from_dom != acct_dom:
+        dom_warn = (" WARNING: the sender address domain (%s) differs "
+                    "from the SMTP account domain (%s) - providers "
+                    "spam-filter or rewrite such mails (SPF/DKIM do "
+                    "not match). Use an address of the SMTP account "
+                    "itself as sender, or clear the sender field."
+                    % (from_dom or "?", acct_dom or "?"))
     try:
         smtp_send(cfg, recipient, TEST_MAIL_SUBJECT,
                   "This is a test mail from your PaperLedger setup page.\n"
                   "If you can read this, the mail account works.")
         res["smtp"] = ("ok: test mail sent to %s "
                        "(SMTP puts no copy in the Sent folder - check the "
-                       "recipient's inbox, if in doubt its spam folder)"
-                       % recipient)
-        LOG("Mail test: test mail sent to %s" % recipient)
+                       "recipient's inbox, if in doubt its spam folder)%s"
+                       % (recipient, dom_warn))
+        LOG("Mail test: test mail sent to %s%s" % (recipient, dom_warn))
     except Exception as exc:
         res["smtp"] = "failed: %s" % exc
         LOG("Mail test failed (SMTP): %s" % exc)
