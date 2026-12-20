@@ -108,6 +108,15 @@ and this project adheres to
 
 ### Fixed
 
+- Mail import: order confirmation mails were skipped with "no amount
+  recognized" although the total was right there (e.g.
+  "Gesamtbestellwert: 13.44 €") - the amount extraction only knew
+  invoice-typical keywords. Added shop-typical total keywords (order
+  total, total amount, Gesamtbestellwert, Bestellwert, Gesamt,
+  Betrag, Amount) plus a guard that ignores discount/voucher/coupon
+  lines, so a rebate never gets booked instead of the total. The
+  selftest now covers a shop confirmation (dot decimals, € symbol,
+  several item prices, discount line) and HTML-only mails.
 - The bridge service crashed at startup when the mail import was
   enabled: the startup log line still referenced the sender whitelist
   attribute removed with the blacklist rework (mc.senders), so every

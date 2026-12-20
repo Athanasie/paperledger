@@ -118,6 +118,17 @@ und dieses Projekt folgt
 
 ### Behoben
 
+- Mail-Import: Bestellbestätigungen wurden mit „kein Betrag im
+  Mailtext erkannt" übersprungen, obwohl der Gesamtbetrag klar
+  vorhanden war (z. B. „Gesamtbestellwert: 13.44 €") - die
+  Betragsextraktion kannte nur Rechnungs-typische Stichworte.
+  Ergänzt: Shop-typische Gesamt-Stichworte (order total, total
+  amount, Gesamtbestellwert, Bestellwert, Gesamt, Betrag, Amount)
+  sowie ein Schutz, der Rabatt-/Gutschein-/Coupon-Zeilen ignoriert -
+  der Rabatt wird also nie statt des Gesamtbetrags gebucht. Der
+  Selbsttest deckt jetzt eine Shop-Bestätigung (Punkt-Dezimal,
+  €-Symbol, mehrere Artikelpreise, Rabattzeile) und reine
+  HTML-Mails ab.
 - Der Brückendienst stürzte beim Start ab, wenn der Mail-Import
   aktiviert war: Die Start-Meldung griff noch auf das mit dem
   Blacklist-Umbau entfernte Whitelist-Attribut (mc.senders) zu,

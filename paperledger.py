@@ -340,10 +340,19 @@ class Paperless:
 # Stichworte in Prioritaetsreihenfolge (erste Treffer gewinnen)
 AMOUNT_KEYWORDS = [
     "zu zahlender betrag", "zahlungsbetrag", "amount due", "total due",
-    "grand total", "gesamtbetrag", "gesamtsumme", "endbetrag",
-    "rechnungsbetrag", "rechnungssumme", "balance due", "fällig",
-    "faellig", "summe", "total",
+    "grand total", "order total", "total amount",
+    "gesamtbestellwert", "bestellwert", "gesamtbetrag", "gesamtsumme",
+    "endbetrag", "rechnungsbetrag", "rechnungssumme", "balance due",
+    "fällig", "faellig", "gesamt", "summe",
+    "betrag", "amount", "total",
 ]
+
+# Zeilen mit diesen Markern enthalten KEINEN zu buchenden Gesamtbetrag
+# (Rabatte/Gutscheine wuerden sonst z.B. ueber das Stichwort 'betrag'
+# gezogen werden)
+DISCOUNT_MARKERS = ("rabatt", "discount", "gutschein", "coupon",
+                    "guthaben", "ersparnis", "sie sparen", "you save",
+                    "saved", "gift card")
 
 CURRENCY_RE = re.compile(r"(€|\$|£|EUR|USD|GBP|CHF|Euro)", re.IGNORECASE)
 DATE_DE_RE = re.compile(r"\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b")
@@ -418,7 +427,11 @@ def extract_amount_cents(text: str, strict: bool = True):
     lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
     for keyword in AMOUNT_KEYWORDS:
         for line in lines:
-            if keyword in line.lower():
+            low = line.lower()
+            if keyword in low:
+                # Rabatt-/Gutscheinzeilen sind kein Rechnungsbetrag
+                if any(m in low for m in DISCOUNT_MARKERS):
+                    continue
                 amounts = _amounts_in_line(line)
                 if amounts:
                     return amounts[-1]
@@ -1464,6 +1477,34 @@ def selftest() -> int:
           extract_amount_cents(mail_body_text(msg), strict=True), 14387)
     check("Mail: Datum aus dem Mailtext",
           str(extract_invoice_datetime(mail_body_text(msg))[0]), "2026-03-15")
+
+    # Bestaetigungs-Mails von Shops: Punkt-Dezimal + Euro-Symbol,
+    # mehrere Preise je Artikel, Rabattzeile, Gesamtbestellwert
+    order_mail = (b"From: orders@shop.example\r\n"
+                  b"Subject: Deine Bestellung #8ae9511 ist abgeschlossen!\r\n"
+                  b"Message-ID: <order-1@mail.example>\r\n"
+                  b"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+                  b"Caesar IV\r\n9.99 \xe2\x82\xac 5.45 \xe2\x82\xac\r\n"
+                  b"The Elder Scrolls V: Skyrim\r\n39.99 \xe2\x82\xac 7.99 \xe2\x82\xac\r\n"
+                  b"RABATT \xe2\x80\x93 2026_WINTER_SALE_1 35.64 \xe2\x82\xac\r\n"
+                  b"Gesamtbestellwert: 13.44 \xe2\x82\xac\r\n")
+    omsg = message_from_bytes(order_mail)
+    check("Bestellung: Gesamtbestellwert (Punkt-Dezimal, Euro-Symbol)",
+          extract_amount_cents(mail_body_text(omsg), strict=True), 1344)
+    check("Bestellung: Rabattzeile wird uebersprungen",
+          extract_amount_cents("Rabatt gesamt: 35,64 \u20ac\n"
+                               "Gesamtbestellwert: 13,44 \u20ac", strict=True), 1344)
+    check("Bestellung: Stichwort 'gesamt'",
+          extract_amount_cents("Gesamt: 49,90 EUR", strict=True), 4990)
+    html_mail = (b"From: orders@shop.example\r\n"
+                 b"Subject: Order confirmed\r\n"
+                 b"Message-ID: <order-2@mail.example>\r\n"
+                 b"Content-Type: text/html; charset=utf-8\r\n\r\n"
+                 b"<html><body><p>Order total: <b>13.44 \xe2\x82\xac</b>"
+                 b"</p></body></html>")
+    hmsg = message_from_bytes(html_mail)
+    check("HTML-Mail: enttagter Text liefert den Betrag",
+          extract_amount_cents(mail_body_text(hmsg), strict=True), 1344)
 
     # Mail-Import Phase 2: PDF-Anhang -> Paperless
     pdf_mail = (b"From: Rechnung <rechnung@stadtwerke-musterstadt.de>\r\n"
