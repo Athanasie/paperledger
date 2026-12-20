@@ -58,6 +58,17 @@ und dieses Projekt folgt
   nie an die Seite zurückgegeben; leere Passwort-Felder behalten die
   gespeicherten. Beim Speichern bleiben Kommentare und die
   [server]-Sektion der setup.ini unangetastet.
+- Passwort-Reset, Teil 3 von 3: „Passwort vergessen?" auf der
+  Anmeldeseite verschickt einen Reset-Link per Mail (nutzt das
+  Mail-Konto aus Teil 2). Einmal-Token, 30 Minuten gültig,
+  Anfrage-Drossel pro IP; der Endpunkt antwortet immer ok (keine
+  Account-Enumeration). Die Reset-Seite setzt das neue Passwort und
+  verwirft alle bestehenden Sitzungen. Ohne konfiguriertes Mail-Konto
+  bleibt der Konsolen-Fallback: --reset-login.
+- Einstellungsseite: die Optionen sind jetzt eine eigene Seite mit
+  Navigation („Allgemein" / „Mail-Konto") und Schließen-Button - das
+  Mail-Konto ist damit eine vollwertige Unterseite statt einer
+  ausklappbaren Sektion (Felder und Test-Button unverändert).
 
 ## [0.0.8] - 2026-12-20
 

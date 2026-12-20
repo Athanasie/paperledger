@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.8f"
+VERSION="0.0.8g"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -1769,6 +1769,11 @@ Endpoints (JSON, session cookie unless noted):
                            keep the stored passwords)
   POST /api/mailtest       send a test mail to the login address and,
                            if configured, check the IMAP login/folder
+  GET  /reset              public: password reset page (token via query)
+  POST /api/pwreset-request  public: request a reset link by mail
+                           (always answers ok - no account enumeration)
+  POST /api/pwreset        public: set a new password with a valid token
+                           (single-use, 30 min, invalidates all sessions)
   POST /api/updatecheck    installed vs. remote version (read-only)
   POST /api/switchmain     set channel to main + allow one downgrade
   POST /api/finish         completes the setup; the server keeps running
@@ -1827,6 +1832,18 @@ SESSIONS_LOCK = threading.Lock()
 FAILED = {}
 FAILED_LOCK = threading.Lock()
 TLS_ON = False
+
+# Password reset by mail: single-use tokens (30 min) plus a simple
+# per-IP request throttle. The tokens live in memory only - a service
+# restart invalidates them, which is acceptable for a reset link.
+RESET_TOKENS = {}
+RESET_TOKENS_LOCK = threading.Lock()
+RESET_TTL = 1800
+RESET_MAX = 5
+RESET_WINDOW = 900
+RESET_REQ = {}
+RESET_REQ_LOCK = threading.Lock()
+RESOLVED_PORT = None
 
 
 def norm_email(email):
@@ -1904,6 +1921,37 @@ def fail_register(ip):
 def fail_reset(ip):
     with FAILED_LOCK:
         FAILED.pop(ip, None)
+
+
+def reset_throttled(ip):
+    """Max. RESET_MAX reset requests per IP and RESET_WINDOW seconds."""
+    with RESET_REQ_LOCK:
+        now = time.time()
+        rec = RESET_REQ.get(ip)
+        if not rec or rec[1] < now:
+            RESET_REQ[ip] = [1, now + RESET_WINDOW]
+            return False
+        rec[0] += 1
+        return rec[0] > RESET_MAX
+
+
+def pwreset_token_create(email):
+    tok = secrets.token_urlsafe(32)
+    with RESET_TOKENS_LOCK:
+        now = time.time()
+        for k in [k for k, v in RESET_TOKENS.items() if v[1] < now]:
+            del RESET_TOKENS[k]
+        RESET_TOKENS[tok] = [email, now + RESET_TTL]
+    return tok
+
+
+def pwreset_token_pop(tok):
+    """Consumes the token (single use); None if unknown or expired."""
+    with RESET_TOKENS_LOCK:
+        rec = RESET_TOKENS.pop(tok, None)
+    if rec and rec[1] > time.time():
+        return rec
+    return None
 
 
 def read_password():
@@ -3165,6 +3213,9 @@ textarea{min-height:70px;resize:vertical}
 button{padding:9px 16px;border:0;border-radius:8px;background:var(--acc);
 color:#fff;font:inherit;cursor:pointer;margin-top:10px}
 button.sec{background:var(--tag);color:var(--tx)}
+button.sec.on{border:1px solid var(--acc);color:var(--tx)}
+.setnav{margin-bottom:4px}
+.setnav>div{flex:0 1 auto;min-width:0}
 button:disabled{opacity:.5;cursor:default}
 .hint{background:var(--hintbg);border:1px solid var(--hintln);border-left:3px solid var(--acc);
 border-radius:8px;padding:10px 14px;color:var(--dim);font-size:13px;margin-top:8px}
@@ -3219,6 +3270,15 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
 <button class="sec" id="settingsBtn" style="margin-top:0"></button>
 </div>
 <div class="card hidden" id="settingsCard">
+  <div class="row" style="align-items:center;justify-content:space-between">
+    <h2 id="setTitle" style="margin:0"></h2>
+    <button class="sec" id="setBack"></button>
+  </div>
+  <div class="row setnav" style="margin:12px 0">
+    <div><button class="sec" id="navGeneral"></button></div>
+    <div><button class="sec" id="navMail"></button></div>
+  </div>
+  <div id="pageGeneral">
   <div class="row">
     <div><label id="lblLang"></label>
       <select id="selLang"><option value="de">Deutsch</option><option value="en">English</option></select></div>
@@ -3248,13 +3308,9 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <span id="verOut" class="mono"></span></div>
   </div>
   <div class="hint" id="verRes"></div>
-  <hr>
-  <div class="row">
-    <div><label id="lblMailSec"></label><br>
-      <button class="sec" id="mailToggle" style="margin-top:6px"></button></div>
   </div>
-  <div class="hint" id="mailHint"></div>
-  <div class="hidden" id="mailBox">
+  <div class="hidden" id="pageMail">
+  <div class="hint" id="mailHint" style="margin-top:0"></div>
     <div class="row">
       <div><label id="lblMailUser"></label><input type="text" id="mMailUser" autocomplete="off"></div>
       <div><label id="lblMailFrom"></label><input type="text" id="mMailFrom" autocomplete="off"></div>
@@ -3449,8 +3505,8 @@ de: {
   log_dry: "Achtung: Der Dienst l\u00e4uft im Dry-Run - es werden keine Buchungen erzeugt.",
   log_cols: ["Zeit", "Vorgang"],
   mail_section: "Mail-Konto",
-  mail_open: "\u00d6ffnen",
-  mail_close: "Schlie\u00dfen",
+  set_back: "Schlie\u00dfen",
+  nav_general: "Allgemein",
   mail_hint: "SMTP versendet Mails (u. a. den sp\u00e4teren Passwort-Reset). IMAP ist f\u00fcr die sp\u00e4tere Option reserviert, Rechnungen direkt aus dem Postfach zu laden - jetzt konfigurierbar, gelesen wird es noch nicht. Alternativ l\u00e4sst sich die [mail]-Sektion der setup.ini von Hand bearbeiten.",
   mail_user: "Postfach-Login (gemeinsam)",
   mail_pass: "Postfach-Passwort",
@@ -3473,6 +3529,13 @@ de: {
   mail_saved: "Gespeichert.",
   mail_err: "Fehler beim Speichern des Mail-Kontos",
   mail_to: "Die Testmail geht an die Login-Adresse des PaperLedger-Kontos.",
+  pw_forgot: "Passwort vergessen?",
+  pw_reset_title: "Passwort zur\u00fccksetzen",
+  pw_reset_btn: "Reset-Link senden",
+  pw_sending: "Wird gesendet...",
+  pw_reset_sent: "Wenn die Adresse bekannt ist und ein Mail-Konto eingerichtet wurde, hast du gerade einen Reset-Link erhalten (30 Minuten g\u00fcltig).",
+  pw_reset_hint: "Hinweis ohne Mail-Konto: in der Container-Konsole 'pct exec <CTID> -- python3 /opt/paperledger/setup_server.py --reset-login' ausf\u00fchren - die Einrichtungsseite bietet danach wieder die Kontoerstellung an.",
+  pw_back: "Zur\u00fcck zur Anmeldung",
   log_hint: "Zeigt ausschlie\u00dflich die Meldungen des eigenen Dienstes inklusive Update-L\u00e4ufen (journalctl) - keine Daten aus Paperless-ngx oder ezBookkeeping."
 },
 en: {
@@ -3604,8 +3667,8 @@ en: {
   log_dry: "Note: the service runs in dry-run mode - no bookings are created.",
   log_cols: ["Time", "Event"],
   mail_section: "Mail account",
-  mail_open: "Open",
-  mail_close: "Close",
+  set_back: "Close",
+  nav_general: "General",
   mail_hint: "SMTP sends mails (including the later password reset). IMAP is reserved for the later option to fetch invoices directly from the mailbox - configurable now, nothing reads it yet. Alternatively edit the [mail] section of setup.ini by hand.",
   mail_user: "Mailbox login (shared)",
   mail_pass: "Mailbox password",
@@ -3628,6 +3691,13 @@ en: {
   mail_saved: "Saved.",
   mail_err: "Could not save the mail account",
   mail_to: "The test mail goes to the login address of the PaperLedger account.",
+  pw_forgot: "Forgot password?",
+  pw_reset_title: "Reset password",
+  pw_reset_btn: "Send reset link",
+  pw_sending: "Sending...",
+  pw_reset_sent: "If the address is known and a mail account is configured, you have just received a reset link (valid for 30 minutes).",
+  pw_reset_hint: "Note without a mail account: run 'pct exec <CTID> -- python3 /opt/paperledger/setup_server.py --reset-login' in the container console - the setup page will offer the account creation again afterwards.",
+  pw_back: "Back to login",
   log_hint: "Shows only the messages of the paperledger service itself, including update runs (journalctl) - no data from Paperless-ngx or ezBookkeeping."
 }};
 
@@ -3688,9 +3758,10 @@ function applyI18n(){
   document.getElementById("updClose").textContent = t("upd_close");
   document.getElementById("updGo").textContent = t("upd_start");
   document.getElementById("verChgTitle").textContent = t("ver_latest");
-  document.getElementById("lblMailSec").textContent = t("mail_section");
-  document.getElementById("mailToggle").textContent =
-    document.getElementById("mailBox").classList.contains("hidden") ? t("mail_open") : t("mail_close");
+  document.getElementById("setTitle").textContent = t("settings");
+  document.getElementById("setBack").textContent = t("set_back");
+  document.getElementById("navGeneral").textContent = t("nav_general");
+  document.getElementById("navMail").textContent = t("mail_section");
   document.getElementById("mailHint").textContent = t("mail_hint");
   document.getElementById("lblMailUser").textContent = t("mail_user");
   document.getElementById("lblMailFrom").textContent = t("mail_from");
@@ -3780,17 +3851,23 @@ async function testMail(){
   } finally { b.disabled = false; }
 }
 
+function showSetPage(p){
+  document.getElementById("pageGeneral").classList.toggle("hidden", p !== "general");
+  document.getElementById("pageMail").classList.toggle("hidden", p !== "mail");
+  document.getElementById("navGeneral").classList.toggle("on", p === "general");
+  document.getElementById("navMail").classList.toggle("on", p === "mail");
+  if (p === "mail" && data.logged) loadMail(false);
+}
 document.getElementById("settingsBtn").onclick = function(){
   const card = document.getElementById("settingsCard");
   const open = !card.classList.toggle("hidden");
-  if (open && data.logged) loadMail(false);
+  if (open) showSetPage("general");
 };
-document.getElementById("mailToggle").onclick = async function(){
-  const box = document.getElementById("mailBox");
-  const open = !box.classList.toggle("hidden");
-  this.textContent = t(open ? "mail_close" : "mail_open");
-  if (open) await loadMail(false);
+document.getElementById("setBack").onclick = function(){
+  document.getElementById("settingsCard").classList.add("hidden");
 };
+document.getElementById("navGeneral").onclick = () => showSetPage("general");
+document.getElementById("navMail").onclick = () => showSetPage("mail");
 document.getElementById("mailSave").onclick = saveMail;
 document.getElementById("mailTest").onclick = testMail;
 document.getElementById("selLang").onchange = function(){
@@ -3980,7 +4057,10 @@ function showLogin(errMsg){
   '<label>' + t("password") + '</label>' +
   '<input type="password" id="lpass" autocomplete="current-password">' +
   '<button type="submit" id="go">' + t("login_btn") + '</button>' +
-  '<div class="hint">' + t("login_hint") + '</form></div>';
+  '<div class="hint">' + t("login_hint") + '</form>' +
+  '<div class="hint" style="margin-top:14px"><button class="sec" id="pwForgot" style="margin:0">' +
+  t("pw_forgot") + '</button></div></div>';
+  document.getElementById("pwForgot").onclick = () => showPwReset("");
   document.getElementById("lform").onsubmit = async function(ev){
     ev.preventDefault();
     const b = document.getElementById("go");
@@ -4000,6 +4080,42 @@ function showLogin(errMsg){
     return false;
   };
   document.getElementById("lemail").focus();
+}
+
+function showPwReset(errMsg){
+  app.innerHTML =
+  '<div class="card"><h2>' + t("pw_reset_title") + '</h2>' +
+  (errMsg ? '<div class="status err">' + esc(errMsg) + '</div>' : '') +
+  '<form id="rform">' +
+  '<label>' + t("email") + '</label>' +
+  '<input type="text" id="remail" autocomplete="username">' +
+  '<button type="submit" id="rgo">' + t("pw_reset_btn") + '</button>' +
+  '</form>' +
+  '<div id="rout" class="status"></div>' +
+  '<div class="hint">' + t("pw_reset_hint") + '</div>' +
+  '<div class="hint" style="margin-top:14px"><button class="sec" id="rback" style="margin:0">' +
+  t("pw_back") + '</button></div></div>';
+  document.getElementById("rform").onsubmit = async function(ev){
+    ev.preventDefault();
+    const b = document.getElementById("rgo");
+    if (b.disabled) return false;
+    b.disabled = true;
+    const out = document.getElementById("rout");
+    out.className = "status"; out.textContent = t("pw_sending");
+    try {
+      const res = await fetch("/api/pwreset-request", {method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({email: document.getElementById("remail").value.trim()})});
+      const j = await res.json();
+      if (res.status === 429){ out.className = "status err"; out.textContent = j.error; return false; }
+      out.className = "status ok";
+      out.textContent = t("pw_reset_sent");
+    } catch (e) { out.className = "status err"; out.textContent = String(e); }
+    finally { b.disabled = false; }
+    return false;
+  };
+  document.getElementById("rback").onclick = () => showLogin("");
+  document.getElementById("remail").focus();
 }
 
 function showCreateAccount(errMsg){
@@ -4583,6 +4699,97 @@ init();
 """
 
 
+RESET_PAGE = r"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PaperLedger</title>
+<style>
+ body{font-family:system-ui,"Segoe UI",sans-serif;background:#111418;color:#eee;margin:0}
+ .card{max-width:430px;margin:60px auto;background:#1a1e24;border:1px solid #2a2f36;border-radius:10px;padding:24px}
+ input{width:100%;box-sizing:border-box;padding:9px;margin:6px 0 14px;background:#111418;border:1px solid #2a2f36;border-radius:6px;color:#eee}
+ button{padding:10px 16px;border:0;border-radius:6px;background:#2f6fed;color:#fff;cursor:pointer}
+ .msg{margin-top:14px;padding:10px;border-radius:6px;display:none}
+ .err{background:#3d0f0f;border:1px solid #b91c1c}
+ .ok{background:#0f2d16;border:1px solid #22c55e}
+ a{color:#7aa2f7}
+ .hint{color:#9aa3ad;font-size:.9em;margin-top:14px}
+</style>
+</head>
+<body>
+<div class="card">
+<h2 id="h"></h2>
+<div id="intro" class="hint" style="margin-top:0"></div>
+<form id="f">
+<label id="l1"></label>
+<input type="password" id="p1" autocomplete="new-password">
+<label id="l2"></label>
+<input type="password" id="p2" autocomplete="new-password">
+<button type="submit" id="go"></button>
+</form>
+<div id="out" class="msg"></div>
+</div>
+<script>
+"use strict";
+const T = {
+ en: {h: "New password",
+      intro: "Set a new password for the PaperLedger setup page.",
+      l1: "New password (min. 8 characters)", l2: "Repeat password",
+      go: "Save password",
+      ok: "Password changed. You can log in now.",
+      to_login: "To the login page",
+      err_token: "Invalid or expired reset link."},
+ de: {h: "Neues Passwort",
+      intro: "Lege ein neues Passwort f\u00fcr die PaperLedger-Einrichtungsseite fest.",
+      l1: "Neues Passwort (min. 8 Zeichen)", l2: "Passwort wiederholen",
+      go: "Passwort speichern",
+      ok: "Passwort ge\u00e4ndert. Du kannst dich jetzt anmelden.",
+      to_login: "Zur Anmeldeseite",
+      err_token: "Ung\u00fcltiger oder abgelaufener Reset-Link."}
+};
+const L = (navigator.language || "en").toLowerCase().indexOf("de") === 0 ? "de" : "en";
+const t = k => T[L][k];
+[["h","h"],["intro","intro"],["l1","l1"],["l2","l2"],["go","go"]]
+  .forEach(p => { document.getElementById(p[0]).textContent = t(p[1]); });
+const TOK = __TOKEN__;
+document.getElementById("f").onsubmit = async function(ev){
+  ev.preventDefault();
+  const b = document.getElementById("go");
+  if (b.disabled) return false;
+  b.disabled = true;
+  const out = document.getElementById("out");
+  try {
+    const res = await fetch("/api/pwreset", {method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({token: TOK,
+                            password: document.getElementById("p1").value,
+                            password2: document.getElementById("p2").value})});
+    const j = await res.json();
+    out.style.display = "block";
+    if (res.status === 200) {
+      out.className = "msg ok";
+      out.textContent = t("ok");
+      const a = document.createElement("a");
+      a.href = "/";
+      a.textContent = t("to_login");
+      out.appendChild(document.createElement("br"));
+      out.appendChild(a);
+    } else {
+      out.className = "msg err";
+      out.textContent = j.error || t("err_token");
+      b.disabled = false;
+    }
+  } catch (e) { b.disabled = false; out.style.display = "block";
+               out.className = "msg err"; out.textContent = String(e); }
+  return false;
+};
+</script>
+</body>
+</html>
+"""
+
+
 # ---------------------------------------------------------------------------
 # HTTP server
 # ---------------------------------------------------------------------------
@@ -4625,6 +4832,18 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path.startswith("/reset"):
+            # public: password reset page. The token is embedded as a
+            # JSON string - json.dumps() defuses any injected characters.
+            token = urllib.parse.parse_qs(
+                urllib.parse.urlsplit(self.path).query).get("token", [""])[0]
+            body = RESET_PAGE.replace("__TOKEN__", json.dumps(token)).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
         elif self.path == "/api/authmode":
@@ -4749,6 +4968,59 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if self.path == "/api/pwreset-request":
+            # public BY DESIGN (the login is lost, after all): asks for a
+            # reset link by mail. Throttled per IP; the answer is always
+            # ok so the endpoint cannot be used to enumerate accounts.
+            ip = self.client_address[0]
+            if reset_throttled(ip):
+                self._json(429, {"error": "Too many reset requests. Try again later."})
+                return
+            payload = self._body()
+            email = norm_email(payload.get("email", ""))
+            a = load_auth()
+            if a and hmac.compare_digest(email, a["email"]):
+                cfg = mail_config()
+                if cfg["smtp_host"]:
+                    tok = pwreset_token_create(email)
+                    scheme = "https" if TLS_ON else "http"
+                    link = "%s://%s:%d/reset?token=%s" % (
+                        scheme, container_ip(), RESOLVED_PORT or SETUP_PORT, tok)
+                    body = ("Hello,\n\n"
+                            "a new password was requested for the PaperLedger "
+                            "setup page.\n"
+                            "Open the following link within 30 minutes to set it:\n\n"
+                            "%s\n\n"
+                            "The request came from IP address %s.\n"
+                            "If you did not request this, you can ignore this mail.\n"
+                            % (link, ip))
+                    try:
+                        smtp_send(cfg, email, "PaperLedger: password reset", body)
+                        LOG("Password reset mail sent to the stored login address")
+                    except Exception as exc:
+                        LOG("Password reset mail could not be sent: %s" % exc)
+            self._json(200, {"ok": True})
+            return
+        if self.path == "/api/pwreset":
+            # public: set a new password with a valid single-use token
+            payload = self._body()
+            rec = pwreset_token_pop(payload.get("token", ""))
+            if not rec:
+                self._json(400, {"error": "Invalid or expired reset link."})
+                return
+            password = payload.get("password", "")
+            if len(password) < 8:
+                self._json(400, {"error": "Password too short (min. 8 characters)."})
+                return
+            if password != payload.get("password2", ""):
+                self._json(400, {"error": "Passwords do not match."})
+                return
+            write_auth(rec[0], password)
+            with SESSIONS_LOCK:
+                SESSIONS.clear()
+            LOG("Password reset completed - all sessions invalidated")
+            self._json(200, {"ok": True})
+            return
         if not self._authed():
             self._json(401, {"error": "not logged in"})
             return
@@ -4815,6 +5087,8 @@ def main():
     if "--reset-login" in sys.argv:
         sys.exit(cmd_reset_login())
     global TLS_ON
+    global RESOLVED_PORT
+    RESOLVED_PORT = None
     if load_auth() is None:
         LOG("No login account yet (%s missing)." % AUTH_PATH)
         LOG("The setup page will offer to create the account on first visit.")
@@ -4825,6 +5099,7 @@ def main():
         port = int(ini_read("server", "listen_port", str(SETUP_PORT)))
     except ValueError:
         port = SETUP_PORT
+    RESOLVED_PORT = port
     cert = ini_read("server", "tls_cert", os.environ.get("SETUP_TLS_CERT", ""))
     key = ini_read("server", "tls_key", os.environ.get("SETUP_TLS_KEY", ""))
     scheme = "http"
@@ -4851,7 +5126,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.8f' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.8g' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

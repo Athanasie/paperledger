@@ -52,6 +52,17 @@ and this project adheres to
   configured). Passwords are never returned to the page; empty
   password fields keep the stored ones. Saving preserves comments
   and the [server] section of setup.ini.
+- Password reset, part 3 of 3: "Forgot password?" on the login page
+  sends a reset link by mail (uses the mail account from part 2).
+  Single-use token, valid for 30 minutes, per-IP request throttle;
+  the endpoint always answers ok (no account enumeration). The
+  reset page sets the new password and invalidates every existing
+  session. Without a configured mail account the console fallback
+  stays: --reset-login.
+- Settings page: the options are now a real page with its own
+  navigation ("General" / "Mail account") and a close button - the
+  mail account is a full sub-page now instead of a collapsible
+  section (fields and test button unchanged).
 
 ## [0.0.8] - 2026-12-20
 
