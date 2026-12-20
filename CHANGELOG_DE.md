@@ -134,6 +134,17 @@ und dieses Projekt folgt
   und auf dem neuen Gerät neu aktivieren liefert neue Codes). Der
   Konsolen-Fallback (--disable-2fa) und der 2FA-Tag in der
   Accountliste bleiben unverändert.
+- Mail-Test: Testmails tragen jetzt die vorgeschriebenen Date- und
+  Message-ID-Kopfzeilen (RFC 5322) - ohne sie schoben viele
+  Provider die Mail still in den Spam-Ordner. Ist ein
+  IMAP-Postfach konfiguriert, durchsucht der Test das Postfach
+  (inkl. Junk/Spam) nach der Testmail und verifiziert damit die
+  tatsächliche Zustellung - und der Ergebnistext erklärt, dass SMTP
+  bewusst keine Kopie im Ordner „Gesendet" ablegt (Mail-Client-
+  Funktion, kein Fehler).
+- „Abmelden"-Button neben dem Einstellungen-Button in der Kopfzeile
+  - vorher war das Abmelden nur am Ende der Einrichtungsschritte
+  möglich.
 
 ### Behoben
 

@@ -121,6 +121,16 @@ and this project adheres to
   shows a warning with instructions (disable + re-enable 2FA on the
   new device generates fresh codes). The console fallback
   (--disable-2fa) and the account list tag stay unchanged.
+- Mail test: test mails now carry the required Date and Message-ID
+  headers (RFC 5322) - without them many providers silently moved
+  the mail into the spam folder. If an IMAP mailbox is configured,
+  the test now also searches the mailbox (including Junk/Spam) for
+  the test mail after sending, so it verifies the actual delivery -
+  and the result text explains that SMTP deliberately puts no copy
+  into the Sent folder (a mail client feature, not an error).
+- A "Log out" button next to the settings button in the page header
+  - previously logging out was only possible at the end of the
+  setup steps.
 
 ### Fixed
 

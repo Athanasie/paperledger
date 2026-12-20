@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.8o"
+VERSION="0.0.8p"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -1898,6 +1898,7 @@ import sys
 import tempfile
 import threading
 import time
+import email.utils
 import urllib.parse
 import urllib.request
 import urllib.error
@@ -2925,6 +2926,9 @@ def mail_config():
     }
 
 
+TEST_MAIL_SUBJECT = "PaperLedger test mail"
+
+
 def smtp_send(cfg, to_addr, subject, body):
     """Send a plain-text mail via the configured SMTP account (stdlib
     smtplib; ssl/starttls/none). Raises RuntimeError with a clear
@@ -2940,10 +2944,16 @@ def smtp_send(cfg, to_addr, subject, body):
     from_addr = cfg["mail_from"] or cfg["smtp_user"]
     if not from_addr:
         raise RuntimeError("mail account not configured (sender address)")
+    # Date und Message-ID sind Pflicht (RFC 5322) - ohne sie sortieren
+    # viele Provider die Mail still in den Spamordner oder verwerfen sie.
+    domain = from_addr.split("@")[-1] if "@" in from_addr else "paperledger.local"
     msg = ("From: %s\r\nTo: %s\r\nSubject: %s\r\n"
+           "Date: %s\r\nMessage-ID: %s\r\n"
            "MIME-Version: 1.0\r\n"
            "Content-Type: text/plain; charset=utf-8\r\n\r\n%s"
-           % (from_addr, to_addr, subject, body))
+           % (from_addr, to_addr, subject,
+              email.utils.formatdate(localtime=True),
+              email.utils.make_msgid(domain=domain), body))
     if mode == "ssl":
         server = smtplib.SMTP_SSL(host, port, timeout=20)
     else:
@@ -3076,10 +3086,13 @@ def do_mailtest(recipient):
         return {"error": "no login account - unknown recipient"}
     res = {"smtp": "", "imap": ""}
     try:
-        smtp_send(cfg, recipient, "PaperLedger test mail",
+        smtp_send(cfg, recipient, TEST_MAIL_SUBJECT,
                   "This is a test mail from your PaperLedger setup page.\n"
                   "If you can read this, the mail account works.")
-        res["smtp"] = "ok: test mail sent to %s" % recipient
+        res["smtp"] = ("ok: test mail sent to %s "
+                       "(SMTP puts no copy in the Sent folder - check the "
+                       "recipient's inbox, if in doubt its spam folder)"
+                       % recipient)
         LOG("Mail test: test mail sent to %s" % recipient)
     except Exception as exc:
         res["smtp"] = "failed: %s" % exc
@@ -3097,13 +3110,41 @@ def do_mailtest(recipient):
                     im.starttls()
             try:
                 im.login(cfg["imap_user"], cfg["imap_pass"])
-                typ, data = im.select(cfg["imap_folder"] or "INBOX", readonly=True)
                 folder = cfg["imap_folder"] or "INBOX"
+                typ, data = im.select(folder, readonly=True)
                 if typ != "OK":
                     res["imap"] = "failed: folder '%s' not selectable" % folder
                 else:
                     res["imap"] = "ok: login works, folder '%s' exists (%s mails)" % (
                         folder, (data[0] or b"0").decode("ascii", "replace"))
+                    # Echter Zustelltest: die soeben versandte Testmail im
+                    # Postfach suchen (nur treffend, wenn das konfigurierte
+                    # Postfach auch der Empfaenger ist). Spamordner mit
+                    # durchsuchen - dorthin sortiert der Provider sie gern.
+                    for fold in (folder, "Junk", "Spam"):
+                        try:
+                            typ2, _ = im.select(fold, readonly=True)
+                            if typ2 != "OK":
+                                continue
+                            found = False
+                            for _ in range(2):        # Zustellung dauert oft ein paar Sekunden
+                                typ3, data3 = im.search(None, "SUBJECT",
+                                                        '"%s"' % TEST_MAIL_SUBJECT)
+                                if typ3 == "OK" and (data3[0] or b"").split():
+                                    found = True
+                                    break
+                                time.sleep(3)
+                            if found:
+                                res["imap"] += (" - test mail found in '%s' "
+                                                "(delivery works)" % fold)
+                                break
+                            if fold != folder:
+                                res["imap"] += (" - test mail NOT found "
+                                                "(yet) - if the configured "
+                                                "mailbox is the recipient, "
+                                                "check its spam folder")
+                        except imaplib.IMAP4.error:
+                            continue
             finally:
                 try:
                     im.logout()
@@ -3912,7 +3953,10 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
 <div class="alpha" id="alphaBox"></div>
 <div class="toprow">
 <h1>Paperledger <small id="subtitle"></small></h1>
+<div style="display:flex;gap:8px;flex-wrap:wrap">
 <button class="sec" id="settingsBtn" style="margin-top:0"></button>
+<button class="sec hidden" id="logoutBtn" style="margin-top:0"></button>
+</div>
 </div>
 <div class="card hidden" id="settingsCard">
   <div class="row" style="align-items:center;justify-content:space-between">
@@ -4249,7 +4293,7 @@ de: {
   mail_test: "Testmail senden + IMAP pr\u00fcfen",
   mail_saved: "Gespeichert.",
   mail_err: "Fehler beim Speichern des Mail-Kontos",
-  mail_to: "Die Testmail geht an die Login-Adresse des PaperLedger-Kontos.",
+  mail_to: "Die Testmail geht an die Login-Adresse des PaperLedger-Kontos. SMTP legt bewusst keine Kopie im Ordner \\u201eGesendet\\u201c ab - pr\\u00fcfe den Posteingang der Login-Adresse (und dort im Zweifel den Spam-Ordner). Ist ein Postfach (IMAP) konfiguriert, sucht der Test die Mail dort selbst.",
   pw_forgot: "Passwort vergessen?",
   pw_reset_title: "Passwort zur\u00fccksetzen",
   pw_reset_btn: "Reset-Link senden",
@@ -4461,7 +4505,7 @@ en: {
   mail_test: "Send test mail + check IMAP",
   mail_saved: "Saved.",
   mail_err: "Could not save the mail account",
-  mail_to: "The test mail goes to the login address of the PaperLedger account.",
+  mail_to: "The test mail goes to the login address of the PaperLedger account. SMTP deliberately puts no copy in the Sent folder - check the inbox of the login address (and, if in doubt, its spam folder). If a mailbox (IMAP) is configured, the test searches for the mail there itself.",
   pw_forgot: "Forgot password?",
   pw_reset_title: "Reset password",
   pw_reset_btn: "Send reset link",
@@ -4529,6 +4573,7 @@ function applyI18n(){
   document.getElementById("alphaBox").innerHTML = "<b>" + t("alpha") + "</b> " + t("alpha_text");
   document.getElementById("subtitle").innerHTML = "&#183; " + t("subtitle");
   document.getElementById("settingsBtn").textContent = t("settings");
+  document.getElementById("logoutBtn").textContent = t("logout");
   document.getElementById("lblLang").textContent = t("language");
   document.getElementById("lblTheme").textContent = t("appearance");
   const th = document.getElementById("selTheme");
@@ -5175,6 +5220,8 @@ function showCreateAccount(errMsg){
 async function logout(){
   await fetch("/api/logout", {method: "POST"});
   data.logged = false;
+  document.getElementById("logoutBtn").classList.add("hidden");
+  document.getElementById("settingsCard").classList.add("hidden");
   showLogin("");
 }
 
@@ -5696,6 +5743,7 @@ async function init(){
   try {
     data.state = await api("/api/state");
     data.logged = true;
+    document.getElementById("logoutBtn").classList.remove("hidden");
     render();
     prefillForm();
   } catch (e) { showLogin(""); }
@@ -6451,7 +6499,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.8o' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.8p' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by
