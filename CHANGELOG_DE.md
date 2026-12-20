@@ -10,6 +10,8 @@ und dieses Projekt folgt
 
 ## [Unreleased]
 
+## [0.0.9] - 2026-12-20
+
 ### Hinzugefügt
 
 - Pull-Request-Vorlage (`.github/PULL_REQUEST_TEMPLATE.md`): Was wurde

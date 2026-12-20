@@ -1,4 +1,4 @@
-> **STATUS: BETA (v0.0.8) — IN TESTPHASE.** Die Kernfunktionen stehen, aber
+> **STATUS: BETA (v0.0.9) — IN TESTPHASE.** Die Kernfunktionen stehen, aber
 > dieses Projekt befindet sich weiterhin in der Beta-Phase. Die Brücke kann
 > falsche, fehlende oder doppelte Buchungen erzeugen — prüfen Sie die
 > Buchungen mit dem Tag „Paperless“, bevor Sie den Monat abschließen.

@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.8q"
+VERSION="0.0.9"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -6513,7 +6513,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.8q' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.9' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

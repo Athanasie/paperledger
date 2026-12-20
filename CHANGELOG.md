@@ -8,6 +8,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.0.9] - 2026-12-20
+
 ### Added
 
 - Pull request template (`.github/PULL_REQUEST_TEMPLATE.md`): what
