@@ -10,6 +10,15 @@ and this project adheres to
 
 ### Fixed
 
+- The update popup never showed: the notice modal was accidentally
+  nested INSIDE the update modal in the page markup. It opened as
+  designed, but stayed invisible inside its hidden parent element -
+  no JavaScript error, which is why every previous check passed (the
+  server delivered the notice, the logic opened the modal). The modal
+  is now a sibling. A new structure check (modals must never nest)
+  runs against the page source and the served page, so this class of
+  bug cannot slip through again.
+
 - HTML mails whose invoice amount only appears in a table card (label
   and value in separate cells, e.g. "Rechnungsbetrag" | "24,90 EUR")
   were skipped with "no amount found in the mail text": the HTML-to-

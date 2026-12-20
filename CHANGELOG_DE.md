@@ -12,6 +12,16 @@ und dieses Projekt folgt
 
 ### Behoben
 
+- Das Update-PopUp erschien nie: Das Hinweis-Modal war im Seiten-Markup
+  versehentlich INNERHALB des Update-Modals verschachtelt. Es öffnete
+  sich planmäßig, blieb aber im unsichtbaren Elternelement verborgen -
+  ohne jeden JavaScript-Fehler, weshalb jede bisherige Prüfung grün
+  blieb (der Server lieferte den Hinweis, die Logik öffnete das Modal).
+  Das Modal ist jetzt ein eigenständiges Element. Ein neuer
+  Struktur-Check (Modals dürfen nie ineinander liegen) läuft gegen den
+  Seiten-Quelltext und die ausgelieferte Seite, damit sich diese
+  Fehlerklasse nie wieder einschleichen kann.
+
 - HTML-Mails, deren Rechnungsbetrag nur in einer Karten-Tabelle steht
   (Label und Wert in getrennten Zellen, z.B. 'Rechnungsbetrag' |
   '24,90 EUR'), wurden mit 'kein Betrag im Mailtext erkannt'

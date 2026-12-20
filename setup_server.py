@@ -3300,15 +3300,6 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     </div>
   </div>
   <div class="modal hidden" id="updModal">
-  <div class="modal hidden" id="noteModal">
-    <div class="mcard">
-      <h2 id="noteTitle"></h2>
-      <div class="hint" id="noteText"></div>
-      <div class="chgtitle" id="noteChgTitle"></div>
-      <pre class="chg" id="noteChg"></pre>
-      <button class="sec" id="noteClose"></button>
-    </div>
-  </div>
     <div class="mcard">
       <h2 id="updTitle"></h2>
       <div class="hint" id="updText"></div>
@@ -3318,6 +3309,15 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <pre class="chg hidden" id="updOut"></pre>
       <button class="sec" id="updClose"></button>
       <button class="sec" id="updGo" disabled></button>
+    </div>
+  </div>
+  <div class="modal hidden" id="noteModal">
+    <div class="mcard">
+      <h2 id="noteTitle"></h2>
+      <div class="hint" id="noteText"></div>
+      <div class="chgtitle" id="noteChgTitle"></div>
+      <pre class="chg" id="noteChg"></pre>
+      <button class="sec" id="noteClose"></button>
     </div>
   </div>
 </div>
