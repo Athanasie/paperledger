@@ -10,6 +10,16 @@ und dieses Projekt folgt
 
 ## [Unreleased]
 
+### Behoben
+
+- Update-Seite: „Letzte Änderungen" war nach einem Release leer - die
+  Box zeigte nur die leere Überschrift `[Unreleased]`. Sie zeigt
+  jetzt den neuesten Changelog-Abschnitt MIT Inhalt (direkt nach
+  einem Release der aktuelle Release, sobald Nightly-Arbeit
+  anfällt, die Unreleased-Einträge). Auch der Changelog-Auszug im
+  Update-Dialog überspringt leere Abschnitte - auch dort erscheint
+  keine nackte `[Unreleased]`-Überschrift mehr.
+
 ## [0.0.9] - 2026-12-20
 
 ### Hinzugefügt

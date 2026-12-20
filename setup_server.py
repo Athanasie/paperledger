@@ -1458,8 +1458,8 @@ def do_updatecheck(lang="en"):
         out["update_available"] = out["remote"] not in ("", out["installed"])
     # Changelog in der Seitensprache: "changelog" enthaelt alle Abschnitte
     # NEUER als die installierte Version (das, was das Update mitbringt -
-    # nur bei verfuegbarem Update gefuellt), "latest" ist der Datei-Kopf
-    # bis zum zweiten Abschnitt-Header (die letzten Aenderungen, immer).
+    # nur bei verfuegbarem Update gefuellt), "latest" ist der neueste
+    # Abschnitt MIT Inhalt (die letzten Aenderungen, immer).
     fname = "CHANGELOG_DE.md" if lang == "de" else "CHANGELOG.md"
     out["changelog"] = ""
     out["latest"] = ""
@@ -1475,12 +1475,27 @@ def do_updatecheck(lang="en"):
                 cut = i
                 break
         # Auszug OHNE Datei-Kopf/Vortext: erst ab der ersten
-        # Abschnitts-Überschrift
+        # Abschnitts-Überschrift. Leere Abschnitte (z. B. [Unreleased]
+        # direkt nach einem Release) werden uebersprungen.
         if out["update_available"]:
-            excerpt = cl[start:cut] if cut is not None else cl[start:start + 150]
-            out["changelog"] = "\n".join(excerpt).strip()
-        end = heads[1] if len(heads) > 1 else min(len(cl), start + 80)
-        out["latest"] = "\n".join(cl[start:end]).strip()
+            if cut is not None:
+                bounds = [h for h in heads if start <= h < cut] + [cut]
+                sections = []
+                for a, b in zip(bounds, bounds[1:]):
+                    body = "\n".join(cl[a + 1:b]).strip()
+                    if body:
+                        sections.append(cl[a] + "\n" + body)
+                out["changelog"] = "\n\n".join(sections)
+            else:
+                out["changelog"] = "\n".join(cl[start:start + 150]).strip()
+        # Letzte Aenderungen: der neueste Abschnitt MIT Inhalt. Direkt
+        # nach einem Release ist [Unreleased] noch leer - dann den
+        # neuesten Release-Abschnitt zeigen statt einer leeren Überschrift.
+        first_end = heads[1] if len(heads) > 1 else min(len(cl), start + 80)
+        latest_start, latest_end = start, first_end
+        if "\n".join(cl[start + 1:first_end]).strip() == "" and len(heads) > 2:
+            latest_start, latest_end = heads[1], heads[2]
+        out["latest"] = "\n".join(cl[latest_start:latest_end]).strip()
     except Exception:
         pass
     out["ok"] = True

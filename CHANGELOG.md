@@ -8,6 +8,16 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- Update page: "Latest changes" was empty after a release - the box
+  showed only the empty `[Unreleased]` heading. It now shows the
+  newest changelog section that has content (the current release
+  right after a release, the unreleased entries once nightly work
+  accumulates). The changelog excerpt in the update dialog skips
+  empty sections as well, so no bare `[Unreleased]` heading shows
+  up there either.
+
 ## [0.0.9] - 2026-12-20
 
 ### Added
