@@ -106,7 +106,8 @@ und dieses Projekt folgt
   erhalten. Durch einen Selftest und einen Rauch-Test abgedeckt.
 
 ### Hinzugefügt
-- Reset-Knopf auf der Allgemein-Einstellungsseite: Loescht die
+- Reset-Knopf auf der Allgemein-Einstellungsseite (in Signalfarbe Rot,
+  wie auch der Bestaetigen-Knopf im Dialog): Loescht die
   komplette Dienst-Konfiguration (.env: Paperless-ngx, ezBookkeeping,
   SparkyBudget, Mail-Import, Buchungsziel, Absender-Regeln, Webhook-
   Token), stoppt die Bruecke und kehrt zur Ersteinrichtung zurueck.

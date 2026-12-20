@@ -3137,6 +3137,7 @@ button{padding:9px 16px;border:0;border-radius:8px;background:var(--acc);
 color:#fff;font:inherit;cursor:pointer;margin-top:10px}
 button.sec{background:var(--tag);color:var(--tx)}
 button.sec.on{border:1px solid var(--acc);color:var(--tx)}
+button.dng{background:var(--err);color:#fff}
 .setnav{margin-bottom:4px;display:flex;gap:8px;flex-wrap:wrap}
 .setnav>div{flex:0 1 auto;min-width:0}
 .setnav button{padding:7px 12px;margin-top:0}
@@ -3224,7 +3225,7 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <input type="text" id="warnDays" style="max-width:110px"></div>
   </div>
   <hr>
-  <button class="sec hidden" id="rstOpen"></button>
+  <button class="dng hidden" id="rstOpen"></button>
   <div class="hint" id="rstHint"></div>
   </div>
   <div class="hidden" id="pageUpdates">
@@ -3414,7 +3415,7 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <div class="check"><input type="checkbox" id="rstAu"><label style="margin:0" for="rstAu" id="rstAuLbl"></label></div>
       <div class="check"><input type="checkbox" id="rstChk"><label style="margin:0" for="rstChk" id="rstChkLbl"></label></div>
       <button class="sec" id="rstClose"></button>
-      <button class="sec" id="rstGo" disabled></button>
+      <button class="dng" id="rstGo" disabled></button>
     </div>
   </div>
   <div class="modal hidden" id="noteModal">

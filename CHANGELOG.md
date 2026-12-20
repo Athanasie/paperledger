@@ -104,7 +104,8 @@ and this project adheres to
   self-test and a smoke test.
 
 ### Added
-- Reset button on the general settings page: deletes the complete
+- Reset button on the general settings page (signal red, like the
+  confirm button in the dialog): deletes the complete
   service configuration (.env: Paperless-ngx, ezBookkeeping,
   SparkyBudget, mail import, booking target, sender rules, webhook
   token), stops the bridge and returns to the first-run setup.
