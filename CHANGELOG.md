@@ -8,6 +8,17 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- Update to a version with the mail section failed and rolled back when
+  the mail password in `setup.ini` contains a `%` character: the
+  configparser interpolation choked on it with an
+  `InterpolationSyntaxError`, the bridge could not start and the
+  update's health check rolled the installation back. All ini reads
+  (bridge and setup page) now run without interpolation, so `%` in
+  passwords and hosts is passed through unchanged. Covered by a
+  self-test and a smoke test.
+
 ### Added
 
 - Sessions survive update restarts: the setup server now persists its

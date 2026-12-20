@@ -1196,8 +1196,11 @@ DEFAULT_INI_FILE = "setup.ini"
 
 def _ini_mail_section() -> dict:
     """[mail]-Abschnitt der setup.ini (Zugangsdaten des Postfachs;
-    die Einrichtungsseite verwaltet sie dort, die Bruecke liest nur)."""
-    cp = configparser.ConfigParser()
+    die Einrichtungsseite verwaltet sie dort, die Bruecke liest nur).
+    interpolation=None: Passwoerter duerfen '%' enthalten - ohne das
+    wuerde configparser bei z.B. 'P%ysz' einen InterpolationSyntaxError
+    werfen und den Dienst starten lassen scheitern."""
+    cp = configparser.ConfigParser(interpolation=None)
     path = os.environ.get("SETUP_INI", DEFAULT_INI_FILE)
     if os.path.exists(path):
         try:
@@ -1798,6 +1801,24 @@ def selftest() -> int:
     os.environ["MAILIMPORT_MODE"] = "unsinn"
     check("Mail-Modus: ungueltig -> auto", MailImportConfig().mode, "auto")
     os.environ.pop("MAILIMPORT_MODE", None)
+
+    # setup.ini mit '%' im Passwort: configparser darf nicht
+    # interpolieren (ein InterpolationSyntaxError haette hier frueher
+    # den Dienst-Start und damit den Health-Check des Updates gekillt)
+    import tempfile as _tf
+    _ini = _tf.NamedTemporaryFile("w", suffix=".ini", delete=False,
+                                  encoding="utf-8")
+    _ini.write("[mail]\nmail_user = ich@example.com\n"
+               "mail_pass = P%ysz;tp\nsmtp_host = smtp.example.com\n")
+    _ini.close()
+    os.environ["SETUP_INI"] = _ini.name
+    _ini_sec = _ini_mail_section()
+    check("setup.ini: Passwort mit % wird roh gelesen",
+          _ini_sec.get("mail_pass"), "P%ysz;tp")
+    check("setup.ini: Host mit % unveraendert",
+          _ini_sec.get("smtp_host"), "smtp.example.com")
+    os.environ.pop("SETUP_INI", None)
+    os.unlink(_ini.name)
 
     sample_mail = (b"From: Rechnung <rechnung@stadtwerke-musterstadt.de>\r\n"
                    b"To: ich@example.com\r\n"

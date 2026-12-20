@@ -1163,9 +1163,10 @@ def env_update(key, value):
 
 def ini_read(section, key, default=""):
     """Single value from setup.ini; missing file/section/key or an empty
-    value falls back to the default (hand-editable settings file)."""
+    value falls back to the default (hand-editable settings file).
+    interpolation=None: values (mail passwords!) may contain '%'."""
     try:
-        cp = configparser.ConfigParser()
+        cp = configparser.ConfigParser(interpolation=None)
         cp.read(INI_PATH, encoding="utf-8")
         if cp.has_section(section) and cp.has_option(section, key):
             v = (cp.get(section, key) or "").strip()

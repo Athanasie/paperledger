@@ -10,6 +10,17 @@ und dieses Projekt folgt
 
 ## [Unreleased]
 
+### Behoben
+
+- Das Update auf eine Version mit Mail-Abschnitt schlug fehl und
+  rollte zurück, wenn das Mail-Passwort in der `setup.ini` ein `%`
+  enthält: Die configparser-Interpolation scheiterte mit einem
+  `InterpolationSyntaxError`, die Brücke konnte nicht starten und der
+  Health-Check des Updates hat die Installation zurückgerollt. Alle
+  Ini-Lesungen (Brücke und Einrichtungsseite) laufen jetzt ohne
+  Interpolation - `%` in Passwörtern und Hosts bleibt unverändert
+  erhalten. Durch einen Selftest und einen Rauch-Test abgedeckt.
+
 ### Hinzugefügt
 
 - Sessions überleben Update-Neustarts: Der Setup-Server speichert seine
