@@ -12,6 +12,18 @@ und dieses Projekt folgt
 
 ### Hinzugefügt
 
+- Paperless-ngx als verlustfreier Ein-/Aus-Schalter: Auf der
+  Einstellungs-Unterseite liegen Schalter, Status-Hinweis und
+  Speichern-Button jetzt OBERHALB der einklappbaren Konfiguration.
+  Der Haken setzt nur PAPERLESS_ENABLED=false (Webhook inaktiv) -
+  URL, Token, Tag, Dokumenttyp, Webhook-Token und Kategorie-Zuordnung
+  bleiben gespeichert, das erneute Einschalten erfordert keine
+  erneute Eingabe. Der Hinweis auf der Seite sagt das ausdrücklich.
+- Der Mail-Import-Haken der Ersteinrichtung wird gespeichert: „Mail-
+  Import einrichten" aktiviert den Import (MAILIMPORT_ENABLED=true)
+  mit dem ersten Speichern; Postfach und Regeln folgen danach unter
+  Einstellungen, wie der Hinweis erklärt. Der Schalter auf der
+  Mail-Import-Seite war bereits verlustfrei.
 - Protokoll-Export: Das Aktivitätsprotokoll lässt sich über die
   Protokoll-Karte als Textdatei herunterladen („Exportieren
   (anonymisiert)"). IP-Adressen, Host-/Domainnamen und E-Mail-Adressen
@@ -118,6 +130,13 @@ und dieses Projekt folgt
 
 ### Behoben
 
+- Datenverlust: Das Speichern der Dienste-Konfiguration (Paperless-
+  ngx-/ezBookkeeping-Einstellungsseiten oder Assistent) schrieb die
+  .env komplett neu und LOESCHTE dabei alle Mail-Import-Regeln
+  (MAILIMPORT_*). env_write generiert die Mail-Import-Schlüssel jetzt
+  mit - ein Dienste-Speichern erhält Schalter, Intervall, Blacklist,
+  Keywords, „nur ungelesene", Modus und Zeitfenster; der Smoke-Test
+  prüft den Roundtrip.
 - Mail-Import: Bestellbestätigungen wurden mit „kein Betrag im
   Mailtext erkannt" übersprungen, obwohl der Gesamtbetrag klar
   vorhanden war (z. B. „Gesamtbestellwert: 13.44 €") - die

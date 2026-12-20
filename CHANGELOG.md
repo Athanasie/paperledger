@@ -10,6 +10,17 @@ and this project adheres to
 
 ### Added
 
+- Paperless-ngx as a loss-free on/off switch: on the settings
+  sub-page the switch, the status hint and the save button now sit
+  ABOVE the collapsible configuration. Unchecking only sets
+  PAPERLESS_ENABLED=false (webhook inactive) - URL, token, tag,
+  document type, webhook token and category assignments stay stored
+  and re-enabling needs no re-entry. The hint states this explicitly.
+- The first-run mail import checkbox now persists: checking "Set up
+  mail import" enables the import (MAILIMPORT_ENABLED=true) with the
+  first save; mailbox and rules are configured afterwards under
+  Settings, as the hint explains. The mail import switch on its
+  settings page was already loss-free.
 - Log export: the activity log can be downloaded from the protocol card
   as a text file ("Export (anonymized)"). IP addresses, hostnames/domains
   and e-mail addresses are masked automatically before the download -
@@ -108,6 +119,12 @@ and this project adheres to
 
 ### Fixed
 
+- Data loss: saving the services configuration (Paperless-ngx /
+  ezBookkeeping settings pages or the wizard) rewrote the whole .env
+  and thereby DROPPED all mail import rules (MAILIMPORT_*). env_write
+  now regenerates the mail import keys as well - a services save
+  keeps the enabled flag, interval, blacklist, keywords, unseen-only,
+  mode and since-days; the smoke test covers the round trip.
 - Mail import: order confirmation mails were skipped with "no amount
   recognized" although the total was right there (e.g.
   "Gesamtbestellwert: 13.44 €") - the amount extraction only knew

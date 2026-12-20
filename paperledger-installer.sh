@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.9j"
+VERSION="0.0.9k"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -4396,6 +4396,15 @@ def env_write(cfg):
         "AMOUNT_STRICT=%s" % ("true" if cfg["amount_strict"] else "false"),
         "MAX_BOOKING_EUR=%s" % (str(cfg.get("max_booking_eur") or "0").strip() or "0"),
         "",
+        "# --- Mail-Import (Regeln bleiben beim Speichern erhalten) ---",
+        "MAILIMPORT_ENABLED=%s" % ("true" if cfg["mailimport_enabled"] else "false"),
+        "MAILIMPORT_INTERVAL=%s" % cfg["mailimport_interval"],
+        "MAILIMPORT_BLOCKED=%s" % cfg["mailimport_blocked"],
+        "MAILIMPORT_SUBJECTS=%s" % cfg["mailimport_subjects"],
+        "MAILIMPORT_UNSEEN_ONLY=%s" % ("true" if cfg["mailimport_unseen_only"] else "false"),
+        "MAILIMPORT_MODE=%s" % cfg["mailimport_mode"],
+        "MAILIMPORT_SINCE_DAYS=%s" % cfg["mailimport_since_days"],
+        "",
         "# --- updates ---",
         "UPDATE_CHANNEL=%s" % (cfg.get("update_channel") or "main"),
         "AUTO_UPDATE=%s" % ("true" if cfg.get("auto_update") else "false"),
@@ -4772,6 +4781,22 @@ def do_save(cfg):
     cfg.setdefault("dry_run", True)
     cfg.setdefault("amount_strict", True)
     cfg.setdefault("update_channel", "main")
+    # Mail-Import: env_write schreibt die .env komplett neu - die
+    # Regeln muessen daher mitgeschrieben werden, sonst gingen sie bei
+    # jedem Speichern der Dienste-Konfiguration verloren. Der Schalter
+    # kommt aus dem Assistenten (use_mailimport) oder bleibt unverändert.
+    if cfg.get("mailimport_enabled") is None:
+        cfg["mailimport_enabled"] = (env_read("MAILIMPORT_ENABLED") or "false").lower() \
+            in ("1", "true", "yes", "on")
+    else:
+        cfg["mailimport_enabled"] = bool(cfg["mailimport_enabled"])
+    cfg.setdefault("mailimport_interval", env_read("MAILIMPORT_INTERVAL") or "300")
+    cfg.setdefault("mailimport_blocked", env_read("MAILIMPORT_BLOCKED") or "")
+    cfg.setdefault("mailimport_subjects", env_read("MAILIMPORT_SUBJECTS") or "")
+    cfg.setdefault("mailimport_unseen_only",
+                   (env_read("MAILIMPORT_UNSEEN_ONLY") or "true").lower() in ("1", "true", "yes", "on"))
+    cfg.setdefault("mailimport_mode", env_read("MAILIMPORT_MODE") or "auto")
+    cfg.setdefault("mailimport_since_days", env_read("MAILIMPORT_SINCE_DAYS") or "7")
     # Auto-Update-Einstellungen bleiben beim Speichern der Dienste-
     # Konfiguration unveraendert (aktuellen .env-Stand uebernehmen;
     # geaendert werden sie ueber /api/autoupdate).
@@ -5427,9 +5452,10 @@ de: {
   steps: ["Dienste", "Buchung", "Speichern", "Test &amp; Arbeitsablauf"],
   use_title: "Welche Dienste soll PaperLedger nutzen?",
   use_pp_lbl: "Paperless-ngx einrichten (Dokumente &#8594; Buchungen \\u00fcber den Webhook)",
+  use_pp_toggle: "Paperless-ngx nutzen",
   use_mi_lbl: "Mail-Import einrichten (Rechnungen aus dem Postfach buchen)",
   use_ebk_note: "ezBookkeeping wird immer ben\\u00f6tigt - dort landen die Buchungen.",
-  use_mi_note: "Mail-Konto und Import-Regeln richtest du nach dem Speichern ein: Einstellungen &#8594; Mail (Postfach) und Einstellungen &#8594; Mail-Import (Regeln).",
+  use_mi_note: "Mail-Konto und Import-Regeln richtest du nach dem Speichern ein: Einstellungen &#8594; Mail (Postfach) und Einstellungen &#8594; Mail-Import (Regeln). Der Haken aktiviert den Import bereits; Absender/Keywords bleiben dabei als Ein-/Aus-Schalter ohne Datenverlust umstellbar.",
   nav_pp: "Paperless-ngx",
   nav_ebk: "ezBookkeeping",
   op_test: "Testfunktionen",
@@ -5441,7 +5467,7 @@ de: {
   hist_cols: ["Zeit", "Quelle", "Betreff / Absender", "Betrag", "Kategorie"],
   hist_doc: "Dokument",
   hist_mail: "Mail",
-  pp_off: "Paperless-ngx ist deaktiviert - der Webhook bleibt inaktiv.",
+  pp_off: "Deaktiviert - der Webhook bleibt inaktiv. Zugangsdaten und Einstellungen bleiben gespeichert; jederzeit wieder einschaltbar.",
   sv_save: "Speichern &amp; Dienst neu starten",
   ctest_btn_mail: "Verbindungstest ausf\\u00fchren (0,01-EUR-Testbuchung in ezBookkeeping)",
   scan_btn: "Netzwerk durchsuchen (optional)",
@@ -5710,9 +5736,10 @@ en: {
   steps: ["Services", "Booking", "Save", "Test &amp; workflow"],
   use_title: "Which services should PaperLedger use?",
   use_pp_lbl: "Set up Paperless-ngx (documents &#8594; bookings via the webhook)",
+  use_pp_toggle: "Use Paperless-ngx",
   use_mi_lbl: "Set up mail import (book invoices from the mailbox)",
   use_ebk_note: "ezBookkeeping is always required - that is where the bookings go.",
-  use_mi_note: "Mail account and import rules are configured after saving: Settings &#8594; Mail (mailbox) and Settings &#8594; Mail-Import (rules).",
+  use_mi_note: "Mail account and import rules are configured after saving: Settings &#8594; Mail (mailbox) and Settings &#8594; Mail-Import (rules). The checkbox enables the import right away; senders/keywords stay switchable on/off without data loss.",
   nav_pp: "Paperless-ngx",
   nav_ebk: "ezBookkeeping",
   op_test: "Test functions",
@@ -5724,7 +5751,7 @@ en: {
   hist_cols: ["Time", "Source", "Subject / sender", "Amount", "Category"],
   hist_doc: "Document",
   hist_mail: "Mail",
-  pp_off: "Paperless-ngx is disabled - the webhook stays inactive.",
+  pp_off: "Disabled - the webhook stays inactive. Credentials and settings stay stored and it can be switched back on at any time.",
   sv_save: "Save &amp; restart the service",
   ctest_btn_mail: "Run connection test (0.01 EUR test booking in ezBookkeeping)",
   scan_btn: "Scan network (optional)",
@@ -6979,14 +7006,15 @@ function render(){
   const ebkBody = document.getElementById("ebkPageBody");
   if (configured && svcPerm){
     ppBody.innerHTML =
-     '<div class="check"><input type="checkbox" id="usePpCfg"' + (ppEnabled() ? " checked" : "") + '><label style="margin:0" for="usePpCfg">' + t("use_pp_lbl") + '</label></div>' +
+     '<div class="check"><input type="checkbox" id="usePpCfg"' + (ppEnabled() ? " checked" : "") + '><label style="margin:0" for="usePpCfg">' + t("use_pp_toggle") + '</label></div>' +
      '<div class="hint' + (ppEnabled() ? " hidden" : "") + '" id="ppOffNote">' + t("pp_off") + '</div>' +
+     '<hr><button id="ppSave">' + t("sv_save") + '</button>' +
+     '<div id="ppSaveStatus" class="status"></div>' +
      '<div id="ppCfgRest"' + (ppEnabled() ? "" : ' class="hidden"') + '>' +
      '<hr>' + ppSectionHtml() + '<hr>' + docFieldsHtml() +
      catSectionHtml() + wtokHtml() +
      '<div id="wfCfg">' + wfHtml() + '</div>' +
-     '<hr><button id="ppSave">' + t("sv_save") + '</button>' +
-     '<div id="ppSaveStatus" class="status"></div></div>';
+     '</div>';
     ebkBody.innerHTML =
      '<hr>' + ebkSectionHtml() + '<hr>' +
      '<div class="row"><div><label>' + t("acc_lbl") + '</label><select id="acc"></select></div>' +
@@ -7317,7 +7345,7 @@ function cfg(){
   // Einstellungs-Unterseiten - fehlende Felder zaehlen als leer.
   const g = (id) => { const el = document.getElementById(id); return el ? el.value : ""; };
   const chk = (id, dflt) => { const el = document.getElementById(id); return el ? el.checked : dflt; };
-  return {
+  const c = {
     use_paperless: usePpNow(),
     paperless_url: g("ppUrl").trim(),
     paperless_token: g("ppTok").trim(),
@@ -7339,6 +7367,12 @@ function cfg(){
     max_booking_eur: g("maxEur").trim() || "0",
     update_channel: g("selChan") || "main"
   };
+  // Assistent: der Mail-Import-Haken aktiviert den Import dauerhaft;
+  // im Betrieb verwaltet die Mail-Import-Seite den Schalter selbst
+  // (Feld existiert dann nicht - der Server laesst die .env unveraendert).
+  const um = document.getElementById("useMi");
+  if (um) c.mailimport_enabled = um.checked;
+  return c;
 }
 
 function updateSummary(){
@@ -8396,7 +8430,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.9j' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.9k' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by
