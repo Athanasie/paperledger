@@ -106,6 +106,15 @@ und dieses Projekt folgt
   erhalten. Durch einen Selftest und einen Rauch-Test abgedeckt.
 
 ### Hinzugefügt
+- Reset-Knopf auf der Allgemein-Einstellungsseite: Loescht die
+  komplette Dienst-Konfiguration (.env: Paperless-ngx, ezBookkeeping,
+  SparkyBudget, Mail-Import, Buchungsziel, Absender-Regeln, Webhook-
+  Token), stoppt die Bruecke und kehrt zur Ersteinrichtung zurueck.
+  Bewusst erhalten bleiben: Accounts, Mail-Konto, Backups, der
+  Buchungsverlauf (state.db - sein Loeschen koennte Doppelbuchungen
+  erzeugen) und die Update-Einrichtung. Der Knopf braucht das
+  'Dienste'-Recht und eine Bestaetigungs-Checkbox; er erscheint nur
+  auf konfigurierten Instanzen.
 
 - Sessions überleben Update-Neustarts: Der Setup-Server speichert seine
   Logins jetzt in `sessions.json` im Container (0600, Teil der

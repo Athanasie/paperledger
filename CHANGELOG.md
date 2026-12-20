@@ -104,6 +104,14 @@ and this project adheres to
   self-test and a smoke test.
 
 ### Added
+- Reset button on the general settings page: deletes the complete
+  service configuration (.env: Paperless-ngx, ezBookkeeping,
+  SparkyBudget, mail import, booking target, sender rules, webhook
+  token), stops the bridge and returns to the first-run setup.
+  Deliberately kept: accounts, the mail account, backups, the booking
+  history (state.db - deleting it could cause duplicate bookings) and
+  the update setup. The button needs the 'services' right and a
+  confirmation checkbox; it only shows on configured instances.
 
 - Sessions survive update restarts: the setup server now persists its
   login sessions to `sessions.json` in the container (0600, included in

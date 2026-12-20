@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.9af"
+VERSION="0.0.9ag"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -4801,6 +4801,28 @@ def _backup_list(limit=10):
     return out
 
 
+def do_reset():
+    """Setzt die Dienst-Konfiguration zurueck (Reset-Knopf auf der
+    Einstellungsseite): die .env wird geloescht und die Bruecke
+    gestoppt - die Seite zeigt danach wieder die Ersteinrichtung.
+    Bewusst UNBERUEHRT bleiben: Accounts (setup.auth), Mail-Konto
+    (setup.ini), Backups, Buchungsverlauf (state.db, damit keine
+    Doppelbuchungen entstehen) und die Update-Einrichtung."""
+    try:
+        systemctl("stop", BRIDGE_SERVICE)
+        systemctl("disable", BRIDGE_SERVICE)
+    except Exception:
+        pass
+    try:
+        if os.path.exists(ENV_PATH):
+            os.remove(ENV_PATH)
+    except OSError as exc:
+        return {"error": "could not remove the configuration (.env): %s" % exc}
+    LOG("Configuration reset: bridge stopped, .env removed - "
+        "the setup page shows the first-run wizard again.")
+    return {"ok": True}
+
+
 def do_backup(payload):
     """
     Backup-Verwaltung der Anwendungsdaten (.env, setup.ini, setup.auth,
@@ -6283,6 +6305,9 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     <div><label id="lblWarn"></label>
       <input type="text" id="warnDays" style="max-width:110px"></div>
   </div>
+  <hr>
+  <button class="sec hidden" id="rstOpen"></button>
+  <div class="hint" id="rstHint"></div>
   </div>
   <div class="hidden" id="pageUpdates">
   <div class="row">
@@ -6458,6 +6483,15 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <button class="sec" id="updGo" disabled></button>
     </div>
   </div>
+  <div class="modal hidden" id="rstModal">
+    <div class="mcard">
+      <h2 id="rstTitle"></h2>
+      <div class="hint" id="rstText"></div>
+      <div class="check"><input type="checkbox" id="rstChk"><label style="margin:0" for="rstChk" id="rstChkLbl"></label></div>
+      <button class="sec" id="rstClose"></button>
+      <button class="sec" id="rstGo" disabled></button>
+    </div>
+  </div>
   <div class="modal hidden" id="noteModal">
     <div class="mcard">
       <h2 id="noteTitle"></h2>
@@ -6484,6 +6518,12 @@ de: {
   alpha: "BETA-SOFTWARE (v__PL_VERSION__) - IN TESTPHASE.",
   alpha_text: "Dieses Projekt befindet sich in der Beta-Phase: die Kernfunktionen stehen, Fehler sind dennoch m\u00f6glich. Die Br\u00fccke kann falsche, fehlende oder doppelte Buchungen erzeugen - pr\u00fcfe die Buchungen mit dem Tag 'Paperless', bevor du den Monat abschlie\u00dft.",
   subtitle: "Einrichtung (Paperless-ngx &#8594; ezBookkeeping)",
+  rst_btn: "Zurücksetzen",
+  rst_title: "Einrichtung zurücksetzen",
+  rst_hint: "Löscht die komplette Dienst-Konfiguration und startet die Ersteinrichtung neu.",
+  rst_text: "Löscht die komplette Dienst-Konfiguration (.env): Paperless-ngx, ezBookkeeping, SparkyBudget, Mail-Import, Buchungsziel, Absender-Regeln und Webhook-Token. Die Brücke wird gestoppt, danach erscheint die Ersteinrichtung.",
+  rst_chk: "Ich verstehe: Alle Dienst-Einstellungen werden gelöscht. Accounts, Mail-Konto, Backups und Buchungsverlauf bleiben erhalten.",
+  rst_go: "Zurücksetzen und neu einrichten",
   settings: "Einstellungen",
   language: "Sprache",
   appearance: "Darstellung",
@@ -6809,6 +6849,12 @@ en: {
   alpha: "BETA SOFTWARE (v__PL_VERSION__) - IN ACTIVE TESTING.",
   alpha_text: "This project is in beta: the core features work, but bugs are still possible. The bridge may create wrong, missing or duplicate bookings - review the bookings with the tag 'Paperless' before closing the month.",
   subtitle: "setup (Paperless-ngx &#8594; ezBookkeeping)",
+  rst_btn: "Reset",
+  rst_title: "Reset the setup",
+  rst_hint: "Deletes the complete service configuration and returns to the first-run setup.",
+  rst_text: "Deletes the complete service configuration (.env): Paperless-ngx, ezBookkeeping, SparkyBudget, mail import, booking target, sender rules and webhook token. The bridge service stops, then the first-run setup appears.",
+  rst_chk: "I understand: all service settings are deleted. Accounts, the mail account, backups and the booking history stay.",
+  rst_go: "Reset and set up again",
   settings: "Settings",
   language: "Language",
   appearance: "Appearance",
@@ -7200,6 +7246,13 @@ function applyI18n(){
   document.getElementById("verChgTitle").textContent = t("ver_latest");
   document.getElementById("setTitle").textContent = t("settings");
   document.getElementById("setBack").textContent = t("set_back");
+  document.getElementById("rstOpen").textContent = t("rst_btn");
+  document.getElementById("rstHint").textContent = t("rst_hint");
+  document.getElementById("rstTitle").textContent = t("rst_title");
+  document.getElementById("rstText").textContent = t("rst_text");
+  document.getElementById("rstChkLbl").textContent = t("rst_chk");
+  document.getElementById("rstClose").textContent = t("dg_cancel");
+  document.getElementById("rstGo").textContent = t("rst_go");
   document.getElementById("navGeneral").textContent = t("nav_general");
   document.getElementById("navUpdates").textContent = t("nav_updates");
   document.getElementById("navMail").textContent = t("mail_section");
@@ -7612,6 +7665,12 @@ function updNavVis(){
   // vor der Ersteinrichtung gibt es aber auch schon was zu sichern.
   document.getElementById("navBackup").classList.toggle("hidden", !perm("services"));
   document.getElementById("navUpdates").classList.toggle("hidden", !perm("updates"));
+  // Reset loescht die Dienste-Konfiguration -> Recht 'services'; ohne
+  // Konfiguration gibt es nichts zurueckzusetzen.
+  document.getElementById("rstOpen").classList.toggle(
+    "hidden", !perm("services") || !((data.state || {}).configured));
+  document.getElementById("rstHint").classList.toggle(
+    "hidden", !perm("services") || !((data.state || {}).configured));
 }
 
 function showSetPage(p){
@@ -9034,6 +9093,33 @@ window.buDelete = async (name) => {
 };
 
 document.getElementById("buCreate").onclick = buCreate;
+
+// ---- Reset: komplette Dienst-Konfiguration loeschen (Ersteinrichtung) ----
+document.getElementById("rstOpen").onclick = function(){
+  document.getElementById("rstChk").checked = false;
+  document.getElementById("rstGo").disabled = true;
+  document.getElementById("rstText").textContent = t("rst_text");
+  document.getElementById("rstModal").classList.remove("hidden");
+};
+document.getElementById("rstClose").onclick = function(){
+  document.getElementById("rstModal").classList.add("hidden");
+};
+document.getElementById("rstChk").onchange = function(){
+  document.getElementById("rstGo").disabled = !this.checked;
+};
+document.getElementById("rstGo").onclick = async function(){
+  const go = this;
+  go.disabled = true;
+  try {
+    const r = await api("/api/reset", {});
+    if (r.ok){ location.reload(); return; }
+    go.disabled = false;
+    document.getElementById("rstText").textContent = r.error || "error";
+  } catch (e) {
+    go.disabled = false;
+    document.getElementById("rstText").textContent = String(e);
+  }
+};
 document.getElementById("buRestoreLast").onclick = buRestoreLast;
 document.getElementById("noteClose").onclick = async function(){
   document.getElementById("noteModal").classList.add("hidden");
@@ -10154,6 +10240,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(403, {"error": "no permission for the service configuration"})
                 return
             self._json(200, do_backup(payload))
+        elif self.path == "/api/reset":
+            # Komplette Dienst-Konfiguration loeschen und zur
+            # Ersteinrichtung zurueckkehren (Accounts bleiben)
+            if not self._perm("services"):
+                self._json(403, {"error": "no permission for the service configuration"})
+                return
+            self._json(200, do_reset())
         elif self.path == "/api/updatenotice":
             # Update-PopUp weggeklickt -> Marker-Datei loeschen und die
             # Fallback-Erkennung quittieren (sonst erscheint das PopUp
@@ -10221,7 +10314,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.9af' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.9ag' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by
