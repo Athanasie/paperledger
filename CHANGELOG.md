@@ -10,6 +10,16 @@ and this project adheres to
 
 ### Fixed
 
+- HTML mails whose invoice amount only appears in a table card (label
+  and value in separate cells, e.g. "Rechnungsbetrag" | "24,90 EUR")
+  were skipped with "no amount found in the mail text": the HTML-to-
+  text conversion replaced every tag with a space, collapsing the
+  whole mail into one giant line - one discount word ("Rabatt") in
+  any footer then suppressed every keyword match, and CSS numbers
+  could match as amounts. The conversion now keeps line structure
+  (block ends become line breaks, table cells join into one line,
+  script/style blocks are removed, HTML entities are decoded).
+  Covered by self-tests with an O2-style card mail.
 - Update to a version with the mail section failed and rolled back when
   the mail password in `setup.ini` contains a `%` character: the
   configparser interpolation choked on it with an

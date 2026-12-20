@@ -12,6 +12,17 @@ und dieses Projekt folgt
 
 ### Behoben
 
+- HTML-Mails, deren Rechnungsbetrag nur in einer Karten-Tabelle steht
+  (Label und Wert in getrennten Zellen, z.B. 'Rechnungsbetrag' |
+  '24,90 EUR'), wurden mit 'kein Betrag im Mailtext erkannt'
+  übersprungen: Die HTML-zu-Text-Umwandlung ersetzte jeden Tag durch
+  ein Leerzeichen und kollabierte die ganze Mail zu EINER Riesenzeile
+  - ein einziges Rabatt-Wort im Footer unterdrückte dann jeden
+  Stichwort-Treffer, und CSS-Zahlen konnten als Beträge matchen. Die
+  Umwandlung erhält jetzt die Zeilenstruktur (Block-Enden werden zu
+  Zeilenumbrüchen, Tabellen-Zellen verbinden sich zu einer Zeile,
+  Script/Style-Blöcke werden entfernt, HTML-Entities dekodiert). Durch
+  Selftests mit einer O2-artigen Karten-Mail abgedeckt.
 - Das Update auf eine Version mit Mail-Abschnitt schlug fehl und
   rollte zurück, wenn das Mail-Passwort in der `setup.ini` ein `%`
   enthält: Die configparser-Interpolation scheiterte mit einem

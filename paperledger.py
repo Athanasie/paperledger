@@ -27,6 +27,7 @@ import argparse
 import configparser
 import hashlib
 import hmac
+import html as _html_mod
 import imaplib
 import json
 import logging
@@ -1276,10 +1277,42 @@ class MailImportConfig:
         return any(k in subj for k in self.subjects)
 
 
+_HTML_SCRIPT_STYLE_RE = re.compile(
+    r"<(script|style)\b[^>]*>.*?</\1\s*>", re.IGNORECASE | re.DOTALL)
+# Block-/Zeilenenden werden zu Zeilenumbrueechen - die Zeilenstruktur
+# ist fuer die Betragserkennung wesentlich (Stichwort + Betrag in einer
+# Zeile). Tabellen-Zellen werden dagegen MIT Leerzeichen verbunden:
+# Label und Wert stehen in HTML-Mails typischerweise in zwei Zellen
+# derselben Zeile (z.B. 'Rechnungsbetrag' | '24,90 EUR') und muessen
+# zusammen in EINER Textzeile landen.
+_HTML_BLOCK_END_RE = re.compile(
+    r"</(?:tr|table|thead|tbody|p|div|li|h[1-6]|blockquote)>"
+    r"|<br\s*/?>", re.IGNORECASE)
+_HTML_CELL_END_RE = re.compile(
+    r"</(?:td|th)>|</?(?:b|strong|i|em|u|span|font|a|small|sup|sub)\b[^>]*>",
+    re.IGNORECASE)
+
+
+def _html_to_text(h: str) -> str:
+    """HTML grob zu Text: Skripte/Styles raus, Block-Enden zu Zeilen,
+    Zellen-/Inline-Tags zu Leerzeichen, Entities dekodiert
+    (&nbsp; brechen die Betragssuche sonst). Kein volles HTML-Framework -
+    bewusst stdlib-only und fehlertolerant."""
+    h = _HTML_SCRIPT_STYLE_RE.sub(" ", h or "")
+    h = _HTML_BLOCK_END_RE.sub("\n", h)
+    h = _HTML_CELL_END_RE.sub(" ", h)
+    h = re.sub(r"<[^>]+>", " ", h)
+    h = _html_mod.unescape(h)
+    h = re.sub(r"[ \t ]+", " ", h)
+    return "\n".join(ln.strip() for ln in h.splitlines() if ln.strip())
+
+
 def mail_body_text(msg) -> str:
     """Textkoerper einer Mail: text/plain-Teile; wenn es die nicht
-    gibt, HTML-Teile grob enttagt (Layout-Infos gehen verloren,
-    aber Betrag/Datum-Zeilen ueberleben das meist)."""
+    gibt, HTML-Teile zu Text konvertiert. Die Zeilenstruktur bleibt
+    erhalten (Label-Zeile + Betrag in derselben Tabellenzeile), sonst
+    wuerde die zeilenbasierte Betragssuche auf einer einzigen
+    Riesenzeile operieren, die jeder Footer vergiftet."""
     plain, html = [], []
     for part in msg.walk() if msg.is_multipart() else (msg,):
         ctype = part.get_content_type()
@@ -1293,7 +1326,7 @@ def mail_body_text(msg) -> str:
     if plain:
         return "\n".join(plain)
     if html:
-        return "\n".join(re.sub(r"<[^>]+>", " ", h) for h in html)
+        return "\n".join(_html_to_text(h) for h in html)
     return ""
 
 
@@ -1867,6 +1900,33 @@ def selftest() -> int:
     hmsg = message_from_bytes(html_mail)
     check("HTML-Mail: enttagter Text liefert den Betrag",
           extract_amount_cents(mail_body_text(hmsg), strict=True), 1344)
+
+    # O2-artige HTML-Mail: Betrag NUR in einer Karten-Tabelle (Label und
+    # Wert in zwei Zellen derselben Zeile), Promo-Footer mit 'Rabatt'
+    # (Discount-Marker duerfen die Betragssuche nicht vergiften - vorher
+    # war die ganze Mail EINE Zeile) und Style-Block mit CSS-Zahlen.
+    o2_mail = (b"From: O2 <rechnung@o2.example>\r\n"
+               b"Subject: Ihre aktuelle Rechnung\r\n"
+               b"Message-ID: <o2-1@mail.example>\r\n"
+               b"Content-Type: text/html; charset=utf-8\r\n\r\n"
+               b"<html><head><style>.amount{color:rgba(0,0,0,0.75);"
+               b"font-size:12.00px}</style></head><body>"
+               b"<p>Ihre aktuelle Rechnung liegt bereit.</p>"
+               b"<p>Der zu zahlende Betrag wird am 24.12.2026 eingezogen.</p>"
+               b"<table><tr><td>Kundennummer</td><td>123456</td></tr>"
+               b"<tr><td>Rechnungsbetrag</td><td>24,90&nbsp;EUR</td></tr>"
+               b"<tr><td>Abrechnungszeitraum</td>"
+               b"<td>15.11.2026 &ndash; 14.12.2026</td></tr></table>"
+               b"<p>Jetzt 10&nbsp;&euro; Rabatt sichern!</p>"
+               b"</body></html>")
+    o2msg = message_from_bytes(o2_mail)
+    o2text = mail_body_text(o2msg)
+    check("HTML-Mail: Zellen Label+Wert landen in einer Zeile",
+          "Rechnungsbetrag 24,90 EUR" in o2text, True)
+    check("HTML-Mail: Style-Block ist raus",
+          "rgba" in o2text, False)
+    check("HTML-Mail: O2-Karte liefert 24,90 EUR (strict)",
+          extract_amount_cents(o2text, strict=True), 2490)
 
     # Mail-Import Phase 2: PDF-Anhang -> Paperless
     pdf_mail = (b"From: Rechnung <rechnung@stadtwerke-musterstadt.de>\r\n"
