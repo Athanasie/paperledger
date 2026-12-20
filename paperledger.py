@@ -510,6 +510,11 @@ class State:
                 " category TEXT,"
                 " booked_at TEXT)"
             )
+            self.conn.execute(
+                "CREATE TABLE IF NOT EXISTS counters ("
+                " name TEXT PRIMARY KEY,"
+                " value INTEGER)"
+            )
             self.conn.commit()
 
     def already_booked(self, paperless_id: int) -> bool:
@@ -587,6 +592,20 @@ class State:
         out["total_cents"] = (total or 0) + (mtotal or 0)
         out["last"] = max(last or "", mlast or "")[:16]
         return out
+
+    def counter_inc(self, name: str, by: int = 1) -> None:
+        with self.lock:
+            self.conn.execute(
+                "INSERT INTO counters VALUES (?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET value = value + ?",
+                (name, by, by))
+            self.conn.commit()
+
+    def counter_get(self, name: str) -> int:
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT value FROM counters WHERE name = ?", (name,)).fetchone()
+        return int(row[0]) if row and row[0] is not None else 0
 
 
 # ---------------------------------------------------------------------------
@@ -736,9 +755,39 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _metrics_body(self) -> str:
+        """Prometheus-Textformat: Buchungszaehler, Fehler, Dry-Run."""
+        s = self.state.stats()
+        errors = self.state.counter_get("errors")
+        lines = [
+            "# HELP paperledger_bookings_total Booked invoices by source.",
+            "# TYPE paperledger_bookings_total counter",
+            'paperledger_bookings_total{source="document"} %d' % s["bookings"],
+            'paperledger_bookings_total{source="mail"} %d' % s["mail_bookings"],
+            "# HELP paperledger_errors_total Failed processing attempts.",
+            "# TYPE paperledger_errors_total counter",
+            "paperledger_errors_total %d" % errors,
+            "# HELP paperledger_dry_run 1 if the bridge runs in dry-run mode.",
+            "# TYPE paperledger_dry_run gauge",
+            "paperledger_dry_run %d" % (1 if self.cfg.dry_run else 0),
+            "# HELP paperledger_up 1 if the bridge is answering.",
+            "# TYPE paperledger_up gauge",
+            "paperledger_up 1",
+            "",
+        ]
+        return "\n".join(lines)
+
     def do_GET(self):  # noqa: N802
         if self.path == "/healthz":
             self._send(200, {"status": "ok"})
+        elif self.path == "/metrics":
+            body = self._metrics_body().encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type",
+                             "text/plain; charset=utf-8; version=0.0.4")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         else:
             self._send(404, {"error": "not found"})
 
@@ -767,9 +816,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send(200, result)
         except ProcessingError as exc:
             LOG.warning("Verarbeitung abgelehnt: %s", exc)
+            notify_error(self.state, "webhook", str(exc))
             self._send(exc.http_status, {"status": "error", "error": str(exc)})
         except (HTTPError, URLError, RuntimeError, ValueError, KeyError) as exc:
             LOG.exception("Fehler bei der Verarbeitung: %s", exc)
+            notify_error(self.state, "webhook", str(exc))
             self._send(502, {"status": "error", "error": str(exc)})
 
 
@@ -900,6 +951,84 @@ def mail_message_id(msg) -> str:
     for key in ("From", "Subject", "Date"):
         h.update(str(msg.get(key) or "").encode("utf-8", "replace"))
     return "<paperledger-%s>" % h.hexdigest()[:32]
+
+
+NOTIFY_MIN_INTERVAL = 1800     # Sekunden zwischen zwei Fehler-Mails
+_notify_lock = threading.Lock()
+_notify_last = [0.0]
+
+
+def _mail_send_ini(ini: dict, to_addr: str, subject: str, body: str) -> None:
+    """Kurze Mail ueber das konfigurierte SMTP-Konto (setup.ini [mail]).
+    Leichte Eigenimplementation, damit die Bruecke die Einrichtungsseite
+    nicht importieren muss."""
+    import smtplib
+    from email import utils as eu
+    host = (ini.get("smtp_host") or "").strip()
+    if not host:
+        raise RuntimeError("mail account not configured (smtp_host)")
+    try:
+        port = int(ini.get("smtp_port") or 587)
+    except ValueError:
+        port = 587
+    mode = (ini.get("smtp_tls") or "starttls").strip()
+    from_addr = (ini.get("mail_from") or ini.get("smtp_user") or "").strip()
+    if not from_addr:
+        raise RuntimeError("mail account not configured (sender address)")
+    domain = from_addr.split("@")[-1] if "@" in from_addr else "paperledger.local"
+    msg = ("From: %s\r\nTo: %s\r\nSubject: %s\r\nDate: %s\r\n"
+           "Message-ID: %s\r\nMIME-Version: 1.0\r\n"
+           "Content-Type: text/plain; charset=utf-8\r\n\r\n%s"
+           % (from_addr, to_addr, subject,
+              eu.formatdate(localtime=True),
+              eu.make_msgid(domain=domain), body))
+    if mode == "ssl":
+        server = smtplib.SMTP_SSL(host, port, timeout=20)
+    else:
+        server = smtplib.SMTP(host, port, timeout=20)
+    try:
+        server.ehlo()
+        if mode == "starttls":
+            server.starttls()
+            server.ehlo()
+        if (ini.get("smtp_user") or "").strip():
+            server.login(ini["smtp_user"].strip(),
+                        (ini.get("smtp_pass") or "").strip())
+        server.sendmail(from_addr, [to_addr], msg.encode("utf-8"))
+    finally:
+        try:
+            server.quit()
+        except Exception:
+            pass
+
+
+def notify_error(state, context: str, exc_text: str) -> None:
+    """Zaehlt den Fehler (Zaehler 'errors' fuer /metrics) und sendet -
+    auf hoechstens eine Mail alle 30 Minuten gedrosselt - eine kurze
+    Fehlermail an die konfigurierte Adresse (setup.ini [mail]
+    notify_to). Ohne notify_to passiert nichts."""
+    try:
+        state.counter_inc("errors")
+    except Exception:
+        pass
+    ini = _ini_mail_section()
+    to = (ini.get("notify_to") or "").strip()
+    if not to:
+        return
+    with _notify_lock:
+        now = time.time()
+        if now - _notify_last[0] < NOTIFY_MIN_INTERVAL:
+            return
+        _notify_last[0] = now
+    try:
+        _mail_send_ini(ini, to, "PaperLedger: Verarbeitung fehlgeschlagen",
+                       "Eine Verarbeitung ist fehlgeschlagen.\n\n"
+                       "Kontext: %s\nFehler: %s\n\n"
+                       "Details stehen im Aktivitaetsprotokoll der "
+                       "Einrichtungsseite." % (context, exc_text))
+        LOG.info("Fehler-Mail an %s gesendet (Kontext: %s).", to, context)
+    except Exception as exc:
+        LOG.warning("Fehler-Mail konnte nicht gesendet werden: %s", exc)
 
 
 def mail_pdf_attachment(msg):
@@ -1065,6 +1194,7 @@ def mail_run_once(cfg: Config, state: State, ebk, mark_seen: bool = True,
                                  mode=mc.mode)
             except Exception as exc:
                 LOG.exception("Mail-Import: Fehler bei '%s': %s", subject, exc)
+                notify_error(state, "mail '%s'" % subject, str(exc))
                 r = {"status": "error", "subject": subject, "error": str(exc)}
             results.append(r)
             if mark_seen and r.get("status") in ("booked", "uploaded"):
@@ -1098,6 +1228,7 @@ def mail_loop(cfg: Config, state: State, ebk) -> None:
                              r.get("checked", 0), r.get("booked", 0))
             except Exception as exc:
                 LOG.warning("Mail-Import fehlgeschlagen: %s", exc)
+                notify_error(state, "mail poll", str(exc))
         time.sleep(mc.interval if mc.ready else 300)
 
 
@@ -1316,6 +1447,10 @@ def selftest() -> int:
         check("Statistik: Buchungen gesamt",
               s["bookings"] + s["mail_bookings"], 1)
         check("Statistik: Summe", s["total_cents"], 14387)
+        check("Counter: neu ist 0", st.counter_get("errors"), 0)
+        st.counter_inc("errors")
+        st.counter_inc("errors", 2)
+        check("Counter: 3 nach Inkrementen", st.counter_get("errors"), 3)
         st.conn.close()
 
     if failures:

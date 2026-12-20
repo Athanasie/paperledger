@@ -1182,7 +1182,8 @@ def smtp_send(cfg, to_addr, subject, body):
 
 MAIL_KEYS = ("smtp_host", "smtp_port", "smtp_tls", "smtp_user", "smtp_pass",
              "imap_host", "imap_port", "imap_tls", "imap_folder",
-             "imap_user", "imap_pass", "mail_user", "mail_pass", "mail_from")
+             "imap_user", "imap_pass", "mail_user", "mail_pass", "mail_from",
+             "notify_to")
 
 
 def mail_write(updates):
@@ -1248,6 +1249,7 @@ def do_mailconfig_get():
         "imap_user": ini_read("mail", "imap_user"),
         "mail_user": ini_read("mail", "mail_user"),
         "mail_from": ini_read("mail", "mail_from"),
+        "notify_to": ini_read("mail", "notify_to"),
         "mail_pass_set": bool(ini_read("mail", "mail_pass")),
         "smtp_pass_set": bool(ini_read("mail", "smtp_pass")),
         "imap_pass_set": bool(ini_read("mail", "imap_pass")),
@@ -2360,6 +2362,7 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     <div class="row">
       <div><label id="lblMailUser"></label><input type="text" id="mMailUser" autocomplete="off"></div>
       <div><label id="lblMailFrom"></label><input type="text" id="mMailFrom" autocomplete="off"></div>
+      <div><label id="lblNotifyTo"></label><input type="text" id="mNotifyTo" autocomplete="off"></div>
     </div>
     <div class="row">
       <div><label id="lblMailPass"></label><input type="password" id="mMailPass" autocomplete="new-password"></div>
@@ -2654,6 +2657,7 @@ de: {
   mail_user: "Postfach-Login (gemeinsam)",
   mail_pass: "Postfach-Passwort",
   mail_from: "Absender-Adresse (Standard: Postfach-Login)",
+  notify_lbl: "Benachrichtigungen an (E-Mail, leer = aus) - z. B. Login-Adresse; die Brücke meldet fehlgeschlagene Buchungen (max. eine Mail alle 30 Minuten)",
   smtp_hdr: "SMTP (Senden)",
   smtp_host: "Server",
   smtp_port: "Port",
@@ -2899,6 +2903,7 @@ en: {
   mail_user: "Mailbox login (shared)",
   mail_pass: "Mailbox password",
   mail_from: "Sender address (default: mailbox login)",
+  notify_lbl: "Notifications to (e-mail, empty = off) - e.g. your login address; the bridge reports failed bookings (at most one mail every 30 minutes)",
   smtp_hdr: "SMTP (sending)",
   smtp_host: "Server",
   smtp_port: "Port",
@@ -3066,6 +3071,7 @@ function applyI18n(){
   document.getElementById("mailHint").textContent = t("mail_hint");
   document.getElementById("lblMailUser").textContent = t("mail_user");
   document.getElementById("lblMailFrom").textContent = t("mail_from");
+  document.getElementById("lblNotifyTo").textContent = t("notify_lbl");
   document.getElementById("lblMailPass").textContent = t("mail_pass");
   document.getElementById("lblSmtpHdr").textContent = t("smtp_hdr");
   document.getElementById("lblSmtpHost").textContent = t("smtp_host");
@@ -3102,6 +3108,7 @@ let mailLoaded = false;
 function fillMail(r){
   const set = (id, v) => { document.getElementById(id).value = v == null ? "" : v; };
   set("mMailUser", r.mail_user); set("mMailFrom", r.mail_from);
+  set("mNotifyTo", r.notify_to);
   set("mSmtpHost", r.smtp_host); set("mSmtpPort", r.smtp_port);
   set("mSmtpUser", r.smtp_user);
   set("mImapHost", r.imap_host); set("mImapPort", r.imap_port);
@@ -3124,6 +3131,7 @@ function mailFields(){
   return {
     mail_user: document.getElementById("mMailUser").value.trim(),
     mail_from: document.getElementById("mMailFrom").value.trim(),
+    notify_to: document.getElementById("mNotifyTo").value.trim(),
     mail_pass: document.getElementById("mMailPass").value,
     smtp_host: document.getElementById("mSmtpHost").value.trim(),
     smtp_port: document.getElementById("mSmtpPort").value.trim(),

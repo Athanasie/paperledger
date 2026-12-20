@@ -48,6 +48,15 @@ and this project adheres to
   keep being booked from the mail text; exactly one path per message.
   The mode is selectable on the "Mail import" sub-page (Auto / mail
   text only), the analysis button reports what would be uploaded.
+- Error notifications by mail: a new "Notifications to" field on the
+  "Mail" sub-page (setup.ini, [mail] notify_to). When a booking or
+  the mail import fails, the bridge sends a short error mail via the
+  configured SMTP account - throttled to at most one mail every 30
+  minutes; empty field = off.
+- Prometheus endpoint: the bridge serves /metrics on port 8080
+  (bookings_total by source, errors_total, dry_run, up) - usable
+  with Prometheus or Home Assistant RESTful sensors. Like /healthz
+  it answers without a token (LAN only, no amounts or secrets in it).
 
 ### Fixed
 

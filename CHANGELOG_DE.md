@@ -53,6 +53,15 @@ und dieses Projekt folgt
   gebucht; pro Nachricht genau ein Weg. Der Modus ist auf der
   Unterseite „Mail-Import" wählbar (Auto / nur Mailtext), der
   Analyse-Button zeigt, was hochgeladen würde.
+- Fehler-Benachrichtigungen per Mail: neues Feld „Benachrichtigungen
+  an" auf der Unterseite „Mail" (setup.ini, [mail] notify_to). Schlägt
+  eine Buchung oder der Mail-Import fehl, sendet die Brücke über das
+  konfigurierte SMTP-Konto eine kurze Fehlermail - gedrosselt auf
+  höchstens eine Mail alle 30 Minuten; leeres Feld = aus.
+- Prometheus-Endpoint: Die Brücke liefert /metrics auf Port 8080
+  (bookings_total je Quelle, errors_total, dry_run, up) - nutzbar mit
+  Prometheus oder Home-Assistant-RESTful-Sensoren. Wie /healthz ohne
+  Token (nur LAN, keine Beträge oder Secrets enthalten).
 
 ### Behoben
 
