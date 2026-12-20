@@ -53,6 +53,14 @@ and this project adheres to
 
 ### Fixed
 
+- Setup page: the changelog excerpts (update dialog and "Latest
+  changes") no longer include the file preamble (title and intro
+  paragraphs). The excerpt now starts at the first section heading
+  ("## [Unreleased]") and, in the update dialog, ends before the
+  section of the installed version - only the concrete changes the
+  update brings are shown. The update dialog text also states the
+  target version clearly ("Updates to version X" instead of the
+  ambiguous "Installs version X").
 - Setup page: pressing Enter in the login and the first-visit account
   creation form actually submits now. The earlier fix wrapped the fields
   in a real form but kept the buttons as type="button" - and implicit

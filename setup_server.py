@@ -538,18 +538,21 @@ def do_updatecheck(lang="en"):
     try:
         cl = fetch(out["remote_channel"], fname).splitlines()
         base = out["installed"].rstrip("abcdefghijklmnopqrstuvwxyz")
-        cut = None
-        for i, ln in enumerate(cl):
-            if ln.startswith("## [") and ln.find("]") > 4:
-                if ln[4:ln.index("]")].strip() == base:
-                    cut = i
-                    break
-        if out["update_available"]:
-            excerpt = cl[:cut] if cut is not None else cl[:150]
-            out["changelog"] = "\n".join(excerpt).strip()
         heads = [i for i, ln in enumerate(cl) if ln.startswith("## [")]
-        end = heads[1] if len(heads) > 1 else min(len(cl), 80)
-        out["latest"] = "\n".join(cl[:end]).strip()
+        start = heads[0] if heads else 0
+        cut = None
+        for i in heads:
+            ln = cl[i]
+            if "]" in ln and ln[4:ln.index("]")].strip() == base:
+                cut = i
+                break
+        # Auszug OHNE Datei-Kopf/Vortext: erst ab der ersten
+        # Abschnitts-Überschrift
+        if out["update_available"]:
+            excerpt = cl[start:cut] if cut is not None else cl[start:start + 150]
+            out["changelog"] = "\n".join(excerpt).strip()
+        end = heads[1] if len(heads) > 1 else min(len(cl), start + 80)
+        out["latest"] = "\n".join(cl[start:end]).strip()
     except Exception:
         pass
     out["ok"] = True
@@ -1292,7 +1295,7 @@ de: {
   dg_done: "Kanal auf Main gestellt, Downgrade einmalig freigegeben - das Update wird jetzt direkt ausgef\u00fchrt (siehe Dialog).",
   upd_run: "Update durchf\u00fchren",
   upd_title: "Update durchf\u00fchren",
-  upd_text: "Installiert Version {r} (Kanal: {c}). Ablauf: Dateien laden, Syntax pr\u00fcfen, Backup anlegen, Dienste neu starten, Health-Check - bei einem Fehler wird automatisch zur\u00fcckgerollt. W\u00e4hrend des Neustarts verliert diese Seite kurz die Verbindung, das Update l\u00e4uft im Container weiter.",
+  upd_text: "Aktualisiert auf Version {r} (Kanal: {c}). Ablauf: Dateien laden, Syntax pr\u00fcfen, Backup anlegen, Dienste neu starten, Health-Check - bei einem Fehler wird automatisch zur\u00fcckgerollt. W\u00e4hrend des Neustarts verliert diese Seite kurz die Verbindung, das Update l\u00e4uft im Container weiter.",
   upd_chg: "Changelog (neue Abschnitte):",
   upd_nochg: "(Changelog nicht erreichbar)",
   upd_night: "Ich verstehe: Nightly-Builds sind weniger getestet. Ich pr\u00fcfe danach meine Buchungen (Tag 'Paperless').",
@@ -1422,7 +1425,7 @@ en: {
   dg_done: "Channel set to Main, downgrade allowed once - the update is running now (see the dialog).",
   upd_run: "Perform update",
   upd_title: "Perform update",
-  upd_text: "Installs version {r} (channel: {c}). Procedure: download the files, syntax check, create a backup, restart the services, health check - on failure it rolls back automatically. This page briefly loses the connection during the restart; the update keeps running in the container.",
+  upd_text: "Updates to version {r} (channel: {c}). Procedure: download the files, syntax check, create a backup, restart the services, health check - on failure it rolls back automatically. This page briefly loses the connection during the restart; the update keeps running in the container.",
   upd_chg: "Changelog (new sections):",
   upd_nochg: "(Changelog unavailable)",
   upd_night: "I understand: nightly builds are less tested. I will review my bookings afterwards (tag 'Paperless').",

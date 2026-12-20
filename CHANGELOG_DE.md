@@ -60,6 +60,15 @@ und dieses Projekt folgt
 
 ### Behoben
 
+- Einrichtungsseite: die Changelog-Auszüge (Update-Dialog und „Letzte
+  Änderungen") enthalten nicht mehr den Datei-Vortext (Titel und
+  Einleitungsabsätze). Der Auszug beginnt jetzt bei der ersten
+  Abschnitts-Überschrift („## [Unreleased]") und endet im Update-Dialog
+  vor dem Abschnitt der installierten Version - gezeigt werden nur die
+  konkreten Änderungen, die das Update mitbringt. Der Text des
+  Update-Dialogs nennt die Zielversion außerdem eindeutig
+  („Aktualisiert auf Version X" statt des missverständlichen
+  „Installiert Version X").
 - Einrichtungsseite: die Eingabetaste sendet das Login- und das
   Konto-Erstellungsformular jetzt wirklich ab. Der frühere Fix hatte die
   Felder in ein echtes Formular gepackt, die Buttons aber als
