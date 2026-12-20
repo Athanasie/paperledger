@@ -8,7 +8,277 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.1.0/),
 und dieses Projekt folgt
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.0] - 2026-12-20
+
+### Hinzugefügt
+- Nightly-Banner: Instanzen im Nightly-Kanal zeigen oben ein
+  deutliches NIGHTLY-Banner statt des Beta-Banners - sofort sichtbar,
+  auch auf der Login-Seite, weil der Server den Kanal bei jedem
+  Seitenabruf in die Seite injiziert. Ein Kanalwechsel in den
+  Einstellungen aktualisiert das Banner ohne Neuladen.
+
+- Reset-Knopf auf der Allgemein-Einstellungsseite (in Signalfarbe Rot,
+  wie auch der Bestaetigen-Knopf im Dialog): Loescht die
+  komplette Dienst-Konfiguration (.env: Paperless-ngx, ezBookkeeping,
+  SparkyBudget, Mail-Import, Buchungsziel, Absender-Regeln, Webhook-
+  Token), stoppt die Bruecke und kehrt zur Ersteinrichtung zurueck.
+  Bewusst erhalten bleiben STANDARDMAESSIG: Accounts (immer), Mail-
+  Konto, Backups, der Buchungsverlauf (state.db) und der Auto-Update-
+  Timer - die letzten vier sind per Opt-In-Checkbox im Reset-Dialog
+  zusaetzlich loeschbar (mit Warnhinweisen: Der Buchungsverlauf schützt
+  vor Doppelbuchungen, Backups sind der einzige Weg zurueck). Der
+  Knopf braucht das 'Dienste'-Recht und eine Bestaetigungs-Checkbox;
+  er erscheint nur auf konfigurierten Instanzen.
+
+- Sessions überleben Update-Neustarts: Der Setup-Server speichert seine
+  Logins jetzt in `sessions.json` im Container (0600, Teil der
+  Backups). Ein automatisches Update hat bisher jede Session mit dem
+  Server-Neustart gekillt - der offene Tab wurde auf die Login-Seite
+  geworfen und lud sich nie selbst neu. Sessions bleiben jetzt
+  erhalten, und die Hintergrund-Prüfung der Seite bemerkt den
+  Versionswechsel und lädt genau einmal neu - direkt nach dem Update,
+  noch angemeldet. Das Update-PopUp mit dem Changelog erscheint damit
+  ohne jede Interaktion.
+
+- Blind-Tab-Fix der Versionsprüfung: Der Hintergrund-Poll fragt jetzt
+  auch den öffentlichen Update-Status ab, wenn die Session weg ist
+  (abgelaufen oder durch einen Update-Neustart beendet). Ein offener
+  Tab bemerkt so in jedem Fall die neue Version und lädt sich genau
+  einmal neu - auch aus der Login-Ansicht heraus.
+
+- Update-PopUp robuster: Das Modal öffnet zuerst, der Text wird
+  danach zugewiesen (mit Klartext-Fallback) - kein Formatierungs- oder
+  Übersetzungsfehler kann das PopUp mehr verhindern.
+
+- Das Aktivitätsprotokoll zeigt jetzt auch die Läufe des Auto-Update-
+  Timers: Dessen Unit heisst `paperledger-autoupdate` - bisher fehlte
+  sie im Journal-Filter, deshalb waren automatische Updates im
+  Protokoll (und im Log-Export) nicht sichtbar.
+
+- Parallele Buchung in BEIDE Systeme: Das Buchungsziel ist jetzt
+  ezBookkeeping, SparkyBudget oder beide. Assistent und Reiter
+  'Buchhaltung' fragen Konto und Standard-Kategorie jedes aktiven
+  Ziels ab; je Absender waehlst du, wohin gebucht wird (wie Standard /
+  ezBookkeeping / SparkyBudget / beide) - zusammen mit der Kategorie
+  je Ziel. Die Absender-Liste ergaenzt sich selbst: Neben den
+  Paperless-Korrespondenten enthaelt sie jeden Absender, den der
+  Mail-Import bereits verarbeitet hat (funktioniert auch ohne
+  Paperless). Faellt ein Dienst waehrend der Buchung aus, bleibt die
+  andere Buchung erhalten und ein erneuter Versuch bucht nur das
+  fehlende Ziel nach - keine Dubletten durch Wiederholungen.
+
+- SparkyBudget als alternatives Buchungsziel: Das Buchungsziel
+  (ezBookkeeping oder SparkyBudget) ist im Assistenten und im neuen
+  Reiter "Buchhaltung" der Einstellungen wählbar - beim Umschalten
+  bleiben die Zugangsdaten beider Dienste erhalten. SparkyBudget hat
+  keine API-Tokens: Die Brücke meldet sich mit dem Web-Login an
+  (SPARKY_USER/SPARKY_PASS) und bucht über /addTransaction, wobei die
+  Unterkategorie direkt gesetzt wird (der Payee ist der Absender);
+  Ausgaben werden wie beim Bankkonto negativ gebucht. Konten und
+  Unterkategorien laden über die JSON-Endpunkte der Weboberfläche.
+  Verbindungstest mit 0,01-EUR-Testbuchung (SparkyBudget hat keinen
+  Lösch-Endpunkt - die Testbuchung bleibt sichtbar und ist
+  gekennzeichnet).
+
+- Update-PopUp jetzt zuverlässig: Das update-Kommando schreibt seinen
+  Hinweis-Marker erst seit 0.0.9o - das erste Update danach lief noch
+  mit dem alten Kommando und zeigte daher kein PopUp. Der Server merkt
+  sich jetzt die zuletzt gesehene Version (`last-seen-version`) und
+  blendet das Update-PopUp selbst ein, sobald sich die installierte
+  Version ändert - unabhängig davon, welche update-Skript-Version
+  gelaufen ist. Wegklicken quittiert beide Quellen.
+
+- Automatisches Neuladen der Seite nach Backup-Wiederherstellung und
+  Updates: Ein Restore ersetzt .env, Accounts und Verlauf - die Seite
+  lädt sich danach selbst neu (alle Formulare zeigen den
+  wiederhergestellten Stand statt veralteter Werte). Die aus der Seite
+  angestoßenen Updates luden schon bei Abschluss neu; nun bemerkt auch
+  ein offen stehender Tab automatische Updates - eine langsame
+  Hintergrund-Prüfung (alle 60 s) blendet das Update-PopUp ein und
+  lädt die Seite neu, sobald sich die installierte Version ändert.
+
+- Uhrzeit-Eingabe ohne Fummeln: Die Auto-Update-Zeit akzeptiert auch
+  1500, 15.00 und 9,30 und normalisiert selbst auf HH:MM - ungültige
+  Werte (24:00 und ähnliches) werden weiterhin abgewiesen.
+
+- Datum überall im lokal üblichen Format (Deutsch: 21.12.2026,
+  14:35): geplanter Auto-Update-Lauf, Update-PopUp, Verlauf-Karte,
+  Backup-Liste, Token-Ablauf und die „letzte Buchung" der Statistik.
+  Der Protokoll-Export behält absichtlich ISO-Daten (technische
+  Datei).
+
+- Update-PopUp: Jedes abgeschlossene Update (manuell oder automatisch)
+  schreibt einen Marker; beim nächsten Seitenaufruf blendet ein
+  deutliches PopUp den Versionssprung ein (von → nach, Datum, Kanal)
+  samt Changelog. Wegklicken entfernt den Marker - automatische
+  Nightly-Installationen sind damit nicht mehr still.
+
+- Backups: neue Einstellungs-Unterseite. „Backup anlegen" schreibt ein
+  komprimiertes Archiv der Anwendungsdaten (.env, setup.ini,
+  setup.auth, state.db) in den Container (backups/, Dateirechte 0600 -
+  enthält Geheimnisse). Dazu „Letztes Backup wiederherstellen" und
+  eine Liste der 10 letzten Backups mit Icons zum Wiederherstellen,
+  Umbenennen und Löschen. Eine Wiederherstellung stoppt den
+  Brückendienst, während state.db ersetzt wird, und legt vorher
+  automatisch ein Sicherheits-Backup des aktuellen Zustands an - ein
+  Restore ist damit selbst wieder rückgängig zu machen.
+
+- Paperless-ngx als verlustfreier Ein-/Aus-Schalter: Auf der
+  Einstellungs-Unterseite liegen Schalter, Status-Hinweis und
+  Speichern-Button jetzt OBERHALB der einklappbaren Konfiguration.
+  Der Haken setzt nur PAPERLESS_ENABLED=false (Webhook inaktiv) -
+  URL, Token, Tag, Dokumenttyp, Webhook-Token und Kategorie-Zuordnung
+  bleiben gespeichert, das erneute Einschalten erfordert keine
+  erneute Eingabe. Der Hinweis auf der Seite sagt das ausdrücklich.
+
+- Der Mail-Import-Haken der Ersteinrichtung wird gespeichert: „Mail-
+  Import einrichten" aktiviert den Import (MAILIMPORT_ENABLED=true)
+  mit dem ersten Speichern; Postfach und Regeln folgen danach unter
+  Einstellungen, wie der Hinweis erklärt. Der Schalter auf der
+  Mail-Import-Seite war bereits verlustfrei.
+
+- Protokoll-Export: Das Aktivitätsprotokoll lässt sich über die
+  Protokoll-Karte als Textdatei herunterladen („Exportieren
+  (anonymisiert)"). IP-Adressen, Host-/Domainnamen und E-Mail-Adressen
+  werden vor dem Download automatisch verschleiert - jeder distinct
+  Wert erhält ein stabiles Pseudonym ([IP-1], [Host-1], [E-Mail-1],
+  ...), damit Zusammenhänge im Log lesbar bleiben. Zeitstempel,
+  Versionen, Dateipfade, systemd-Units und der öffentliche GitHub-
+  Update-Host bleiben sichtbar; der Dateikopf dokumentiert Version,
+  Kanal und Dry-Run-Status für Bugreports.
+
+- Dienstauswahl bei der Ersteinrichtung: Der Assistent fragt jetzt,
+  welche Dienste PaperLedger nutzen soll - Paperless-ngx und/oder
+  Mail-Import (ezBookkeeping wird immer benötigt, dort landen die
+  Buchungen). Der Assistent zeigt nur die Dialoge der gewählten
+  Dienste, und Paperless-ngx ist insgesamt optional: Ohne Paperless
+  läuft die Brücke als reiner Mail-Import (PAPERLESS_ENABLED=false),
+  der Webhook bleibt inaktiv, URL und Token sind nicht erforderlich.
+
+- Betriebsansicht nach der Einrichtung: Nach dem Speichern zeigt die
+  Hauptseite nur noch Testfunktionen, Verlauf, Statistik und
+  Protokoll. Die Dienste-Konfiguration ist in die neuen
+  Einstellungs-Unterseiten „Paperless-ngx" und „ezBookkeeping"
+  gewandert (Nav-Reihenfolge: Allgemein, Konto, Mail, Mail-Import,
+  Paperless-ngx, ezBookkeeping, Updates).
+
+- Verlauf: Die letzten von PaperLedger erzeugten Buchungen
+  (Dokumente und Mails, aus der state.db über /api/history) als
+  eigene Karte auf der Hauptseite - ausschließlich eigene Vorgänge,
+  nichts wird aus ezBookkeeping zurückgelesen.
+
+- Auto-Update konfigurierbar: Häufigkeit (täglich, wöchentlich
+  montags, monatlich am 1.) und Uhrzeit (HH:MM) lassen sich auf der
+  Updates-Seite einstellen; der systemd-Timer wird entsprechend
+  neu geschrieben. Ein separater, mit Warnung versehener Schalter
+  erlaubt Auto-Updates im Nightly-Kanal (AUTO_UPDATE_NIGHTLY) -
+  ohne ihn bleibt das Auto-Update auf Main beschränkt.
+
+- Mail-Import, Phase 1 (Mailtext): Der Brückendienst kann das
+  Postfach (IMAP aus der setup.ini) in einem einstellbaren Intervall
+  beobachten und Betrag und Datum aus dem Mailtext direkt in
+  ezBookkeeping buchen - mit der gewohnten Kategorie und dem Konto je
+  Absender, der Buchungszeit aus der Mail, dem Paperless-Tag und
+  Dry-Run-Unterstützung. Sicherheitsregeln: Ohne Absender-Whitelist
+  wird nichts gebucht, Mails werden nie gelöscht, sondern nur als
+  gelesen markiert, jede Mail wird über ihre Message-ID dedupliziert
+  (state.db), übersprungene Mails werden protokolliert. PDF-Anhänge
+  sind noch nicht Bestandteil (Phase 2: Upload nach Paperless-ngx).
+
+- Neue Unterseite „Mail-Import" in den Einstellungen: Aktivierung,
+  Intervall, Absender-Whitelist, Betreff-Keywords, nur-ungelesen,
+  Erst-Abruf-Zeitraum - plus Analyse-Button, der die letzten ~10
+  Mails untersucht, ohne etwas zu buchen oder Flags zu setzen
+  (readonly, Trockenlauf, funktioniert ohne ezBookkeeping-
+  Verbindung). Das Speichern startet die Brücke neu.
+
+- Neues granulares Recht „Mail-Import"; Bestandsaccounts erhalten es
+  zusammen mit dem Mail-Recht (wer das Postfach verwalten darf, darf
+  den Mail-Import einrichten), explizite Zuweisungen bleiben
+  unberührt.
+
+- Buchungs-Rückhalter: einstellbarer Maximalbetrag pro Buchung
+  (MAX_BOOKING_EUR, Feld auf der Buchungsseite, 0 = aus). Beträge
+  darüber werden bewusst NICHT gebucht, sondern nur protokolliert.
+
+- Doppelungs-Hinweis: Wurde ein identischer Betrag in den letzten
+  3 Tagen bereits gebucht, erscheint eine Warnung im Protokoll und
+  ein Hinweis im Buchungskommentar - fängt Rechnungen, die doppelt
+  ankommen (Papier und Mail bzw. erneut gesendete Mails).
+
+- Rechnungsnummern werden aus dem Dokument-/Mailtext extrahiert und
+  an den Buchungskommentar angehängt („| Nr: ...").
+
+- Statistik auf der Protokoll-Karte: Buchungen gesamt (Dokumente +
+  Mails), deren Summe, die letzte Buchung - und eine Warnung, wenn
+  der freie Speicherplatz im Container unter 500 MB fällt.
+
+- Mail-Import, Phase 2 (PDF-Anhänge): Im Modus „Auto" wird ein
+  PDF-Anhang aus einer freigegebenen Mail über die API nach
+  Paperless-ngx hochgeladen - OCR und der bestehende Workflow
+  übernehmen die Buchung, gescannte Rechnungen landen also mit der
+  kompletten Pipeline (Absender-Erkennung, Kategorie, Konto) in
+  ezBookkeeping. Mails ohne PDF werden weiter aus dem Mailtext
+  gebucht; pro Nachricht genau ein Weg. Der Modus ist auf der
+  Unterseite „Mail-Import" wählbar (Auto / nur Mailtext), der
+  Analyse-Button zeigt, was hochgeladen würde.
+
+- Fehler-Benachrichtigungen per Mail: neues Feld „Benachrichtigungen
+  an" auf der Unterseite „Mail" (setup.ini, [mail] notify_to). Schlägt
+  eine Buchung oder der Mail-Import fehl, sendet die Brücke über das
+  konfigurierte SMTP-Konto eine kurze Fehlermail - gedrosselt auf
+  höchstens eine Mail alle 30 Minuten; leeres Feld = aus.
+
+- Prometheus-Endpoint: Die Brücke liefert /metrics auf Port 8080
+  (bookings_total je Quelle, errors_total, dry_run, up) - nutzbar mit
+  Prometheus oder Home-Assistant-RESTful-Sensoren. Wie /healthz ohne
+  Token (nur LAN, keine Beträge oder Secrets enthalten).
+
+- Auto-Update (Main-Kanal): Ein täglicher systemd-Timer im Container
+  (04:30, Persistent) führt „update --auto" aus. Ein Schalter auf der
+  Unterseite „Updates" steuert das (AUTO_UPDATE in der .env); der
+  Timer prüft Kanal und Schalter selbst und tut auf dem
+  Nightly-Kanal oder bei deaktiviertem Schalter nichts. Updates
+  laufen mit Backup und Rollback wie ein manuelles Update. Der Timer
+  wird bei Neuinstallationen mitgeliefert und installiert sich auf
+  bestehenden Containern beim nächsten Update-Lauf selbst.
+
+- Mail-Import, Regeln umgebaut: Der Absender-Filter ist jetzt eine
+  Blacklist (leer = alle Absender erlaubt; Adressen oder Domains) -
+  bei vielen potenziellen Rechnungsabsendern wäre eine Whitelist zu
+  aufwendig. Betreff-Keywords werden jetzt IMMER angewendet, mit
+  sinnvollen Standard-Begriffen vorausgewählt (Rechnung, Invoice,
+  Zahlung, Bestellung, ...). Das Modus-Dropdown hat jetzt drei kurze
+  Optionen - Auto / Nur Mailtext / Nur PDF-Anhang - mit den Details
+  als Tooltip, und bei Auto/PDF erscheint bei konfiguriertem
+  Paperless-ngx eine Warnung vor möglichen Doppelbuchungen (dieselbe
+  Rechnung als Dokument UND aus dem Postfach).
+
+### Geändert
+- Versionsnummerierung: Die Beta geht mit 0.1.0 weiter; die
+  folgenden Main-Releases zaehlen 0.1.1, 0.1.2, ... und massgebliche
+  neue Funktionen (weitere Dienste wie Nextcloud) erhoehen die
+  mittlere Nummer (0.2.0). Nightly-Builds behalten den
+  Buchstaben-Suffix ihres Main-Releases (0.1.0a, 0.1.0b, ...,
+  0.1.0z, 0.1.0aa, ...); das erste stabile Release wird 1.0.0.
+
+- Der Seitenkopf heisst jetzt nur noch 'Paperledger' - der Zusatz
+  'Einrichtung (Paperless-ngx -> ezBookkeeping)' entfaellt.
+
+- Konto- und Standardkategorie-Felder folgen jetzt dem Buchungsziel:
+  Ist nur SparkyBudget ausgewaehlt, werden die ezBookkeeping-Felder
+  ('Konto fuer Ausgaben', 'Standardkategorie') ausgeblendet (und
+  umgekehrt) - im Assistenten und in den Einstellungen. Gespeicherte
+  Werte bleiben erhalten: Das Ausblenden betrifft nur das Formular,
+  und Speichern mit leerem Feld behaelt wie bisher den gespeicherten
+  Wert.
+
+- Versionsschema: Nach `0.0.9z` geht der Buchstaben-Suffix mit zwei
+  Buchstaben weiter (`0.0.9aa`, `0.0.9ab`, ...), wie in einer
+  Tabellenkalkulation. Der Versionsvergleich in der Einrichtungsseite
+  und im update-Befehl behandelt mehrbuchstabige Suffixe korrekt (GNU
+  `sort -V` wuerde `aa` vor `z` sortieren und wird dafuer nicht mehr
+  verwendet).
 
 ### Behoben
 - Seiten-Fehler nach der Anmeldung mit SparkyBudget als einzigem
@@ -43,27 +313,6 @@ und dieses Projekt folgt
   diese Fehlerklasse kann sich nicht mehr verkleiden. Mit dem echten
   Seiten-Code in einer JS-Engine reproduziert und verifiziert.
 
-### Geändert
-- Der Seitenkopf heisst jetzt nur noch 'Paperledger' - der Zusatz
-  'Einrichtung (Paperless-ngx -> ezBookkeeping)' entfaellt.
-
-- Konto- und Standardkategorie-Felder folgen jetzt dem Buchungsziel:
-  Ist nur SparkyBudget ausgewaehlt, werden die ezBookkeeping-Felder
-  ('Konto fuer Ausgaben', 'Standardkategorie') ausgeblendet (und
-  umgekehrt) - im Assistenten und in den Einstellungen. Gespeicherte
-  Werte bleiben erhalten: Das Ausblenden betrifft nur das Formular,
-  und Speichern mit leerem Feld behaelt wie bisher den gespeicherten
-  Wert.
-
-- Versionsschema: Nach `0.0.9z` geht der Buchstaben-Suffix mit zwei
-  Buchstaben weiter (`0.0.9aa`, `0.0.9ab`, ...), wie in einer
-  Tabellenkalkulation. Der Versionsvergleich in der Einrichtungsseite
-  und im update-Befehl behandelt mehrbuchstabige Suffixe korrekt (GNU
-  `sort -V` wuerde `aa` vor `z` sortieren und wird dafuer nicht mehr
-  verwendet).
-
-### Behoben
-
 - Plain-Text-Mails, die Label und Wert auf getrennte Zeilen setzen
   ('Rechnungsbetrag:' und darunter '24,90 EUR' - typisch fuer den
   text/plain-Teil, den viele HTML-Mails mitfuehren, z.B. o2), wurden
@@ -96,6 +345,7 @@ und dieses Projekt folgt
   Zeilenumbrüchen, Tabellen-Zellen verbinden sich zu einer Zeile,
   Script/Style-Blöcke werden entfernt, HTML-Entities dekodiert). Durch
   Selftests mit einer O2-artigen Karten-Mail abgedeckt.
+
 - Das Update auf eine Version mit Mail-Abschnitt schlug fehl und
   rollte zurück, wenn das Mail-Passwort in der `setup.ini` ein `%`
   enthält: Die configparser-Interpolation scheiterte mit einem
@@ -105,218 +355,9 @@ und dieses Projekt folgt
   Interpolation - `%` in Passwörtern und Hosts bleibt unverändert
   erhalten. Durch einen Selftest und einen Rauch-Test abgedeckt.
 
-### Hinzugefügt
-- Reset-Knopf auf der Allgemein-Einstellungsseite (in Signalfarbe Rot,
-  wie auch der Bestaetigen-Knopf im Dialog): Loescht die
-  komplette Dienst-Konfiguration (.env: Paperless-ngx, ezBookkeeping,
-  SparkyBudget, Mail-Import, Buchungsziel, Absender-Regeln, Webhook-
-  Token), stoppt die Bruecke und kehrt zur Ersteinrichtung zurueck.
-  Bewusst erhalten bleiben STANDARDMAESSIG: Accounts (immer), Mail-
-  Konto, Backups, der Buchungsverlauf (state.db) und der Auto-Update-
-  Timer - die letzten vier sind per Opt-In-Checkbox im Reset-Dialog
-  zusaetzlich loeschbar (mit Warnhinweisen: Der Buchungsverlauf schützt
-  vor Doppelbuchungen, Backups sind der einzige Weg zurueck). Der
-  Knopf braucht das 'Dienste'-Recht und eine Bestaetigungs-Checkbox;
-  er erscheint nur auf konfigurierten Instanzen.
-
-- Sessions überleben Update-Neustarts: Der Setup-Server speichert seine
-  Logins jetzt in `sessions.json` im Container (0600, Teil der
-  Backups). Ein automatisches Update hat bisher jede Session mit dem
-  Server-Neustart gekillt - der offene Tab wurde auf die Login-Seite
-  geworfen und lud sich nie selbst neu. Sessions bleiben jetzt
-  erhalten, und die Hintergrund-Prüfung der Seite bemerkt den
-  Versionswechsel und lädt genau einmal neu - direkt nach dem Update,
-  noch angemeldet. Das Update-PopUp mit dem Changelog erscheint damit
-  ohne jede Interaktion.
-- Blind-Tab-Fix der Versionsprüfung: Der Hintergrund-Poll fragt jetzt
-  auch den öffentlichen Update-Status ab, wenn die Session weg ist
-  (abgelaufen oder durch einen Update-Neustart beendet). Ein offener
-  Tab bemerkt so in jedem Fall die neue Version und lädt sich genau
-  einmal neu - auch aus der Login-Ansicht heraus.
-- Update-PopUp robuster: Das Modal öffnet zuerst, der Text wird
-  danach zugewiesen (mit Klartext-Fallback) - kein Formatierungs- oder
-  Übersetzungsfehler kann das PopUp mehr verhindern.
-- Das Aktivitätsprotokoll zeigt jetzt auch die Läufe des Auto-Update-
-  Timers: Dessen Unit heisst `paperledger-autoupdate` - bisher fehlte
-  sie im Journal-Filter, deshalb waren automatische Updates im
-  Protokoll (und im Log-Export) nicht sichtbar.
-- Parallele Buchung in BEIDE Systeme: Das Buchungsziel ist jetzt
-  ezBookkeeping, SparkyBudget oder beide. Assistent und Reiter
-  'Buchhaltung' fragen Konto und Standard-Kategorie jedes aktiven
-  Ziels ab; je Absender waehlst du, wohin gebucht wird (wie Standard /
-  ezBookkeeping / SparkyBudget / beide) - zusammen mit der Kategorie
-  je Ziel. Die Absender-Liste ergaenzt sich selbst: Neben den
-  Paperless-Korrespondenten enthaelt sie jeden Absender, den der
-  Mail-Import bereits verarbeitet hat (funktioniert auch ohne
-  Paperless). Faellt ein Dienst waehrend der Buchung aus, bleibt die
-  andere Buchung erhalten und ein erneuter Versuch bucht nur das
-  fehlende Ziel nach - keine Dubletten durch Wiederholungen.
-- SparkyBudget als alternatives Buchungsziel: Das Buchungsziel
-  (ezBookkeeping oder SparkyBudget) ist im Assistenten und im neuen
-  Reiter "Buchhaltung" der Einstellungen wählbar - beim Umschalten
-  bleiben die Zugangsdaten beider Dienste erhalten. SparkyBudget hat
-  keine API-Tokens: Die Brücke meldet sich mit dem Web-Login an
-  (SPARKY_USER/SPARKY_PASS) und bucht über /addTransaction, wobei die
-  Unterkategorie direkt gesetzt wird (der Payee ist der Absender);
-  Ausgaben werden wie beim Bankkonto negativ gebucht. Konten und
-  Unterkategorien laden über die JSON-Endpunkte der Weboberfläche.
-  Verbindungstest mit 0,01-EUR-Testbuchung (SparkyBudget hat keinen
-  Lösch-Endpunkt - die Testbuchung bleibt sichtbar und ist
-  gekennzeichnet).
-- Update-PopUp jetzt zuverlässig: Das update-Kommando schreibt seinen
-  Hinweis-Marker erst seit 0.0.9o - das erste Update danach lief noch
-  mit dem alten Kommando und zeigte daher kein PopUp. Der Server merkt
-  sich jetzt die zuletzt gesehene Version (`last-seen-version`) und
-  blendet das Update-PopUp selbst ein, sobald sich die installierte
-  Version ändert - unabhängig davon, welche update-Skript-Version
-  gelaufen ist. Wegklicken quittiert beide Quellen.
-- Automatisches Neuladen der Seite nach Backup-Wiederherstellung und
-  Updates: Ein Restore ersetzt .env, Accounts und Verlauf - die Seite
-  lädt sich danach selbst neu (alle Formulare zeigen den
-  wiederhergestellten Stand statt veralteter Werte). Die aus der Seite
-  angestoßenen Updates luden schon bei Abschluss neu; nun bemerkt auch
-  ein offen stehender Tab automatische Updates - eine langsame
-  Hintergrund-Prüfung (alle 60 s) blendet das Update-PopUp ein und
-  lädt die Seite neu, sobald sich die installierte Version ändert.
-- Uhrzeit-Eingabe ohne Fummeln: Die Auto-Update-Zeit akzeptiert auch
-  1500, 15.00 und 9,30 und normalisiert selbst auf HH:MM - ungültige
-  Werte (24:00 und ähnliches) werden weiterhin abgewiesen.
-- Datum überall im lokal üblichen Format (Deutsch: 21.12.2026,
-  14:35): geplanter Auto-Update-Lauf, Update-PopUp, Verlauf-Karte,
-  Backup-Liste, Token-Ablauf und die „letzte Buchung" der Statistik.
-  Der Protokoll-Export behält absichtlich ISO-Daten (technische
-  Datei).
-- Update-PopUp: Jedes abgeschlossene Update (manuell oder automatisch)
-  schreibt einen Marker; beim nächsten Seitenaufruf blendet ein
-  deutliches PopUp den Versionssprung ein (von → nach, Datum, Kanal)
-  samt Changelog. Wegklicken entfernt den Marker - automatische
-  Nightly-Installationen sind damit nicht mehr still.
-- Backups: neue Einstellungs-Unterseite. „Backup anlegen" schreibt ein
-  komprimiertes Archiv der Anwendungsdaten (.env, setup.ini,
-  setup.auth, state.db) in den Container (backups/, Dateirechte 0600 -
-  enthält Geheimnisse). Dazu „Letztes Backup wiederherstellen" und
-  eine Liste der 10 letzten Backups mit Icons zum Wiederherstellen,
-  Umbenennen und Löschen. Eine Wiederherstellung stoppt den
-  Brückendienst, während state.db ersetzt wird, und legt vorher
-  automatisch ein Sicherheits-Backup des aktuellen Zustands an - ein
-  Restore ist damit selbst wieder rückgängig zu machen.
-- Paperless-ngx als verlustfreier Ein-/Aus-Schalter: Auf der
-  Einstellungs-Unterseite liegen Schalter, Status-Hinweis und
-  Speichern-Button jetzt OBERHALB der einklappbaren Konfiguration.
-  Der Haken setzt nur PAPERLESS_ENABLED=false (Webhook inaktiv) -
-  URL, Token, Tag, Dokumenttyp, Webhook-Token und Kategorie-Zuordnung
-  bleiben gespeichert, das erneute Einschalten erfordert keine
-  erneute Eingabe. Der Hinweis auf der Seite sagt das ausdrücklich.
-- Der Mail-Import-Haken der Ersteinrichtung wird gespeichert: „Mail-
-  Import einrichten" aktiviert den Import (MAILIMPORT_ENABLED=true)
-  mit dem ersten Speichern; Postfach und Regeln folgen danach unter
-  Einstellungen, wie der Hinweis erklärt. Der Schalter auf der
-  Mail-Import-Seite war bereits verlustfrei.
-- Protokoll-Export: Das Aktivitätsprotokoll lässt sich über die
-  Protokoll-Karte als Textdatei herunterladen („Exportieren
-  (anonymisiert)"). IP-Adressen, Host-/Domainnamen und E-Mail-Adressen
-  werden vor dem Download automatisch verschleiert - jeder distinct
-  Wert erhält ein stabiles Pseudonym ([IP-1], [Host-1], [E-Mail-1],
-  ...), damit Zusammenhänge im Log lesbar bleiben. Zeitstempel,
-  Versionen, Dateipfade, systemd-Units und der öffentliche GitHub-
-  Update-Host bleiben sichtbar; der Dateikopf dokumentiert Version,
-  Kanal und Dry-Run-Status für Bugreports.
-- Dienstauswahl bei der Ersteinrichtung: Der Assistent fragt jetzt,
-  welche Dienste PaperLedger nutzen soll - Paperless-ngx und/oder
-  Mail-Import (ezBookkeeping wird immer benötigt, dort landen die
-  Buchungen). Der Assistent zeigt nur die Dialoge der gewählten
-  Dienste, und Paperless-ngx ist insgesamt optional: Ohne Paperless
-  läuft die Brücke als reiner Mail-Import (PAPERLESS_ENABLED=false),
-  der Webhook bleibt inaktiv, URL und Token sind nicht erforderlich.
-- Betriebsansicht nach der Einrichtung: Nach dem Speichern zeigt die
-  Hauptseite nur noch Testfunktionen, Verlauf, Statistik und
-  Protokoll. Die Dienste-Konfiguration ist in die neuen
-  Einstellungs-Unterseiten „Paperless-ngx" und „ezBookkeeping"
-  gewandert (Nav-Reihenfolge: Allgemein, Konto, Mail, Mail-Import,
-  Paperless-ngx, ezBookkeeping, Updates).
-- Verlauf: Die letzten von PaperLedger erzeugten Buchungen
-  (Dokumente und Mails, aus der state.db über /api/history) als
-  eigene Karte auf der Hauptseite - ausschließlich eigene Vorgänge,
-  nichts wird aus ezBookkeeping zurückgelesen.
-- Auto-Update konfigurierbar: Häufigkeit (täglich, wöchentlich
-  montags, monatlich am 1.) und Uhrzeit (HH:MM) lassen sich auf der
-  Updates-Seite einstellen; der systemd-Timer wird entsprechend
-  neu geschrieben. Ein separater, mit Warnung versehener Schalter
-  erlaubt Auto-Updates im Nightly-Kanal (AUTO_UPDATE_NIGHTLY) -
-  ohne ihn bleibt das Auto-Update auf Main beschränkt.
-- Mail-Import, Phase 1 (Mailtext): Der Brückendienst kann das
-  Postfach (IMAP aus der setup.ini) in einem einstellbaren Intervall
-  beobachten und Betrag und Datum aus dem Mailtext direkt in
-  ezBookkeeping buchen - mit der gewohnten Kategorie und dem Konto je
-  Absender, der Buchungszeit aus der Mail, dem Paperless-Tag und
-  Dry-Run-Unterstützung. Sicherheitsregeln: Ohne Absender-Whitelist
-  wird nichts gebucht, Mails werden nie gelöscht, sondern nur als
-  gelesen markiert, jede Mail wird über ihre Message-ID dedupliziert
-  (state.db), übersprungene Mails werden protokolliert. PDF-Anhänge
-  sind noch nicht Bestandteil (Phase 2: Upload nach Paperless-ngx).
-- Neue Unterseite „Mail-Import" in den Einstellungen: Aktivierung,
-  Intervall, Absender-Whitelist, Betreff-Keywords, nur-ungelesen,
-  Erst-Abruf-Zeitraum - plus Analyse-Button, der die letzten ~10
-  Mails untersucht, ohne etwas zu buchen oder Flags zu setzen
-  (readonly, Trockenlauf, funktioniert ohne ezBookkeeping-
-  Verbindung). Das Speichern startet die Brücke neu.
-- Neues granulares Recht „Mail-Import"; Bestandsaccounts erhalten es
-  zusammen mit dem Mail-Recht (wer das Postfach verwalten darf, darf
-  den Mail-Import einrichten), explizite Zuweisungen bleiben
-  unberührt.
-- Buchungs-Rückhalter: einstellbarer Maximalbetrag pro Buchung
-  (MAX_BOOKING_EUR, Feld auf der Buchungsseite, 0 = aus). Beträge
-  darüber werden bewusst NICHT gebucht, sondern nur protokolliert.
-- Doppelungs-Hinweis: Wurde ein identischer Betrag in den letzten
-  3 Tagen bereits gebucht, erscheint eine Warnung im Protokoll und
-  ein Hinweis im Buchungskommentar - fängt Rechnungen, die doppelt
-  ankommen (Papier und Mail bzw. erneut gesendete Mails).
-- Rechnungsnummern werden aus dem Dokument-/Mailtext extrahiert und
-  an den Buchungskommentar angehängt („| Nr: ...").
-- Statistik auf der Protokoll-Karte: Buchungen gesamt (Dokumente +
-  Mails), deren Summe, die letzte Buchung - und eine Warnung, wenn
-  der freie Speicherplatz im Container unter 500 MB fällt.
-- Mail-Import, Phase 2 (PDF-Anhänge): Im Modus „Auto" wird ein
-  PDF-Anhang aus einer freigegebenen Mail über die API nach
-  Paperless-ngx hochgeladen - OCR und der bestehende Workflow
-  übernehmen die Buchung, gescannte Rechnungen landen also mit der
-  kompletten Pipeline (Absender-Erkennung, Kategorie, Konto) in
-  ezBookkeeping. Mails ohne PDF werden weiter aus dem Mailtext
-  gebucht; pro Nachricht genau ein Weg. Der Modus ist auf der
-  Unterseite „Mail-Import" wählbar (Auto / nur Mailtext), der
-  Analyse-Button zeigt, was hochgeladen würde.
-- Fehler-Benachrichtigungen per Mail: neues Feld „Benachrichtigungen
-  an" auf der Unterseite „Mail" (setup.ini, [mail] notify_to). Schlägt
-  eine Buchung oder der Mail-Import fehl, sendet die Brücke über das
-  konfigurierte SMTP-Konto eine kurze Fehlermail - gedrosselt auf
-  höchstens eine Mail alle 30 Minuten; leeres Feld = aus.
-- Prometheus-Endpoint: Die Brücke liefert /metrics auf Port 8080
-  (bookings_total je Quelle, errors_total, dry_run, up) - nutzbar mit
-  Prometheus oder Home-Assistant-RESTful-Sensoren. Wie /healthz ohne
-  Token (nur LAN, keine Beträge oder Secrets enthalten).
-- Auto-Update (Main-Kanal): Ein täglicher systemd-Timer im Container
-  (04:30, Persistent) führt „update --auto" aus. Ein Schalter auf der
-  Unterseite „Updates" steuert das (AUTO_UPDATE in der .env); der
-  Timer prüft Kanal und Schalter selbst und tut auf dem
-  Nightly-Kanal oder bei deaktiviertem Schalter nichts. Updates
-  laufen mit Backup und Rollback wie ein manuelles Update. Der Timer
-  wird bei Neuinstallationen mitgeliefert und installiert sich auf
-  bestehenden Containern beim nächsten Update-Lauf selbst.
-- Mail-Import, Regeln umgebaut: Der Absender-Filter ist jetzt eine
-  Blacklist (leer = alle Absender erlaubt; Adressen oder Domains) -
-  bei vielen potenziellen Rechnungsabsendern wäre eine Whitelist zu
-  aufwendig. Betreff-Keywords werden jetzt IMMER angewendet, mit
-  sinnvollen Standard-Begriffen vorausgewählt (Rechnung, Invoice,
-  Zahlung, Bestellung, ...). Das Modus-Dropdown hat jetzt drei kurze
-  Optionen - Auto / Nur Mailtext / Nur PDF-Anhang - mit den Details
-  als Tooltip, und bei Auto/PDF erscheint bei konfiguriertem
-  Paperless-ngx eine Warnung vor möglichen Doppelbuchungen (dieselbe
-  Rechnung als Dokument UND aus dem Postfach).
 - Absturz in der Mail-Import-Schleife behoben („type object
   'datetime.time' has no attribute 'sleep'") - der datetime-Import
   überschattete das time-Modul.
-
-### Behoben
 
 - Der Wechsel des Buchungsziels loescht keine Zugangsdaten anderer
   Dienste mehr: Leere Dienst-Felder bedeuten jetzt immer "gespeicherten
@@ -324,6 +365,7 @@ und dieses Projekt folgt
   von einem anderen Reiter die gespeicherte URL loeschen), und die
   Seite fuellt nach dem Zielswitch alle Felder wieder vor, statt sie
   leer anzuzeigen.
+
 - Update-PopUpp jetzt wirklich in allen Faellen: Der Versions-Tracker
   hatte eine zweite Bootstrap-Luecke - lief der Versionswechsel, bevor
   die Seite je eine Version gesehen hat (Auto-Update mit einem
@@ -332,6 +374,7 @@ und dieses Projekt folgt
   Wechsel. Der Server liest die Vorgaengerversion jetzt aus dem
   neuesten Update-Backup (das update-Kommando sichert immer die alte
   Version) und zeigt dafuer das PopUp; Rollbacks bleiben still.
+
 - Auto-Update-Zeiten sind jetzt durchgehend lokal: Die eingegebene
   Uhrzeit gilt in deiner Zeitzone, die Umrechnung bleibt vollkommen
   unsichtbar. Der geplante nächste Lauf wird von der Anwendung selbst
@@ -342,6 +385,7 @@ und dieses Projekt folgt
   wird in deiner Zeitzone geschrieben, und die Statuszeile nach dem
   Speichern zeigt nur die Bestätigung und den nächsten Lauf - keine
   Zeitzonen-Hinweise, kein Kopfrechnen.
+
 - Die Einrichtungsseite wird jetzt mit Cache-Control: no-store
   ausgeliefert - der Browser kann nach einem Update keine alte Seite
   mehr vorhalten. Genau diese Stale-Seite war der Grund, warum das
@@ -352,16 +396,19 @@ und dieses Projekt folgt
   wurde, und lädt sich genau einmal neu, wenn die installierte Version
   abweicht - selbst eine bereits gecachte Alt-Seite verschwindet nach
   dem nächsten Update also automatisch.
+
 - Der Mail-Analyse-Test stürzte mit „'Config' object has no attribute
   'max_booking_cents'" ab: Der rein fuer den Test aufgebaute
   Config-Schim trug die Betragsschranken-Attribute nicht. Der Schim
   entsteht jetzt an einer Stelle, und der Smoke-Test laeuft
   process_mail dagegen - so kann der Analyse-Pfad nicht mehr von der
   echten Config abweichen.
+
 - Deutsche Oberfläche (fortgesetzt): Der Mail-Hinweis enthielt noch
   doppelt escapte Anführungszeichen („\u201eGesendet\u201c" wurde
   literal angezeigt); alle doppelten Unicode-Escapes sind entfernt
   und ein Check verbietet sie ab jetzt.
+
 - Zeitzone des Auto-Update-Timers: systemd bewertet OnCalendar in der
   eigenen Zeitzone des Containers - Debian-LXC laufen standardmäßig
   auf UTC, ein eingestelltes „14:10" feuerte also um 14:10 UTC
@@ -373,11 +420,13 @@ und dieses Projekt folgt
   mit den .env-Werten neu, jedes Dienste-Speichern gleicht ihn ab,
   und die Updates-Seite zeigt nach dem Speichern die Containerzeit
   sowie den geplanten nächsten Lauf an.
+
 - Deutsche Oberfläche: 14 in jüngsten Nightly-Builds ergänzte Texte
   zeigten Literal-Sequenzen wie „\u00e4" statt Umlaute (doppelt
   escapte Unicode-Escapes in der eingebetteten Seite) - u. a. bei der
   Auto-Update-Häufigkeit („T\u00e4glich") und im Export-Hinweis des
   Protokolls. Alle normalisiert.
+
 - Datenverlust: Das Speichern der Dienste-Konfiguration (Paperless-
   ngx-/ezBookkeeping-Einstellungsseiten oder Assistent) schrieb die
   .env komplett neu und LOESCHTE dabei alle Mail-Import-Regeln
@@ -385,6 +434,7 @@ und dieses Projekt folgt
   mit - ein Dienste-Speichern erhält Schalter, Intervall, Blacklist,
   Keywords, „nur ungelesene", Modus und Zeitfenster; der Smoke-Test
   prüft den Roundtrip.
+
 - Mail-Import: Bestellbestätigungen wurden mit „kein Betrag im
   Mailtext erkannt" übersprungen, obwohl der Gesamtbetrag klar
   vorhanden war (z. B. „Gesamtbestellwert: 13.44 €") - die
@@ -396,22 +446,27 @@ und dieses Projekt folgt
   Selbsttest deckt jetzt eine Shop-Bestätigung (Punkt-Dezimal,
   €-Symbol, mehrere Artikelpreise, Rabattzeile) und reine
   HTML-Mails ab.
+
 - Der Brückendienst stürzte beim Start ab, wenn der Mail-Import
   aktiviert war: Die Start-Meldung griff noch auf das mit dem
   Blacklist-Umbau entfernte Whitelist-Attribut (mc.senders) zu,
   deshalb scheiterte jedes Update am Health-Check und wurde
   zurückgerollt. Die Meldung loggt jetzt Ordner und Import-Modus.
+
 - Der Mail-Import-Thread kann nicht mehr still sterben: Unerwartete
   Abstürze (wie der frühere `time.sleep`-AttributeError) werden
   abgefangen, protokolliert UND lösen die gedrosselte Fehler-Mail
   (notify_to) aus - die Schleife läuft weiter, statt ohne Meldung
   stehen zu bleiben.
+
 - Der Abmelden-Button in Einrichtungsschritt 4 funktioniert jetzt
   tatsächlich (er teilte sich die Element-ID mit dem Top-Button,
   Klicks hatten also keine Wirkung); der Top-Logout ist zusätzlich
   ausdrücklich verdrahtet.
+
 - 2FA: Der Deaktivieren-Button steht jetzt linksbündig neben dem
   Aktivieren-Button statt in einer rechten Spalte.
+
 - Update-Seite: „Letzte Änderungen" war nach einem Release leer - die
   Box zeigte nur die leere Überschrift `[Unreleased]`. Sie zeigt
   jetzt den neuesten Changelog-Abschnitt MIT Inhalt (direkt nach
@@ -419,7 +474,6 @@ und dieses Projekt folgt
   anfällt, die Unreleased-Einträge). Auch der Changelog-Auszug im
   Update-Dialog überspringt leere Abschnitte - auch dort erscheint
   keine nackte `[Unreleased]`-Überschrift mehr.
-
 ## [0.0.9] - 2026-12-20
 
 ### Hinzugefügt
@@ -978,7 +1032,8 @@ und dieses Projekt folgt
   hell/dunkel/System.
 - README (EN/DE), `env.example`, LICENSE, NOTICE, Alpha-Disclaimer.
 
-[Unreleased]: https://github.com/Athanasie/paperledger/compare/v0.0.9...HEAD
+[Unreleased]: https://github.com/Athanasie/paperledger/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/Athanasie/paperledger/compare/v0.0.9...v0.1.0
 [0.0.9]: https://github.com/Athanasie/paperledger/compare/v0.0.8...v0.0.9
 [0.0.8]: https://github.com/Athanasie/paperledger/compare/v0.0.7...v0.0.8
 [0.0.7]: https://github.com/Athanasie/paperledger/compare/v0.0.6...v0.0.7

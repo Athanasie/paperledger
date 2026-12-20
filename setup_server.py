@@ -3438,11 +3438,17 @@ let data = {accounts: [], categories: [], pp: {}, ebk: {}, state: {}, logged: fa
 // Weicht sie von der installierten Version aus /api/state ab, haelt der
 // Browser eine veraltete Seite vor - init() laedt dann genau einmal neu.
 const PAGE_VERSION = "__PL_VERSION__";
+// Update-Kanal dieser Instanz (ersetzt der Server beim Abruf wie die
+// Version): Nightly-Instanzen zeigen oben ein NIGHTLY-Banner statt des
+// Beta-Banners, damit sofort sichtbar ist, dass eine Test-Version laeuft.
+const PAGE_CHANNEL = "__PL_CHANNEL__";
 
 const I18N = {
 de: {
   alpha: "BETA-SOFTWARE (v__PL_VERSION__) - IN TESTPHASE.",
   alpha_text: "Dieses Projekt befindet sich in der Beta-Phase: die Kernfunktionen stehen, Fehler sind dennoch m\u00f6glich. Die Br\u00fccke kann falsche, fehlende oder doppelte Buchungen erzeugen - pr\u00fcfe die Buchungen mit dem Tag 'Paperless', bevor du den Monat abschlie\u00dft.",
+  nightly_alpha: "NIGHTLY-BUILD (v__PL_VERSION__) - WENIGER GETESTET.",
+  nightly_alpha_text: "Dies ist ein automatischer Test-Build aus dem Nightly-Kanal: weniger getestet als die Main-Version. Die Br\u00fccke kann falsche, fehlende oder doppelte Buchungen erzeugen - pr\u00fcfe die Buchungen mit dem Tag 'Paperless', bevor du den Monat abschlie\u00dft.",
   subtitle: "Einrichtung (Paperless-ngx &#8594; ezBookkeeping)",
   rst_btn: "Zurücksetzen",
   rst_title: "Einrichtung zurücksetzen",
@@ -3781,6 +3787,8 @@ de: {
 en: {
   alpha: "BETA SOFTWARE (v__PL_VERSION__) - IN ACTIVE TESTING.",
   alpha_text: "This project is in beta: the core features work, but bugs are still possible. The bridge may create wrong, missing or duplicate bookings - review the bookings with the tag 'Paperless' before closing the month.",
+  nightly_alpha: "NIGHTLY BUILD (v__PL_VERSION__) - LESS TESTED.",
+  nightly_alpha_text: "This is an automatic test build from the nightly channel - less tested than the Main release. The bridge may create wrong, missing or duplicate bookings - review the bookings with the tag 'Paperless' before closing the month.",
   subtitle: "setup (Paperless-ngx &#8594; ezBookkeeping)",
   rst_btn: "Reset",
   rst_title: "Reset the setup",
@@ -4143,8 +4151,18 @@ async function api(path, body) {
   return res.json();
 }
 
+// Beta-/Nightly-Banner: Auf Nightly-Instanzen (Kanal vom Server in die
+// Seite injiziert oder aus dem geladenen Zustand) zeigt die Seite oben
+// ein NIGHTLY-Banner statt des Beta-Banners, damit sofort sichtbar
+// ist, dass eine weniger getestete Version laeuft.
+function applyBanner(){
+  const ch = ((((data.state || {}).config) || {}).update_channel) || PAGE_CHANNEL || "main";
+  const key = (ch === "nightly") ? "nightly_alpha" : "alpha";
+  document.getElementById("alphaBox").innerHTML = "<b>" + t(key) + "</b> " + t(key + "_text");
+}
+
 function applyI18n(){
-  document.getElementById("alphaBox").innerHTML = "<b>" + t("alpha") + "</b> " + t("alpha_text");
+  applyBanner();
   document.getElementById("subtitle").innerHTML = "";
   document.getElementById("settingsBtn").textContent = t("settings");
   document.getElementById("logoutBtn").textContent = t("logout");
@@ -5770,7 +5788,7 @@ function setWfUrl(u){
 }
 
 async function refreshState(){
-  try { data.state = await api("/api/state"); } catch (e) { /* handled via login */ }
+  try { data.state = await api("/api/state"); applyBanner(); } catch (e) { /* handled via login */ }
 }
 
 async function save(statusId){
@@ -6137,6 +6155,7 @@ async function init(){
   try {
     data.state = await api("/api/state");
     data.logged = true;
+    applyBanner();
     // Cache-Selbstheilung nach Updates: Seite aelter als die installierte
     // Version -> genau EINMAL neu laden (der Server liefert jetzt
     // no-store; das Flag verhindert Schleifen, falls etwas schiefaeuft).
@@ -6495,7 +6514,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/" or self.path.startswith("/index"):
-            body = PAGE.replace("__PL_VERSION__", app_version()).encode("utf-8")
+            # __PL_CHANNEL__: Kanal dieser Instanz - Nightly-Instanzen zeigen
+            # im Banner oben NIGHTLY statt BETA (siehe applyBanner in PAGE).
+            body = PAGE.replace("__PL_VERSION__", app_version()).replace(
+                "__PL_CHANNEL__", env_read("UPDATE_CHANNEL") or "main").encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
