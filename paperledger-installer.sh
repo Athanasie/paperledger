@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.8d"
+VERSION="0.0.8e"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -1736,7 +1736,11 @@ The page requires a login (e-mail + password). On the first visit (no
 credentials yet) the page offers to create the account; afterwards it is
 stored only as a PBKDF2 hash in setup.auth. It can be replaced with
   python3 setup_server.py --set-login
-A successful login creates a server-side session (HttpOnly cookie).
+or removed entirely (the page then shows the account creation again):
+  python3 setup_server.py --reset-login
+Server and mail account settings live in setup.ini next to this script
+(hand-editable; the settings page manages the mail part). A successful
+login creates a server-side session (HttpOnly cookie).
 Failed attempts are rate limited (5 tries, then 15 minutes lockout).
 
 Endpoints (JSON, session cookie unless noted):
@@ -1764,12 +1768,14 @@ Endpoints (JSON, session cookie unless noted):
   POST /api/finish         completes the setup; the server keeps running
 """
 
+import configparser
 import hashlib
 import hmac
 import json
 import os
 import re
 import secrets
+import smtplib
 import socket
 import ssl
 import subprocess
@@ -1785,6 +1791,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 APP_DIR = os.environ.get("BRIDGE_APP_DIR", "/opt/paperledger")
 ENV_PATH = os.path.join(APP_DIR, ".env")
 AUTH_PATH = os.path.join(APP_DIR, "setup.auth")
+INI_PATH = os.path.join(APP_DIR, "setup.ini")
 BUNDLE_PATH = os.path.join(APP_DIR, "server-certs.pem")
 SETUP_SERVICE = "paperledger-setup"
 BRIDGE_SERVICE = "paperledger"
@@ -1939,6 +1946,30 @@ def cmd_set_login():
         return 1
     write_auth(email, password)
     print("Login credentials written to %s" % AUTH_PATH)
+    return 0
+
+
+def cmd_reset_login():
+    """
+    Console fallback for the password reset: removes the login account
+    (password AND 2FA secret live in setup.auth). The setup page shows
+    the account creation on the next visit - the e-mail address of the
+    removed account is printed here, because it has to be known.
+    Who forgot the login e-mail as well is out of luck; without a mail
+    channel there is no way to recover it.
+    """
+    a = load_auth()
+    if not a:
+        print("No login account exists (%s missing) - nothing to do." % AUTH_PATH)
+        return 1
+    print("Removing the login account '%s'." % a["email"])
+    try:
+        os.remove(AUTH_PATH)
+    except OSError as exc:
+        print("Could not remove %s: %s" % (AUTH_PATH, exc))
+        return 1
+    print("The setup page shows the account creation on the next visit.")
+    print("Mail account settings and the saved configuration are kept.")
     return 0
 
 
@@ -2155,6 +2186,85 @@ def env_update(key, value):
         return True
     except OSError:
         return False
+
+
+def ini_read(section, key, default=""):
+    """Single value from setup.ini; missing file/section/key or an empty
+    value falls back to the default (hand-editable settings file)."""
+    try:
+        cp = configparser.ConfigParser()
+        cp.read(INI_PATH, encoding="utf-8")
+        if cp.has_section(section) and cp.has_option(section, key):
+            v = (cp.get(section, key) or "").strip()
+            if v:
+                return v
+    except (OSError, configparser.Error):
+        pass
+    return default
+
+
+def mail_config():
+    """
+    Mail account settings from setup.ini, section [mail]. SMTP is used
+    for sending (password reset mails). IMAP is configured now as well,
+    but reserved for the later option to fetch invoices directly from
+    the mailbox - nothing reads it yet. Per-protocol user/pass override
+    the shared mailbox login; empty fields fall back to the shared ones.
+    """
+    shared_user = ini_read("mail", "mail_user")
+    shared_pass = ini_read("mail", "mail_pass")
+    return {
+        "smtp_host": ini_read("mail", "smtp_host"),
+        "smtp_port": ini_read("mail", "smtp_port", "587"),
+        "smtp_tls": ini_read("mail", "smtp_tls", "starttls").lower(),
+        "smtp_user": ini_read("mail", "smtp_user", shared_user),
+        "smtp_pass": ini_read("mail", "smtp_pass", shared_pass),
+        "imap_host": ini_read("mail", "imap_host"),
+        "imap_port": ini_read("mail", "imap_port", "993"),
+        "imap_tls": ini_read("mail", "imap_tls", "ssl").lower(),
+        "imap_folder": ini_read("mail", "imap_folder", "INBOX"),
+        "imap_user": ini_read("mail", "imap_user", shared_user),
+        "imap_pass": ini_read("mail", "imap_pass", shared_pass),
+        "mail_from": ini_read("mail", "mail_from", shared_user),
+    }
+
+
+def smtp_send(cfg, to_addr, subject, body):
+    """Send a plain-text mail via the configured SMTP account (stdlib
+    smtplib; ssl/starttls/none). Raises RuntimeError with a clear
+    message when the account is not configured."""
+    host = cfg["smtp_host"]
+    if not host:
+        raise RuntimeError("mail account not configured (smtp_host)")
+    try:
+        port = int(cfg["smtp_port"] or 587)
+    except ValueError:
+        port = 587
+    mode = cfg["smtp_tls"] or "starttls"
+    from_addr = cfg["mail_from"] or cfg["smtp_user"]
+    if not from_addr:
+        raise RuntimeError("mail account not configured (sender address)")
+    msg = ("From: %s\r\nTo: %s\r\nSubject: %s\r\n"
+           "MIME-Version: 1.0\r\n"
+           "Content-Type: text/plain; charset=utf-8\r\n\r\n%s"
+           % (from_addr, to_addr, subject, body))
+    if mode == "ssl":
+        server = smtplib.SMTP_SSL(host, port, timeout=20)
+    else:
+        server = smtplib.SMTP(host, port, timeout=20)
+    try:
+        server.ehlo()
+        if mode == "starttls":
+            server.starttls()
+            server.ehlo()
+        if cfg["smtp_user"]:
+            server.login(cfg["smtp_user"], cfg["smtp_pass"])
+        server.sendmail(from_addr, [to_addr], msg.encode("utf-8"))
+    finally:
+        try:
+            server.quit()
+        except Exception:
+            pass
 
 
 def app_version():
@@ -4340,15 +4450,23 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     if "--set-login" in sys.argv:
         sys.exit(cmd_set_login())
+    if "--reset-login" in sys.argv:
+        sys.exit(cmd_reset_login())
     global TLS_ON
     if load_auth() is None:
         LOG("No login account yet (%s missing)." % AUTH_PATH)
         LOG("The setup page will offer to create the account on first visit.")
-    host = os.environ.get("SETUP_HOST", "0.0.0.0")
-    cert = os.environ.get("SETUP_TLS_CERT") or ""
-    key = os.environ.get("SETUP_TLS_KEY") or ""
+    # Server settings: setup.ini overrides the environment (the installer
+    # writes the env; the ini is the hand-editable single settings file).
+    host = ini_read("server", "listen_host", os.environ.get("SETUP_HOST", "0.0.0.0"))
+    try:
+        port = int(ini_read("server", "listen_port", str(SETUP_PORT)))
+    except ValueError:
+        port = SETUP_PORT
+    cert = ini_read("server", "tls_cert", os.environ.get("SETUP_TLS_CERT", ""))
+    key = ini_read("server", "tls_key", os.environ.get("SETUP_TLS_KEY", ""))
     scheme = "http"
-    httpd = ThreadingHTTPServer((host, SETUP_PORT), Handler)
+    httpd = ThreadingHTTPServer((host, port), Handler)
     if cert and key and os.path.exists(cert) and os.path.exists(key):
         try:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -4359,7 +4477,7 @@ def main():
         except (ssl.SSLError, OSError) as exc:
             LOG("TLS setup failed (%s) - falling back to HTTP." % exc)
     LOG("Setup server listening on %s://%s:%d (login: e-mail + password)"
-        % (scheme, container_ip(), SETUP_PORT))
+        % (scheme, container_ip(), port))
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -4371,8 +4489,46 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.8d' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.8e' > "$TMP/stage/VERSION"
 
+
+# Settings file for the setup page (hand-editable; [mail] is managed by
+# the settings page). The update command never touches this file.
+cat > "$TMP/stage/setup.ini" <<'SETUPINIEOF'
+# PaperLedger setup page - settings file
+# Hand-editable; the settings page manages the [mail] section.
+# After changing [server]: systemctl restart paperledger-setup
+
+[server]
+# Listen address and TLS certificate of the setup page. Empty = the
+# values the installer wrote (environment of the systemd service).
+#listen_host = 0.0.0.0
+#listen_port = 8081
+#tls_cert = /opt/paperledger/setup-cert.pem
+#tls_key = /opt/paperledger/setup-key.pem
+
+[mail]
+# SMTP - sending (password reset mails)
+smtp_host =
+smtp_port = 587
+smtp_tls = starttls
+# IMAP - reading; reserved for the later option to fetch invoices
+# directly from the mailbox. Nothing reads it yet.
+imap_host =
+imap_port = 993
+imap_tls = ssl
+imap_folder = INBOX
+# Shared mailbox login (used by both protocols; overrides below)
+mail_user =
+mail_pass =
+# Sender address for mails from PaperLedger (default: mail_user)
+mail_from =
+# Optional per-protocol overrides (empty = shared login above)
+smtp_user =
+smtp_pass =
+imap_user =
+imap_pass =
+SETUPINIEOF
 
 cat > "$TMP/stage/update" <<'UPDATE_EOF'
 #!/bin/bash
@@ -4665,6 +4821,8 @@ msg_info "Transferring files..."
 pct exec "$CTID" -- mkdir -p "$APP_DIR"
 pct push "$CTID" "$TMP/stage/paperledger.py" "$APP_DIR/paperledger.py" || die "Upload of the service failed."
 pct push "$CTID" "$TMP/stage/setup_server.py" "$APP_DIR/setup_server.py" || die "Upload of the setup server failed."
+pct push "$CTID" "$TMP/stage/setup.ini" "$APP_DIR/setup.ini" >/dev/null || die "Upload of setup.ini failed."
+pct exec "$CTID" -- chmod 600 "$APP_DIR/setup.ini"
 pct push "$CTID" "$TMP/stage/VERSION" "$APP_DIR/VERSION" >/dev/null || die "Upload of VERSION failed."
 pct push "$CTID" "$TMP/stage/update" "/usr/local/bin/update" >/dev/null || die "Upload of the update command failed."
 pct exec "$CTID" -- chmod 755 /usr/local/bin/update

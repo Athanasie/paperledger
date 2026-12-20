@@ -31,6 +31,17 @@ and this project adheres to
   update runs (downloads, health check, "Update complete") show up
   in the activity log as well - previously only the service
   restarts caused by an update were visible.
+- Password reset, groundwork (part 1 of 3): settings file
+  `setup.ini` (hand-editable, chmod 600). `[server]`: listen
+  address and TLS certificate of the setup page (empty values keep
+  the installer's settings). `[mail]`: SMTP account for sending
+  (password reset mails later) plus IMAP fields - reserved for the
+  later option to fetch invoices directly from the mailbox,
+  nothing reads them yet. Shared mailbox login with optional
+  per-protocol overrides; the installer stages the file. Console
+  fallback for the password reset: `--reset-login` removes the
+  login account so the setup page offers the account creation
+  again on the next visit (the e-mail address is printed).
 
 ## [0.0.8] - 2026-12-20
 

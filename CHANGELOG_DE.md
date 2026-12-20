@@ -35,6 +35,18 @@ und dieses Projekt folgt
   Update-Läufe (Downloads, Health-Check, „Update complete") erscheinen
   damit ebenfalls im Protokoll. Vorher waren nur die von einem Update
   verursachten Dienst-Neustarts sichtbar.
+- Passwort-Reset, Grundlagen (Teil 1 von 3): Einstellungsdatei
+  `setup.ini` (hand-editierbar, chmod 600). `[server]`: Listen-Adresse
+  und TLS-Zertifikat der Einrichtungsseite (leere Werte behalten die
+  Einstellungen des Installers). `[mail]`: SMTP-Konto zum Senden
+  (später die Passwort-Reset-Mails) sowie IMAP-Felder - reserviert für
+  die spätere Option, Rechnungen direkt aus dem Postfach zu laden,
+  bisher liest sie nichts. Gemeinsamer Postfach-Login mit optionalen
+  Overrides je Protokoll; der Installer legt die Datei an.
+  Konsolen-Fallback für den Passwort-Reset: `--reset-login` entfernt
+  das Nutzerkonto, sodass die Einrichtungsseite beim nächsten Aufruf
+  wieder die Kontoerstellung anbietet (die E-Mail-Adresse wird
+  ausgegeben).
 
 ## [0.0.8] - 2026-12-20
 
