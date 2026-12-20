@@ -32,6 +32,18 @@ und dieses Projekt folgt
   zusammen mit dem Mail-Recht (wer das Postfach verwalten darf, darf
   den Mail-Import einrichten), explizite Zuweisungen bleiben
   unberührt.
+- Buchungs-Rückhalter: einstellbarer Maximalbetrag pro Buchung
+  (MAX_BOOKING_EUR, Feld auf der Buchungsseite, 0 = aus). Beträge
+  darüber werden bewusst NICHT gebucht, sondern nur protokolliert.
+- Doppelungs-Hinweis: Wurde ein identischer Betrag in den letzten
+  3 Tagen bereits gebucht, erscheint eine Warnung im Protokoll und
+  ein Hinweis im Buchungskommentar - fängt Rechnungen, die doppelt
+  ankommen (Papier und Mail bzw. erneut gesendete Mails).
+- Rechnungsnummern werden aus dem Dokument-/Mailtext extrahiert und
+  an den Buchungskommentar angehängt („| Nr: ...").
+- Statistik auf der Protokoll-Karte: Buchungen gesamt (Dokumente +
+  Mails), deren Summe, die letzte Buchung - und eine Warnung, wenn
+  der freie Speicherplatz im Container unter 500 MB fällt.
 
 ### Behoben
 

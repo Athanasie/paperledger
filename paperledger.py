@@ -94,6 +94,14 @@ class Config:
         self.category_map = self._parse_category_map(os.environ.get("CATEGORY_MAP", "").strip())
         if not self.default_category and not self.category_map:
             raise ConfigError("Weder EBK_DEFAULT_CATEGORY noch CATEGORY_MAP konfiguriert.")
+        # Betragsschranke: 0 = ausgeschaltet. Groessere Betraege werden
+        # bewusst NICHT gebucht, sondern nur protokolliert.
+        try:
+            self.max_booking_eur = float(
+                (os.environ.get("MAX_BOOKING_EUR") or "0").strip().replace(",", "."))
+        except ValueError:
+            self.max_booking_eur = 0.0
+        self.max_booking_cents = int(round(self.max_booking_eur * 100))
 
     @staticmethod
     def _req(name: str) -> str:
@@ -313,6 +321,17 @@ CURRENCY_RE = re.compile(r"(€|\$|£|EUR|USD|GBP|CHF|Euro)", re.IGNORECASE)
 DATE_DE_RE = re.compile(r"\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b")
 # kein \b am Ende: ISO-Zeitstempel haengen ein 'T' an den Tag an
 DATE_ISO_RE = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)")
+
+INVOICE_NO_RE = re.compile(
+    r"(?:rechnungs?-?\s?(?:nummer|nr\.?)|invoice\s?(?:number|no\.?)|"
+    r"beleg-?\s?(?:nummer|nr\.?))"
+    r"[^0-9A-Za-z]{0,5}\s*([A-Za-z0-9][A-Za-z0-9./_-]{2,24})", re.IGNORECASE)
+
+
+def extract_invoice_number(text: str) -> str:
+    """Rechnungsnummer aus dem Text oder '' (nur fuer den Kommentar)."""
+    m = INVOICE_NO_RE.search(text or "")
+    return m.group(1) if m else ""
 # Uhrzeit 14:32 / 14:32:05; '+' und ':' davor schliessen Zeitzone und
 # Minuten-Reste aus ('+01:00' ist keine Uhrzeit)
 TIME_RE = re.compile(r"(?<![0-9:+])([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?!\d)")
@@ -510,6 +529,47 @@ class State:
             )
             self.conn.commit()
 
+    def similar_amount_recent(self, amount_cents: int, days: int = 3) -> str:
+        """Datum (ISO, YYYY-MM-DD) der letzten Buchung mit identischem
+        Betrag innerhalb von `days` Tagen - als Hinweis auf eine
+        moegliche Doppelbuchung. '' wenn nichts gefunden."""
+        cutoff = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
+        hits = []
+        with self.lock:
+            for table in ("bookings", "mail_bookings"):
+                try:
+                    rows = self.conn.execute(
+                        "SELECT booked_at FROM %s WHERE amount_cents = ? "
+                        "AND booked_at >= ?" % table,
+                        (amount_cents, cutoff)).fetchall()
+                except sqlite3.OperationalError:
+                    continue
+                hits.extend(r[0] for r in rows if r and r[0])
+        if not hits:
+            return ""
+        return max(hits)[:10]
+
+    def stats(self) -> dict:
+        """Aggregierte Kennzahlen fuer die Einrichtungsseite."""
+        out = {"bookings": 0, "mail_bookings": 0, "total_cents": 0, "last": ""}
+        total = mtotal = 0
+        last = mlast = ""
+        with self.lock:
+            try:
+                row = self.conn.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(amount_cents), 0), "
+                    "COALESCE(MAX(booked_at), '') FROM bookings").fetchone()
+                out["bookings"], total, last = row[0], row[1], row[2]
+                row = self.conn.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(amount_cents), 0), "
+                    "COALESCE(MAX(booked_at), '') FROM mail_bookings").fetchone()
+                out["mail_bookings"], mtotal, mlast = row[0], row[1], row[2]
+            except sqlite3.OperationalError:
+                return out
+        out["total_cents"] = (total or 0) + (mtotal or 0)
+        out["last"] = max(last or "", mlast or "")[:16]
+        return out
+
 
 # ---------------------------------------------------------------------------
 # Verarbeitungslogik
@@ -546,6 +606,19 @@ def process_document(cfg: Config, state: State, ebk: EzBookkeeping,
         raise ProcessingError(
             "Kein Rechnungsbetrag im OCR-Text von Dokument %d gefunden "
             "(AMOUNT_STRICT=%s). Nicht gebucht." % (doc_id, cfg.strict_amount))
+    if cfg.max_booking_cents and amount_cents > cfg.max_booking_cents:
+        LOG.warning("Dokument %d NICHT gebucht: Betrag %.2f ueberschreitet "
+                    "die Betragsschranke von %.2f EUR (MAX_BOOKING_EUR).",
+                    doc_id, amount_cents / 100.0, cfg.max_booking_eur)
+        return {"status": "limit", "document_id": doc_id,
+                "amount_cents": amount_cents,
+                "limit_eur": cfg.max_booking_eur}
+    invoice_no = extract_invoice_number(content)
+    dup_hint = state.similar_amount_recent(amount_cents)
+    if dup_hint:
+        LOG.warning("Hinweis Dokument %d: identischer Betrag (%.2f) wurde "
+                    "am %s bereits gebucht - moegliche Doppelbuchung.",
+                    doc_id, amount_cents / 100.0, dup_hint)
 
     invoice_date, invoice_time = extract_invoice_datetime(content)
     fallback_date, fallback_time = None, None
@@ -591,6 +664,10 @@ def process_document(cfg: Config, state: State, ebk: EzBookkeeping,
     tag_id = ebk.ensure_tag(cfg.tag_name)
     comment = "Paperless #%d: %s | %s" % (
         doc_id, title, correspondent or "unbekannter Absender")
+    if invoice_no:
+        comment += " | Nr: %s" % invoice_no
+    if dup_hint:
+        comment += " | identischer Betrag bereits am %s" % dup_hint
     if doc_url:
         comment += " | " + doc_url
 
@@ -827,6 +904,18 @@ def process_mail(cfg: Config, state: State, ebk, msg, dry=None) -> dict:
     if amount_cents is None or use_date is None:
         return {"status": "skipped", "subject": subject, "from": from_addr,
                 "reason": "no_amount" if amount_cents is None else "no_date"}
+    if cfg.max_booking_cents and amount_cents > cfg.max_booking_cents:
+        LOG.warning("Mail '%s' NICHT gebucht: Betrag %.2f ueberschreitet "
+                    "die Betragsschranke von %.2f EUR (MAX_BOOKING_EUR).",
+                    subject, amount_cents / 100.0, cfg.max_booking_eur)
+        return {"status": "limit", "subject": subject, "from": from_addr,
+                "amount_cents": amount_cents, "limit_eur": cfg.max_booking_eur}
+    invoice_no = extract_invoice_number(text)
+    dup_hint = "" if dry else state.similar_amount_recent(amount_cents)
+    if dup_hint:
+        LOG.warning("Hinweis Mail '%s': identischer Betrag (%.2f) wurde am "
+                    "%s bereits gebucht - moegliche Doppelbuchung.",
+                    subject, amount_cents / 100.0, dup_hint)
     haystack = "%s %s" % (from_addr, subject)
     category_name = cfg.match_category(haystack) or cfg.default_category
     account_id = cfg.match_account_id(haystack) or cfg.ebk_account_id
@@ -836,6 +925,10 @@ def process_mail(cfg: Config, state: State, ebk, msg, dry=None) -> dict:
                     use_time.second if use_time else 0,
                     tzinfo=ZoneInfo(cfg.ebk_timezone))
     comment = "Mail: %s | %s" % (subject or "(ohne Betreff)", from_addr)
+    if invoice_no:
+        comment += " | Nr: %s" % invoice_no
+    if dup_hint:
+        comment += " | identischer Betrag bereits am %s" % dup_hint
     if dry:
         # Trockenlauf/Analyse: absichtlich OHNE ezBookkeeping-Zugriff -
         # die Analyse-Ansicht der Einrichtungsseite funktioniert auch
@@ -1110,6 +1203,24 @@ def selftest() -> int:
     check("Mail: Datum aus dem Mailtext",
           str(extract_invoice_datetime(mail_body_text(msg))[0]), "2026-03-15")
 
+    # Rechnungsnummer + Betragsschranke + Doppelungs-/Statistik-Abfragen
+    check("Rechnungsnummer (deutsch)",
+          extract_invoice_number("Rechnungsnummer: RG-2026-0815"), "RG-2026-0815")
+    check("Rechnungsnummer (englisch)",
+          extract_invoice_number("Invoice No. INV/2026/42"), "INV/2026/42")
+    check("Rechnungsnummer ohne Treff",
+          extract_invoice_number("Ihre Bestellung ist unterwegs"), "")
+    os.environ["MAX_BOOKING_EUR"] = "250"
+    cfg2 = Config()
+    check("Betragsschranke gelesen (EUR)", cfg2.max_booking_eur, 250.0)
+    check("Betragsschranke gelesen (Cents)", cfg2.max_booking_cents, 25000)
+    os.environ["MAX_BOOKING_EUR"] = "abc"
+    check("Betragsschranke unguelitig -> aus",
+          Config().max_booking_cents, 0)
+    os.environ.pop("MAX_BOOKING_EUR", None)
+    check("Betragsschranke Standard -> aus",
+          Config().max_booking_cents, 0)
+
     import tempfile
     with tempfile.TemporaryDirectory() as td:
         st = State(os.path.join(td, "state.db"))
@@ -1119,6 +1230,14 @@ def selftest() -> int:
                        "rechnung@stadtwerke-musterstadt.de", 14387, "Strom")
         check("Mail-Dedup: verarbeitet ist gebucht",
               st.mail_already_booked("<test-1@mail.example>"), True)
+        check("Doppelungs-Suche: Treffer",
+              st.similar_amount_recent(14387) != "", True)
+        check("Doppelungs-Suche: kein Treffer",
+              st.similar_amount_recent(99999), "")
+        s = st.stats()
+        check("Statistik: Buchungen gesamt",
+              s["bookings"] + s["mail_bookings"], 1)
+        check("Statistik: Summe", s["total_cents"], 14387)
         st.conn.close()
 
     if failures:

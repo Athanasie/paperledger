@@ -50,6 +50,8 @@ Endpoints (JSON, session cookie unless noted):
                            MAILIMPORT_*; restarts the bridge service)
   POST /api/mailimporttest analyse the last ~10 mails WITHOUT booking
                            (readonly, dry-run - no bookings, no flags)
+  GET  /api/stats         booking statistics from state.db + free disk
+                           space (needs the 'log' right)
   GET  /reset              public: password reset page (token via query)
   POST /api/pwreset-request  public: request a reset link by mail
                            (always answers ok - no account enumeration)
@@ -83,6 +85,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import smtplib
 import socket
 import ssl
@@ -1459,6 +1462,27 @@ def do_mailimport_test(limit=10):
         return {"error": str(exc)}
 
 
+def do_stats():
+    """Kennzahlen fuer die Protokoll-Karte: Buchungszahlen/-summen aus
+    der state.db plus freier Speicherplatz im App-Verzeichnis."""
+    stats = {"bookings": 0, "mail_bookings": 0, "total_cents": 0, "last": ""}
+    try:
+        import paperledger as pl
+        st = pl.State(os.path.join(APP_DIR, env_read("STATE_DB") or "state.db"))
+        stats = st.stats()
+        st.conn.close()
+    except Exception as exc:
+        LOG("Stats: state.db not readable (%s)" % exc)
+    disk_free_gb = None
+    try:
+        du = shutil.disk_usage(APP_DIR)
+        disk_free_gb = round(du.free / (1024 ** 3), 1)
+    except OSError:
+        pass
+    return {"stats": stats, "disk_free_gb": disk_free_gb,
+            "max_booking_eur": (env_read("MAX_BOOKING_EUR") or "0").strip() or "0"}
+
+
 def app_version():
     """Version from the VERSION file next to this script (written by the
     installer and refreshed by the update command); '0.0.0' if missing."""
@@ -1701,6 +1725,7 @@ def env_write(cfg):
         "# --- behaviour ---",
         "DRY_RUN=%s" % ("true" if cfg["dry_run"] else "false"),
         "AMOUNT_STRICT=%s" % ("true" if cfg["amount_strict"] else "false"),
+        "MAX_BOOKING_EUR=%s" % (str(cfg.get("max_booking_eur") or "0").strip() or "0"),
         "",
         "# --- updates ---",
         "UPDATE_CHANNEL=%s" % (cfg.get("update_channel") or "main"),
@@ -1986,6 +2011,10 @@ def do_save(cfg):
         json.loads(cfg.get("category_map") or "[]")
     except json.JSONDecodeError as e:
         return {"ok": False, "error": "CATEGORY_MAP is not valid JSON: %s" % e}
+    try:
+        float(str(cfg.get("max_booking_eur") or "0").strip().replace(",", "."))
+    except ValueError:
+        return {"ok": False, "error": "max_booking_eur must be a number (0 = off)"}
     if not cfg["paperless_url"].startswith("http"):
         cfg["paperless_url"] = "http://" + cfg["paperless_url"]
     if not cfg["ebk_url"].startswith("http"):
@@ -2551,6 +2580,10 @@ de: {
   wgen: "Webhook-Token erzeugen",
   dry_lbl: "Mit DRY_RUN=true starten (nur loggen, nicht buchen)",
   strict_lbl: "AMOUNT_STRICT (nur an Schl\u00fcsselw\u00f6rter gebundene Betr\u00e4ge)",
+  max_lbl: "Maximalbetrag pro Buchung (EUR, 0 = aus)",
+  max_hint: "Buchungen über diesem Betrag werden NICHT gebucht, sondern nur protokolliert - als Rückhalter gegen falsch erkannte Beträge.",
+  stat_line: "Buchungen gesamt: {n} (davon aus Mails: {m}) | Summe: {sum} EUR | Letzte: {last}",
+  stat_disk: "Wenig Speicher: nur noch {g} GB frei.",
   save_btn: "Speichern und Br\u00fcckendienst starten",
   saving: "Speichere und starte ...",
   saved_ok: "Dienst gestartet. Gesundheitspr\u00fcfung bestanden.",
@@ -2787,6 +2820,10 @@ en: {
   wgen: "Generate webhook token",
   dry_lbl: "Start with DRY_RUN=true (log only, no bookings)",
   strict_lbl: "AMOUNT_STRICT (only keyword-bound amounts)",
+  max_lbl: "Maximum per booking (EUR, 0 = off)",
+  max_hint: "Bookings above this amount are NOT booked, only logged - a safety net against wrongly detected amounts.",
+  stat_line: "Bookings total: {n} (from mails: {m}) | Sum: {sum} EUR | Last: {last}",
+  stat_disk: "Low disk space: only {g} GB free.",
   save_btn: "Save and start the bridge service",
   saving: "Saving and starting ...",
   saved_ok: "Service started. Health check passed.",
@@ -3737,7 +3774,9 @@ function render(){
    '<div class="row"><div><label>' + t("tag_lbl") + '</label><input type="text" id="tag" value="Paperless"></div>' +
    '<div><label>' + t("reqtype_lbl") + '</label><input type="text" id="reqtype" placeholder="Rechnung"></div>' +
    '<div><label>' + t("tz_lbl") + '</label><input type="text" id="tz" value="Europe/Berlin"></div></div>' +
-   '<div class="row"><div><label>' + t("wtok_lbl") + '</label><input type="text" id="wtok"></div></div>' +
+   '<div class="row"><div><label>' + t("wtok_lbl") + '</label><input type="text" id="wtok"></div>' +
+   '<div><label>' + t("max_lbl") + '</label><input type="text" id="maxEur" placeholder="0"></div></div>' +
+   '<div class="hint">' + t("max_hint") + '</div>' +
    '<button class="sec" id="wgen">' + t("wgen") + '</button>' +
    '<div class="check"><input type="checkbox" id="dry" checked><label style="margin:0" for="dry">' + t("dry_lbl") + '</label></div>' +
    '<div class="check"><input type="checkbox" id="strict" checked><label style="margin:0" for="strict">' + t("strict_lbl") + '</label></div>' +
@@ -3775,6 +3814,7 @@ function render(){
   '</div>';
   const logCard =
   '<div class="card"><h2>' + t("log_title") + '</h2>' +
+   '<div id="statLine" class="status"></div>' +
    '<button class="sec" id="logBtn">' + t("log_btn") + '</button>' +
    ' <button class="sec hidden" id="logRefresh" style="margin-top:10px">' + t("log_refresh") + '</button>' +
    '<div id="logOut" class="status"></div>' +
@@ -3804,6 +3844,7 @@ function render(){
   if (perm("log")){
     document.getElementById("logBtn").onclick = loadLog;
     document.getElementById("logRefresh").onclick = loadLog;
+    if (perm("log")) loadStats();
   }
   if (perm("services") && data.state && data.state.configured) {
     document.getElementById("wf").classList.remove("hidden");
@@ -4093,6 +4134,7 @@ function cfg(){
     webhook_token: document.getElementById("wtok").value.trim(),
     dry_run: document.getElementById("dry").checked,
     amount_strict: document.getElementById("strict").checked,
+    max_booking_eur: (document.getElementById("maxEur") || {}).value?.trim() || "0",
     update_channel: document.getElementById("selChan").value
   };
 }
@@ -4107,6 +4149,8 @@ function updateSummary(){
     "Token bis:     " + (c.ebk_token_expiry ? c.ebk_token_expiry + " (" + (document.getElementById("tokExp").value || "?") + "d)" : "-") + "\n" +
     "Webhook token: " + (c.webhook_token ? "(set)" :
       ((data.state || {}).configured ? "(kept)" : "(missing)")) + "\n" +
+    "Limit:        " + (parseFloat(String(c.max_booking_eur).replace(",", ".")) > 0
+      ? c.max_booking_eur + " EUR" : "-") + "\n" +
     t("sum_acct") + ": " + (data.correspondents
       ? Object.values(data.acctAssign || {}).filter(Boolean).length : 0);
 }
@@ -4179,6 +4223,26 @@ async function finish(){
   document.getElementById("testStatus").textContent = t("finish_msg");
 }
 
+async function loadStats(){
+  const out = document.getElementById("statLine");
+  if (!out) return;
+  try {
+    const r = await api("/api/stats", {});
+    if (r.error){ out.textContent = ""; return; }
+    const s = r.stats || {};
+    out.className = "status";
+    out.textContent = tf("stat_line", {
+      n: (s.bookings || 0) + (s.mail_bookings || 0),
+      m: s.mail_bookings || 0,
+      sum: ((s.total_cents || 0) / 100).toFixed(2),
+      last: s.last || "-"});
+    if (typeof r.disk_free_gb === "number" && r.disk_free_gb < 0.5){
+      out.className = "status warn";
+      out.textContent += " " + tf("stat_disk", {g: r.disk_free_gb});
+    }
+  } catch (e) { out.textContent = ""; }
+}
+
 async function loadLog(){
   const out = document.getElementById("logOut");
   const r = await api("/api/log", {});
@@ -4232,6 +4296,8 @@ function prefillForm(){
   if (!c) return;
   if (c.paperless_url) document.getElementById("ppUrl").value = c.paperless_url;
   if (c.ebk_url) document.getElementById("ebkUrl").value = c.ebk_url;
+  if (typeof c.max_booking_eur !== "undefined")
+    document.getElementById("maxEur").value = c.max_booking_eur || "0";
   document.getElementById("tag").value = c.tag_name || "Paperless";
   document.getElementById("reqtype").value = c.required_document_type || "";
   document.getElementById("tz").value = c.timezone || "Europe/Berlin";
@@ -4474,6 +4540,7 @@ class Handler(BaseHTTPRequestHandler):
                     "required_document_type": env_read("REQUIRED_DOCUMENT_TYPE") or "",
                     "timezone": env_read("EBK_TIMEZONE") or "Europe/Berlin",
                     "amount_strict": (env_read("AMOUNT_STRICT") or "true").lower() != "false",
+                    "max_booking_eur": (env_read("MAX_BOOKING_EUR") or "0").strip() or "0",
                     "update_channel": env_read("UPDATE_CHANNEL") or "main",
                 }
             self._json(200, {"configured": configured,
@@ -4503,6 +4570,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(403, {"error": "no permission for the mail import"})
                 return
             self._json(200, mailimport_rules())
+        elif self.path == "/api/stats":
+            if not self._authed():
+                self._json(401, {"error": "not logged in"})
+                return
+            if not self._perm("log"):
+                self._json(403, {"error": "no permission for the log"})
+                return
+            self._json(200, do_stats())
         elif self.path == "/api/totpstate":
             if not self._authed():
                 self._json(401, {"error": "not logged in"})

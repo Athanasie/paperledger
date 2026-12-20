@@ -28,6 +28,18 @@ and this project adheres to
   it together with the mail permission (whoever may configure the
   mailbox may configure the mail import), explicit assignments stay
   untouched.
+- Booking safety net: a configurable maximum amount per booking
+  (MAX_BOOKING_EUR, field on the booking page, 0 = off). Amounts
+  above it are deliberately NOT booked and only logged.
+- Duplicate hint: if an identical amount was already booked within
+  the last 3 days, a warning goes into the log and a note into the
+  booking comment - catches invoices that arrive twice (paper and
+  mail, or a resent mail).
+- Invoice numbers are extracted from the document/mail text and
+  appended to the booking comment ("| Nr: ...").
+- Statistics on the activity log card: total bookings (documents +
+  mails), their sum, the last booking - and a warning when the
+  container's free disk space drops below 500 MB.
 
 ### Fixed
 

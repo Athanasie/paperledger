@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.9b"
+VERSION="0.0.9c"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -1097,6 +1097,14 @@ class Config:
         self.category_map = self._parse_category_map(os.environ.get("CATEGORY_MAP", "").strip())
         if not self.default_category and not self.category_map:
             raise ConfigError("Weder EBK_DEFAULT_CATEGORY noch CATEGORY_MAP konfiguriert.")
+        # Betragsschranke: 0 = ausgeschaltet. Groessere Betraege werden
+        # bewusst NICHT gebucht, sondern nur protokolliert.
+        try:
+            self.max_booking_eur = float(
+                (os.environ.get("MAX_BOOKING_EUR") or "0").strip().replace(",", "."))
+        except ValueError:
+            self.max_booking_eur = 0.0
+        self.max_booking_cents = int(round(self.max_booking_eur * 100))
 
     @staticmethod
     def _req(name: str) -> str:
@@ -1316,6 +1324,17 @@ CURRENCY_RE = re.compile(r"(€|\$|£|EUR|USD|GBP|CHF|Euro)", re.IGNORECASE)
 DATE_DE_RE = re.compile(r"\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b")
 # kein \b am Ende: ISO-Zeitstempel haengen ein 'T' an den Tag an
 DATE_ISO_RE = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)")
+
+INVOICE_NO_RE = re.compile(
+    r"(?:rechnungs?-?\s?(?:nummer|nr\.?)|invoice\s?(?:number|no\.?)|"
+    r"beleg-?\s?(?:nummer|nr\.?))"
+    r"[^0-9A-Za-z]{0,5}\s*([A-Za-z0-9][A-Za-z0-9./_-]{2,24})", re.IGNORECASE)
+
+
+def extract_invoice_number(text: str) -> str:
+    """Rechnungsnummer aus dem Text oder '' (nur fuer den Kommentar)."""
+    m = INVOICE_NO_RE.search(text or "")
+    return m.group(1) if m else ""
 # Uhrzeit 14:32 / 14:32:05; '+' und ':' davor schliessen Zeitzone und
 # Minuten-Reste aus ('+01:00' ist keine Uhrzeit)
 TIME_RE = re.compile(r"(?<![0-9:+])([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?!\d)")
@@ -1513,6 +1532,47 @@ class State:
             )
             self.conn.commit()
 
+    def similar_amount_recent(self, amount_cents: int, days: int = 3) -> str:
+        """Datum (ISO, YYYY-MM-DD) der letzten Buchung mit identischem
+        Betrag innerhalb von `days` Tagen - als Hinweis auf eine
+        moegliche Doppelbuchung. '' wenn nichts gefunden."""
+        cutoff = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
+        hits = []
+        with self.lock:
+            for table in ("bookings", "mail_bookings"):
+                try:
+                    rows = self.conn.execute(
+                        "SELECT booked_at FROM %s WHERE amount_cents = ? "
+                        "AND booked_at >= ?" % table,
+                        (amount_cents, cutoff)).fetchall()
+                except sqlite3.OperationalError:
+                    continue
+                hits.extend(r[0] for r in rows if r and r[0])
+        if not hits:
+            return ""
+        return max(hits)[:10]
+
+    def stats(self) -> dict:
+        """Aggregierte Kennzahlen fuer die Einrichtungsseite."""
+        out = {"bookings": 0, "mail_bookings": 0, "total_cents": 0, "last": ""}
+        total = mtotal = 0
+        last = mlast = ""
+        with self.lock:
+            try:
+                row = self.conn.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(amount_cents), 0), "
+                    "COALESCE(MAX(booked_at), '') FROM bookings").fetchone()
+                out["bookings"], total, last = row[0], row[1], row[2]
+                row = self.conn.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(amount_cents), 0), "
+                    "COALESCE(MAX(booked_at), '') FROM mail_bookings").fetchone()
+                out["mail_bookings"], mtotal, mlast = row[0], row[1], row[2]
+            except sqlite3.OperationalError:
+                return out
+        out["total_cents"] = (total or 0) + (mtotal or 0)
+        out["last"] = max(last or "", mlast or "")[:16]
+        return out
+
 
 # ---------------------------------------------------------------------------
 # Verarbeitungslogik
@@ -1549,6 +1609,19 @@ def process_document(cfg: Config, state: State, ebk: EzBookkeeping,
         raise ProcessingError(
             "Kein Rechnungsbetrag im OCR-Text von Dokument %d gefunden "
             "(AMOUNT_STRICT=%s). Nicht gebucht." % (doc_id, cfg.strict_amount))
+    if cfg.max_booking_cents and amount_cents > cfg.max_booking_cents:
+        LOG.warning("Dokument %d NICHT gebucht: Betrag %.2f ueberschreitet "
+                    "die Betragsschranke von %.2f EUR (MAX_BOOKING_EUR).",
+                    doc_id, amount_cents / 100.0, cfg.max_booking_eur)
+        return {"status": "limit", "document_id": doc_id,
+                "amount_cents": amount_cents,
+                "limit_eur": cfg.max_booking_eur}
+    invoice_no = extract_invoice_number(content)
+    dup_hint = state.similar_amount_recent(amount_cents)
+    if dup_hint:
+        LOG.warning("Hinweis Dokument %d: identischer Betrag (%.2f) wurde "
+                    "am %s bereits gebucht - moegliche Doppelbuchung.",
+                    doc_id, amount_cents / 100.0, dup_hint)
 
     invoice_date, invoice_time = extract_invoice_datetime(content)
     fallback_date, fallback_time = None, None
@@ -1594,6 +1667,10 @@ def process_document(cfg: Config, state: State, ebk: EzBookkeeping,
     tag_id = ebk.ensure_tag(cfg.tag_name)
     comment = "Paperless #%d: %s | %s" % (
         doc_id, title, correspondent or "unbekannter Absender")
+    if invoice_no:
+        comment += " | Nr: %s" % invoice_no
+    if dup_hint:
+        comment += " | identischer Betrag bereits am %s" % dup_hint
     if doc_url:
         comment += " | " + doc_url
 
@@ -1830,6 +1907,18 @@ def process_mail(cfg: Config, state: State, ebk, msg, dry=None) -> dict:
     if amount_cents is None or use_date is None:
         return {"status": "skipped", "subject": subject, "from": from_addr,
                 "reason": "no_amount" if amount_cents is None else "no_date"}
+    if cfg.max_booking_cents and amount_cents > cfg.max_booking_cents:
+        LOG.warning("Mail '%s' NICHT gebucht: Betrag %.2f ueberschreitet "
+                    "die Betragsschranke von %.2f EUR (MAX_BOOKING_EUR).",
+                    subject, amount_cents / 100.0, cfg.max_booking_eur)
+        return {"status": "limit", "subject": subject, "from": from_addr,
+                "amount_cents": amount_cents, "limit_eur": cfg.max_booking_eur}
+    invoice_no = extract_invoice_number(text)
+    dup_hint = "" if dry else state.similar_amount_recent(amount_cents)
+    if dup_hint:
+        LOG.warning("Hinweis Mail '%s': identischer Betrag (%.2f) wurde am "
+                    "%s bereits gebucht - moegliche Doppelbuchung.",
+                    subject, amount_cents / 100.0, dup_hint)
     haystack = "%s %s" % (from_addr, subject)
     category_name = cfg.match_category(haystack) or cfg.default_category
     account_id = cfg.match_account_id(haystack) or cfg.ebk_account_id
@@ -1839,6 +1928,10 @@ def process_mail(cfg: Config, state: State, ebk, msg, dry=None) -> dict:
                     use_time.second if use_time else 0,
                     tzinfo=ZoneInfo(cfg.ebk_timezone))
     comment = "Mail: %s | %s" % (subject or "(ohne Betreff)", from_addr)
+    if invoice_no:
+        comment += " | Nr: %s" % invoice_no
+    if dup_hint:
+        comment += " | identischer Betrag bereits am %s" % dup_hint
     if dry:
         # Trockenlauf/Analyse: absichtlich OHNE ezBookkeeping-Zugriff -
         # die Analyse-Ansicht der Einrichtungsseite funktioniert auch
@@ -2113,6 +2206,24 @@ def selftest() -> int:
     check("Mail: Datum aus dem Mailtext",
           str(extract_invoice_datetime(mail_body_text(msg))[0]), "2026-03-15")
 
+    # Rechnungsnummer + Betragsschranke + Doppelungs-/Statistik-Abfragen
+    check("Rechnungsnummer (deutsch)",
+          extract_invoice_number("Rechnungsnummer: RG-2026-0815"), "RG-2026-0815")
+    check("Rechnungsnummer (englisch)",
+          extract_invoice_number("Invoice No. INV/2026/42"), "INV/2026/42")
+    check("Rechnungsnummer ohne Treff",
+          extract_invoice_number("Ihre Bestellung ist unterwegs"), "")
+    os.environ["MAX_BOOKING_EUR"] = "250"
+    cfg2 = Config()
+    check("Betragsschranke gelesen (EUR)", cfg2.max_booking_eur, 250.0)
+    check("Betragsschranke gelesen (Cents)", cfg2.max_booking_cents, 25000)
+    os.environ["MAX_BOOKING_EUR"] = "abc"
+    check("Betragsschranke unguelitig -> aus",
+          Config().max_booking_cents, 0)
+    os.environ.pop("MAX_BOOKING_EUR", None)
+    check("Betragsschranke Standard -> aus",
+          Config().max_booking_cents, 0)
+
     import tempfile
     with tempfile.TemporaryDirectory() as td:
         st = State(os.path.join(td, "state.db"))
@@ -2122,6 +2233,14 @@ def selftest() -> int:
                        "rechnung@stadtwerke-musterstadt.de", 14387, "Strom")
         check("Mail-Dedup: verarbeitet ist gebucht",
               st.mail_already_booked("<test-1@mail.example>"), True)
+        check("Doppelungs-Suche: Treffer",
+              st.similar_amount_recent(14387) != "", True)
+        check("Doppelungs-Suche: kein Treffer",
+              st.similar_amount_recent(99999), "")
+        s = st.stats()
+        check("Statistik: Buchungen gesamt",
+              s["bookings"] + s["mail_bookings"], 1)
+        check("Statistik: Summe", s["total_cents"], 14387)
         st.conn.close()
 
     if failures:
@@ -2218,6 +2337,8 @@ Endpoints (JSON, session cookie unless noted):
                            MAILIMPORT_*; restarts the bridge service)
   POST /api/mailimporttest analyse the last ~10 mails WITHOUT booking
                            (readonly, dry-run - no bookings, no flags)
+  GET  /api/stats         booking statistics from state.db + free disk
+                           space (needs the 'log' right)
   GET  /reset              public: password reset page (token via query)
   POST /api/pwreset-request  public: request a reset link by mail
                            (always answers ok - no account enumeration)
@@ -2251,6 +2372,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import smtplib
 import socket
 import ssl
@@ -3627,6 +3749,27 @@ def do_mailimport_test(limit=10):
         return {"error": str(exc)}
 
 
+def do_stats():
+    """Kennzahlen fuer die Protokoll-Karte: Buchungszahlen/-summen aus
+    der state.db plus freier Speicherplatz im App-Verzeichnis."""
+    stats = {"bookings": 0, "mail_bookings": 0, "total_cents": 0, "last": ""}
+    try:
+        import paperledger as pl
+        st = pl.State(os.path.join(APP_DIR, env_read("STATE_DB") or "state.db"))
+        stats = st.stats()
+        st.conn.close()
+    except Exception as exc:
+        LOG("Stats: state.db not readable (%s)" % exc)
+    disk_free_gb = None
+    try:
+        du = shutil.disk_usage(APP_DIR)
+        disk_free_gb = round(du.free / (1024 ** 3), 1)
+    except OSError:
+        pass
+    return {"stats": stats, "disk_free_gb": disk_free_gb,
+            "max_booking_eur": (env_read("MAX_BOOKING_EUR") or "0").strip() or "0"}
+
+
 def app_version():
     """Version from the VERSION file next to this script (written by the
     installer and refreshed by the update command); '0.0.0' if missing."""
@@ -3869,6 +4012,7 @@ def env_write(cfg):
         "# --- behaviour ---",
         "DRY_RUN=%s" % ("true" if cfg["dry_run"] else "false"),
         "AMOUNT_STRICT=%s" % ("true" if cfg["amount_strict"] else "false"),
+        "MAX_BOOKING_EUR=%s" % (str(cfg.get("max_booking_eur") or "0").strip() or "0"),
         "",
         "# --- updates ---",
         "UPDATE_CHANNEL=%s" % (cfg.get("update_channel") or "main"),
@@ -4154,6 +4298,10 @@ def do_save(cfg):
         json.loads(cfg.get("category_map") or "[]")
     except json.JSONDecodeError as e:
         return {"ok": False, "error": "CATEGORY_MAP is not valid JSON: %s" % e}
+    try:
+        float(str(cfg.get("max_booking_eur") or "0").strip().replace(",", "."))
+    except ValueError:
+        return {"ok": False, "error": "max_booking_eur must be a number (0 = off)"}
     if not cfg["paperless_url"].startswith("http"):
         cfg["paperless_url"] = "http://" + cfg["paperless_url"]
     if not cfg["ebk_url"].startswith("http"):
@@ -4719,6 +4867,10 @@ de: {
   wgen: "Webhook-Token erzeugen",
   dry_lbl: "Mit DRY_RUN=true starten (nur loggen, nicht buchen)",
   strict_lbl: "AMOUNT_STRICT (nur an Schl\u00fcsselw\u00f6rter gebundene Betr\u00e4ge)",
+  max_lbl: "Maximalbetrag pro Buchung (EUR, 0 = aus)",
+  max_hint: "Buchungen über diesem Betrag werden NICHT gebucht, sondern nur protokolliert - als Rückhalter gegen falsch erkannte Beträge.",
+  stat_line: "Buchungen gesamt: {n} (davon aus Mails: {m}) | Summe: {sum} EUR | Letzte: {last}",
+  stat_disk: "Wenig Speicher: nur noch {g} GB frei.",
   save_btn: "Speichern und Br\u00fcckendienst starten",
   saving: "Speichere und starte ...",
   saved_ok: "Dienst gestartet. Gesundheitspr\u00fcfung bestanden.",
@@ -4955,6 +5107,10 @@ en: {
   wgen: "Generate webhook token",
   dry_lbl: "Start with DRY_RUN=true (log only, no bookings)",
   strict_lbl: "AMOUNT_STRICT (only keyword-bound amounts)",
+  max_lbl: "Maximum per booking (EUR, 0 = off)",
+  max_hint: "Bookings above this amount are NOT booked, only logged - a safety net against wrongly detected amounts.",
+  stat_line: "Bookings total: {n} (from mails: {m}) | Sum: {sum} EUR | Last: {last}",
+  stat_disk: "Low disk space: only {g} GB free.",
   save_btn: "Save and start the bridge service",
   saving: "Saving and starting ...",
   saved_ok: "Service started. Health check passed.",
@@ -5905,7 +6061,9 @@ function render(){
    '<div class="row"><div><label>' + t("tag_lbl") + '</label><input type="text" id="tag" value="Paperless"></div>' +
    '<div><label>' + t("reqtype_lbl") + '</label><input type="text" id="reqtype" placeholder="Rechnung"></div>' +
    '<div><label>' + t("tz_lbl") + '</label><input type="text" id="tz" value="Europe/Berlin"></div></div>' +
-   '<div class="row"><div><label>' + t("wtok_lbl") + '</label><input type="text" id="wtok"></div></div>' +
+   '<div class="row"><div><label>' + t("wtok_lbl") + '</label><input type="text" id="wtok"></div>' +
+   '<div><label>' + t("max_lbl") + '</label><input type="text" id="maxEur" placeholder="0"></div></div>' +
+   '<div class="hint">' + t("max_hint") + '</div>' +
    '<button class="sec" id="wgen">' + t("wgen") + '</button>' +
    '<div class="check"><input type="checkbox" id="dry" checked><label style="margin:0" for="dry">' + t("dry_lbl") + '</label></div>' +
    '<div class="check"><input type="checkbox" id="strict" checked><label style="margin:0" for="strict">' + t("strict_lbl") + '</label></div>' +
@@ -5943,6 +6101,7 @@ function render(){
   '</div>';
   const logCard =
   '<div class="card"><h2>' + t("log_title") + '</h2>' +
+   '<div id="statLine" class="status"></div>' +
    '<button class="sec" id="logBtn">' + t("log_btn") + '</button>' +
    ' <button class="sec hidden" id="logRefresh" style="margin-top:10px">' + t("log_refresh") + '</button>' +
    '<div id="logOut" class="status"></div>' +
@@ -5972,6 +6131,7 @@ function render(){
   if (perm("log")){
     document.getElementById("logBtn").onclick = loadLog;
     document.getElementById("logRefresh").onclick = loadLog;
+    if (perm("log")) loadStats();
   }
   if (perm("services") && data.state && data.state.configured) {
     document.getElementById("wf").classList.remove("hidden");
@@ -6261,6 +6421,7 @@ function cfg(){
     webhook_token: document.getElementById("wtok").value.trim(),
     dry_run: document.getElementById("dry").checked,
     amount_strict: document.getElementById("strict").checked,
+    max_booking_eur: (document.getElementById("maxEur") || {}).value?.trim() || "0",
     update_channel: document.getElementById("selChan").value
   };
 }
@@ -6275,6 +6436,8 @@ function updateSummary(){
     "Token bis:     " + (c.ebk_token_expiry ? c.ebk_token_expiry + " (" + (document.getElementById("tokExp").value || "?") + "d)" : "-") + "\n" +
     "Webhook token: " + (c.webhook_token ? "(set)" :
       ((data.state || {}).configured ? "(kept)" : "(missing)")) + "\n" +
+    "Limit:        " + (parseFloat(String(c.max_booking_eur).replace(",", ".")) > 0
+      ? c.max_booking_eur + " EUR" : "-") + "\n" +
     t("sum_acct") + ": " + (data.correspondents
       ? Object.values(data.acctAssign || {}).filter(Boolean).length : 0);
 }
@@ -6347,6 +6510,26 @@ async function finish(){
   document.getElementById("testStatus").textContent = t("finish_msg");
 }
 
+async function loadStats(){
+  const out = document.getElementById("statLine");
+  if (!out) return;
+  try {
+    const r = await api("/api/stats", {});
+    if (r.error){ out.textContent = ""; return; }
+    const s = r.stats || {};
+    out.className = "status";
+    out.textContent = tf("stat_line", {
+      n: (s.bookings || 0) + (s.mail_bookings || 0),
+      m: s.mail_bookings || 0,
+      sum: ((s.total_cents || 0) / 100).toFixed(2),
+      last: s.last || "-"});
+    if (typeof r.disk_free_gb === "number" && r.disk_free_gb < 0.5){
+      out.className = "status warn";
+      out.textContent += " " + tf("stat_disk", {g: r.disk_free_gb});
+    }
+  } catch (e) { out.textContent = ""; }
+}
+
 async function loadLog(){
   const out = document.getElementById("logOut");
   const r = await api("/api/log", {});
@@ -6400,6 +6583,8 @@ function prefillForm(){
   if (!c) return;
   if (c.paperless_url) document.getElementById("ppUrl").value = c.paperless_url;
   if (c.ebk_url) document.getElementById("ebkUrl").value = c.ebk_url;
+  if (typeof c.max_booking_eur !== "undefined")
+    document.getElementById("maxEur").value = c.max_booking_eur || "0";
   document.getElementById("tag").value = c.tag_name || "Paperless";
   document.getElementById("reqtype").value = c.required_document_type || "";
   document.getElementById("tz").value = c.timezone || "Europe/Berlin";
@@ -6642,6 +6827,7 @@ class Handler(BaseHTTPRequestHandler):
                     "required_document_type": env_read("REQUIRED_DOCUMENT_TYPE") or "",
                     "timezone": env_read("EBK_TIMEZONE") or "Europe/Berlin",
                     "amount_strict": (env_read("AMOUNT_STRICT") or "true").lower() != "false",
+                    "max_booking_eur": (env_read("MAX_BOOKING_EUR") or "0").strip() or "0",
                     "update_channel": env_read("UPDATE_CHANNEL") or "main",
                 }
             self._json(200, {"configured": configured,
@@ -6671,6 +6857,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(403, {"error": "no permission for the mail import"})
                 return
             self._json(200, mailimport_rules())
+        elif self.path == "/api/stats":
+            if not self._authed():
+                self._json(401, {"error": "not logged in"})
+                return
+            if not self._perm("log"):
+                self._json(403, {"error": "no permission for the log"})
+                return
+            self._json(200, do_stats())
         elif self.path == "/api/totpstate":
             if not self._authed():
                 self._json(401, {"error": "not logged in"})
@@ -7158,7 +7352,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.9b' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.9c' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by
