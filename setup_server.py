@@ -1399,6 +1399,9 @@ def mailimport_rules():
         "subjects": env_read("MAILIMPORT_SUBJECTS") or "",
         "unseen_only": (env_read("MAILIMPORT_UNSEEN_ONLY") or "true").lower()
                        not in ("0", "false", "no", "off"),
+        "mode": (env_read("MAILIMPORT_MODE") or "auto").strip().lower()
+                if (env_read("MAILIMPORT_MODE") or "auto").strip().lower() in ("auto", "text")
+                else "auto",
         "since_days": since_days,
         "imap_ready": bool(mc.get("imap_host") and
                            (mc.get("imap_user") or mc.get("mail_user")) and
@@ -1422,6 +1425,9 @@ def do_mailimport_save(cfg):
                         if s.strip())
     subjects = ", ".join(s.strip() for s in str(cfg.get("subjects") or "").split(",")
                         if s.strip())
+    mode = str(cfg.get("mode") or "auto").strip().lower()
+    if mode not in ("auto", "text"):
+        return {"ok": False, "error": "mode must be 'auto' or 'text'"}
     updates = (
         ("MAILIMPORT_ENABLED", "true" if cfg.get("enabled") else "false"),
         ("MAILIMPORT_INTERVAL", str(interval)),
@@ -1429,6 +1435,7 @@ def do_mailimport_save(cfg):
         ("MAILIMPORT_SUBJECTS", subjects),
         ("MAILIMPORT_UNSEEN_ONLY",
          "true" if cfg.get("unseen_only", True) else "false"),
+        ("MAILIMPORT_MODE", mode),
         ("MAILIMPORT_SINCE_DAYS", str(since_days)),
     )
     for key, value in updates:
@@ -2392,6 +2399,8 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <div><label id="miIntervalLbl"></label><input type="text" id="miInterval" style="max-width:110px"></div>
       <div><label id="miSinceLbl"></label><input type="text" id="miSince" style="max-width:110px"></div>
     </div>
+    <label id="miModeLbl"></label>
+    <select id="miMode"><option value="auto" id="miModeAuto"></option><option value="text" id="miModeText"></option></select>
     <label id="miSendersLbl"></label>
     <textarea id="miSenders" rows="2"></textarea>
     <label id="miSubjectsLbl"></label>
@@ -2700,6 +2709,11 @@ de: {
   mi_hint: "Der Brückendienst prüft das Postfach im Intervall auf neue Mails von freigegebenen Absendern und bucht Betrag und Datum aus dem <b>Mailtext</b> direkt in ezBookkeeping (Kategorie und Konto je Absender wie üblich, Dry-Run gilt auch hier). PDF-Anhänge werden aktuell noch nicht ausgewertet - das folgt in Phase 2 über Paperless-ngx. Sicherheitsregel: Ohne Absender-Whitelist wird nichts gebucht.",
   mi_enabled: "Mail-Import aktivieren",
   mi_interval: "Prüf-Intervall in Sekunden (min. 60)",
+  mi_mode: "Verarbeitung von PDF-Anhängen",
+  mi_mode_auto: "Auto: PDF-Anhang wird nach Paperless-ngx hochgeladen (OCR + Workflow buechten); Mails ohne PDF werden aus dem Mailtext gebucht",
+  mi_mode_text: "Nur Mailtext buchen - PDF-Anhänge ignorieren",
+  mi_r_uploaded: "PDF '{f}' nach Paperless-ngx hochgeladen - der Workflow übernimmt die Buchung",
+  mi_r_wouldupload: "würde PDF '{f}' nach Paperless-ngx hochladen",
   mi_since: "Abruf: Mails der letzten X Tage",
   mi_senders: "Absender-Whitelist (Komma-getrennt: ganze Adressen oder Domains, z. B. stadtwerke.de, shop@example.com)",
   mi_subjects: "Betreff-Keywords (optional, Komma-getrennt; leer = alle Mails der Whitelist)",
@@ -2940,6 +2954,11 @@ en: {
   mi_hint: "The bridge service checks the mailbox at the interval for new mails from approved senders and books amount and date from the <b>mail text</b> directly into ezBookkeeping (category and account per correspondent as usual, dry-run applies here too). PDF attachments are not evaluated yet - that follows in phase 2 via Paperless-ngx. Safety rule: without a sender whitelist nothing is booked.",
   mi_enabled: "Enable the mail import",
   mi_interval: "Check interval in seconds (min. 60)",
+  mi_mode: "How to handle PDF attachments",
+  mi_mode_auto: "Auto: PDF attachment is uploaded to Paperless-ngx (OCR + workflow do the booking); mails without PDF are booked from the mail text",
+  mi_mode_text: "Book the mail text only - ignore PDF attachments",
+  mi_r_uploaded: "PDF '{f}' uploaded to Paperless-ngx - the workflow takes over the booking",
+  mi_r_wouldupload: "would upload PDF '{f}' to Paperless-ngx",
   mi_since: "Fetch: mails of the last X days",
   mi_senders: "Sender whitelist (comma-separated: full addresses or domains, e.g. utilities.com, shop@example.com)",
   mi_subjects: "Subject keywords (optional, comma-separated; empty = all whitelisted mails)",
@@ -3068,6 +3087,9 @@ function applyI18n(){
   document.getElementById("miEnabledLbl").textContent = t("mi_enabled");
   document.getElementById("miIntervalLbl").textContent = t("mi_interval");
   document.getElementById("miSinceLbl").textContent = t("mi_since");
+  document.getElementById("miModeLbl").textContent = t("mi_mode");
+  document.getElementById("miModeAuto").textContent = t("mi_mode_auto");
+  document.getElementById("miModeText").textContent = t("mi_mode_text");
   document.getElementById("miSendersLbl").textContent = t("mi_senders");
   document.getElementById("miSubjectsLbl").textContent = t("mi_subjects");
   document.getElementById("miUnseenLbl").textContent = t("mi_unseen");
@@ -3155,6 +3177,7 @@ async function loadMailImport(){
   document.getElementById("miSenders").value = r.senders || "";
   document.getElementById("miSubjects").value = r.subjects || "";
   document.getElementById("miUnseen").checked = r.unseen_only !== false;
+  document.getElementById("miMode").value = (r.mode === "text") ? "text" : "auto";
   if (!r.imap_ready){
     st.className = "status warn";
     st.textContent = t("mi_notready");
@@ -3175,7 +3198,8 @@ async function saveMailImport(){
       since_days: parseInt(document.getElementById("miSince").value, 10) || 7,
       senders: document.getElementById("miSenders").value.trim(),
       subjects: document.getElementById("miSubjects").value.trim(),
-      unseen_only: document.getElementById("miUnseen").checked});
+      unseen_only: document.getElementById("miUnseen").checked,
+      mode: document.getElementById("miMode").value});
     if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
     st.className = "status ok"; st.textContent = t("mi_saved");
   } finally { b.disabled = false; }
@@ -3186,6 +3210,8 @@ function mailImportStatusText(r){
   if (r.status === "dry_run") return tf("mi_r_dry", {n: (r.amount_cents / 100).toFixed(2), c: r.category || "", d: r.date || "?"});
   if (r.status === "skipped") return t(r.reason === "no_amount" ? "mi_r_noamount" : "mi_r_nodate");
   if (r.status === "ignored") return t("mi_r_ignored");
+  if (r.status === "uploaded") return tf("mi_r_uploaded", {f: r.filename || "?"});
+  if (r.status === "would_upload") return tf("mi_r_wouldupload", {f: r.filename || "?"});
   if (r.status === "duplicate") return t("mi_r_dupe");
   return (r.error || r.status || "?");
 }

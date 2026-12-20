@@ -40,6 +40,14 @@ and this project adheres to
 - Statistics on the activity log card: total bookings (documents +
   mails), their sum, the last booking - and a warning when the
   container's free disk space drops below 500 MB.
+- Mail import, phase 2 (PDF attachments): in mode "Auto" a PDF
+  attachment from a whitelisted mail is uploaded to Paperless-ngx via
+  its API - OCR and the existing workflow take over the booking, so
+  scanned invoices land in ezBookkeeping with the full pipeline
+  (correspondent detection, category, account). Mails without a PDF
+  keep being booked from the mail text; exactly one path per message.
+  The mode is selectable on the "Mail import" sub-page (Auto / mail
+  text only), the analysis button reports what would be uploaded.
 
 ### Fixed
 

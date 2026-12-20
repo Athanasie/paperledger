@@ -44,6 +44,15 @@ und dieses Projekt folgt
 - Statistik auf der Protokoll-Karte: Buchungen gesamt (Dokumente +
   Mails), deren Summe, die letzte Buchung - und eine Warnung, wenn
   der freie Speicherplatz im Container unter 500 MB fällt.
+- Mail-Import, Phase 2 (PDF-Anhänge): Im Modus „Auto" wird ein
+  PDF-Anhang aus einer freigegebenen Mail über die API nach
+  Paperless-ngx hochgeladen - OCR und der bestehende Workflow
+  übernehmen die Buchung, gescannte Rechnungen landen also mit der
+  kompletten Pipeline (Absender-Erkennung, Kategorie, Konto) in
+  ezBookkeeping. Mails ohne PDF werden weiter aus dem Mailtext
+  gebucht; pro Nachricht genau ein Weg. Der Modus ist auf der
+  Unterseite „Mail-Import" wählbar (Auto / nur Mailtext), der
+  Analyse-Button zeigt, was hochgeladen würde.
 
 ### Behoben
 

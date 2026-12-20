@@ -304,6 +304,24 @@ class Paperless:
             LOG.warning("Dokumenttyp %s konnte nicht geladen werden: %s", document_type_id, exc)
             return ""
 
+    def upload_document(self, filename: str, data: bytes) -> None:
+        """Laedt ein Dokument hoch (Paperless-API, multipart). OCR und
+        die konfigurierten Workflows uebernehmen danach das Weitere -
+        der Webhook feuert und die Bruecke bucht wie gewohnt."""
+        boundary = "paperledger-%s" % hashlib.sha1(data).hexdigest()[:20]
+        head = ("--%s\r\nContent-Disposition: form-data; name=\"document\"; "
+                "filename=\"%s\"\r\nContent-Type: application/pdf\r\n\r\n"
+                % (boundary, filename.replace('"', ""))).encode("utf-8")
+        tail = ("\r\n--%s--\r\n" % boundary).encode("utf-8")
+        req = urlreq.Request(
+            self.base + "/api/documents/post_document/",
+            data=head + data + tail,
+            headers={"Content-Type": "multipart/form-data; boundary=%s" % boundary,
+                     "Authorization": "Token %s" % self.cfg.paperless_token})
+        with urlreq.urlopen(req, timeout=60) as resp:
+            if resp.status not in (200, 201, 202):
+                raise RuntimeError("Paperless-Upload: HTTP %s" % resp.status)
+
 
 # ---------------------------------------------------------------------------
 # Extraktion: Betrag und Datum aus OCR-Text
@@ -805,6 +823,11 @@ class MailImportConfig:
         self.senders = [s.strip().lower() for s in env("MAILIMPORT_SENDERS", "").split(",") if s.strip()]
         self.subjects = [s.strip().lower() for s in env("MAILIMPORT_SUBJECTS", "").split(",") if s.strip()]
         self.unseen_only = env("MAILIMPORT_UNSEEN_ONLY", "true").strip().lower() not in ("0", "false", "no", "off")
+        # Modus: auto = PDF-Anhang -> Paperless-Upload (OCR/Workflow bucht),
+        #        sonst Mailtext-Direktbuchung; text = nur Mailtext buchen.
+        self.mode = (env("MAILIMPORT_MODE", "auto").strip().lower() or "auto")
+        if self.mode not in ("auto", "text"):
+            self.mode = "auto"
         try:
             self.since_days = max(1, int(env("MAILIMPORT_SINCE_DAYS", "7")))
         except ValueError:
@@ -879,9 +902,21 @@ def mail_message_id(msg) -> str:
     return "<paperledger-%s>" % h.hexdigest()[:32]
 
 
-def process_mail(cfg: Config, state: State, ebk, msg, dry=None) -> dict:
+def mail_pdf_attachment(msg):
+    """Ersten PDF-Anhang als (Dateiname, Bytes) liefern oder None."""
+    for part in (msg.walk() if msg.is_multipart() else (msg,)):
+        fname = part.get_filename() or ""
+        if fname.lower().endswith(".pdf"):
+            payload = part.get_payload(decode=True)
+            if payload:
+                return fname, payload
+    return None
+
+
+def process_mail(cfg: Config, state: State, ebk, msg, dry=None, mode="auto") -> dict:
     """Analysiert EINE Mail und bucht sie gemaess den Regeln. `dry`
-    erzwingt den Probelauf unabhaengig von DRY_RUN."""
+    erzwingt den Probelauf unabhaengig von DRY_RUN; Modus 'auto':
+    PDF-Anhang -> Paperless-Upload, sonst Mailtext-Direktbuchung."""
     if dry is None:
         dry = cfg.dry_run
     from_addr = email_utils.parseaddr(str(msg.get("From") or ""))[1]
@@ -889,6 +924,26 @@ def process_mail(cfg: Config, state: State, ebk, msg, dry=None) -> dict:
     message_id = mail_message_id(msg)
     if not dry and state.mail_already_booked(message_id):
         return {"status": "duplicate", "subject": subject, "from": from_addr}
+    # Phase 2: PDF-Anhang -> Paperless (OCR + Workflow uebernehmen die
+    # Buchung). Pro Message-ID genau EIN Weg.
+    if mode == "auto":
+        pdf = mail_pdf_attachment(msg)
+        if pdf:
+            filename, pdf_bytes = pdf
+            if dry:
+                LOG.info("[DRY-RUN] Wuerde PDF '%s' aus '%s' nach "
+                         "Paperless-ngx hochladen.", filename, subject)
+                return {"status": "would_upload", "subject": subject,
+                        "from": from_addr, "filename": filename}
+            paperless = Paperless(cfg)
+            paperless.upload_document(filename, pdf_bytes)
+            state.mail_record(message_id, "paperless-upload", subject,
+                              from_addr, 0, "upload")
+            LOG.info("Mail '%s' von %s: PDF '%s' nach Paperless-ngx "
+                     "hochgeladen - der Workflow uebernimmt die Buchung.",
+                     subject, from_addr, filename)
+            return {"status": "uploaded", "subject": subject,
+                    "from": from_addr, "filename": filename}
     text = mail_body_text(msg)
     amount_cents = extract_amount_cents(text, strict=cfg.strict_amount)
     invoice_date, invoice_time = extract_invoice_datetime(text)
@@ -1006,12 +1061,13 @@ def mail_run_once(cfg: Config, state: State, ebk, mark_seen: bool = True,
                                 "from": from_addr})
                 continue
             try:
-                r = process_mail(cfg, state, ebk, msg, dry=dry)
+                r = process_mail(cfg, state, ebk, msg, dry=dry,
+                                 mode=mc.mode)
             except Exception as exc:
                 LOG.exception("Mail-Import: Fehler bei '%s': %s", subject, exc)
                 r = {"status": "error", "subject": subject, "error": str(exc)}
             results.append(r)
-            if mark_seen and r.get("status") == "booked":
+            if mark_seen and r.get("status") in ("booked", "uploaded"):
                 try:
                     im.store(num, "+FLAGS", "(\\Seen)")
                 except Exception:
@@ -1202,6 +1258,28 @@ def selftest() -> int:
           extract_amount_cents(mail_body_text(msg), strict=True), 14387)
     check("Mail: Datum aus dem Mailtext",
           str(extract_invoice_datetime(mail_body_text(msg))[0]), "2026-03-15")
+
+    # Mail-Import Phase 2: PDF-Anhang -> Paperless
+    pdf_mail = (b"From: Rechnung <rechnung@stadtwerke-musterstadt.de>\r\n"
+                b"To: ich@example.com\r\n"
+                b"Subject: Ihre Rechnung 04/2026\r\n"
+                b"Message-ID: <pdf-1@mail.example>\r\n"
+                b"Content-Type: multipart/mixed; boundary=SEP\r\n\r\n"
+                b"--SEP\r\nContent-Type: text/plain\r\n\r\nSiehe Anhang.\r\n"
+                b"--SEP\r\nContent-Type: application/pdf; name=rg.pdf\r\n"
+                b"Content-Disposition: attachment; filename=rg.pdf\r\n\r\n"
+                b"%PDF-1.4 test\r\n--SEP--\r\n")
+    pmsg = message_from_bytes(pdf_mail)
+    att = mail_pdf_attachment(pmsg)
+    check("Mail: PDF-Anhang erkannt",
+          bool(att) and att[0] == "rg.pdf" and att[1].startswith(b"%PDF"), True)
+    check("Mail: kein PDF-Anhang -> None", mail_pdf_attachment(msg) is None, True)
+    check("Mail-Modus: Standard auto", MailImportConfig().mode, "auto")
+    os.environ["MAILIMPORT_MODE"] = "text"
+    check("Mail-Modus: text", MailImportConfig().mode, "text")
+    os.environ["MAILIMPORT_MODE"] = "unsinn"
+    check("Mail-Modus: ungueltig -> auto", MailImportConfig().mode, "auto")
+    os.environ.pop("MAILIMPORT_MODE", None)
 
     # Rechnungsnummer + Betragsschranke + Doppelungs-/Statistik-Abfragen
     check("Rechnungsnummer (deutsch)",
