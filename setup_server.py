@@ -49,9 +49,14 @@ Endpoints (JSON, session cookie unless noted):
                            (always answers ok - no account enumeration)
   POST /api/pwreset        public: set a new password with a valid token
                            (single-use, 30 min, invalidates all sessions)
-  POST /api/totpstate      is 2FA enabled? (GET; self-service)
+  POST /api/totpstate      is 2FA enabled? + backup codes left (GET;
+                           self-service)
   POST /api/totpstart      generate a secret (not yet active) + otpauth URI
-  POST /api/totpverify     check the code and activate 2FA (or disable)
+  POST /api/totpverify     check the code and activate 2FA (or disable);
+                           activation returns 10 one-time backup codes
+                           (shown once, stored as hashes) - a backup code
+                           works in place of the authenticator code at
+                           login and for disabling 2FA (single-use)
   POST /api/accountself    change own e-mail and/or password (needs the
                            current password)
   GET  /api/accounts       list accounts (needs the 'accounts' right)
@@ -144,6 +149,7 @@ def hash_password(password, salt_hex, iterations=PBKDF2_ITERATIONS):
 
 # ---- Accounts (multi-user, fine-grained permissions) ----
 # setup.auth: {"accounts": [{email, salt, hash, iterations, totp_secret?,
+#                            backup_codes? (SHA-256-Hashes der Einmal-Codes),
 #                            perms: {services, mail, updates, accounts, log}}]}
 # The legacy single-account format ({"email": ...}) is migrated on load
 # with ALL permissions granted.
@@ -219,20 +225,25 @@ def write_auth(email, password):
 
 
 def check_login(email, password, totp=""):
-    """Returns the account on success, None otherwise. Constant-time-ish;
-    with a stored 2FA secret the one-time code is required as well."""
+    """Returns (account, backup_used) on success, (None, False) otherwise.
+    Constant-time-ish; with a stored 2FA secret the one-time code is
+    required as well - a backup code (single-use) works in its place."""
     a = find_account(email)
     if not a:
         time.sleep(0.5)
-        return None
+        return None, False
     calc = hash_password(password, a["salt"], int(a.get("iterations") or PBKDF2_ITERATIONS))
     ok = hmac.compare_digest(calc, a["hash"])
+    backup_used = False
     if ok and a.get("totp_secret"):
         ok = totp_ok(a["totp_secret"], totp)
+        if not ok:
+            backup_used = backup_code_use(a, totp)
+            ok = backup_used
     if not ok:
         time.sleep(0.2)
-        return None
-    return a
+        return None, False
+    return a, backup_used
 
 
 # ---- 2FA (TOTP, RFC 6238) - stdlib only, no third-party code ----
@@ -269,6 +280,58 @@ def totp_uri(secret_b32, email):
     return ("otpauth://totp/PaperLedger:%s?secret=%s&issuer=PaperLedger"
             "&algorithm=SHA1&digits=6&period=30"
             % (urllib.parse.quote(email), secret_b32))
+
+
+# ---- 2FA-Backup-Codes (Einmal-Codes fuer den Verlust des Geraets) ----
+
+BACKUP_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # ohne I, O, 0, 1
+
+
+def backup_code_norm(code):
+    """Eingabe normalisieren: Grossbuchstaben, Trenner/Leerzeichen raus."""
+    return re.sub(r"[^A-Z2-9]", "", str(code or "").upper())
+
+
+def backup_code_hash(code):
+    return hashlib.sha256(code.encode("utf-8")).hexdigest()
+
+
+def backup_codes_generate(count=10):
+    """Einmal-Codes im Format XXXXX-XXXXX (nur sicher abtippbare Zeichen)."""
+    out = []
+    for _ in range(count):
+        raw = "".join(secrets.choice(BACKUP_ALPHABET) for _ in range(10))
+        out.append(raw[:5] + "-" + raw[5:])
+    return out
+
+
+def backup_code_check(a, code):
+    """True, wenn die Eingabe einem gespeicherten Code entspricht
+    (Vergleich gegen den Hash). Verbraucht ihn NICHT."""
+    norm = backup_code_norm(code)
+    if len(norm) < 8:
+        return False
+    for h in a.get("backup_codes") or []:
+        if hmac.compare_digest(h, backup_code_hash(norm)):
+            return True
+    return False
+
+
+def backup_code_use(a, code):
+    """Prueft die Eingabe, entfernt den Treffer (einmalige Nutzung) und
+    speichert den Account. Liefert True bei Treffer."""
+    norm = backup_code_norm(code)
+    if len(norm) < 8:
+        return False
+    codes = a.get("backup_codes") or []
+    for i, h in enumerate(codes):
+        if hmac.compare_digest(h, backup_code_hash(norm)):
+            codes.pop(i)
+            account_save(a)
+            LOG("2FA backup code used (%s, %d left)"
+                % (a["email"], len(codes)))
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -787,6 +850,7 @@ def cmd_disable_2fa():
             return 1
         target = accounts[0]
     del target["totp_secret"]
+    target.pop("backup_codes", None)
     account_save(target)
     print("2FA disabled for the login account '%s'." % target["email"])
     print("The login works with e-mail and password only again.")
@@ -2148,6 +2212,10 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <button class="sec" id="totpGo"></button>
       <div class="status" id="totpStatus"></div>
     </div>
+    <div class="hidden" id="totpCodesBox">
+      <div class="hint" id="totpBackupHint"></div>
+      <pre class="mono" id="totpCodes" style="white-space:pre-wrap;word-break:break-all;margin-top:8px"></pre>
+    </div>
     <div id="acctAdmin">
       <hr>
       <h3 id="lblAcctList"></h3>
@@ -2336,13 +2404,18 @@ de: {
   totp_state_on: "2FA ist aktiv: die Anmeldung verlangt zus\u00e4tzlich einen 6-stelligen Einmalcode aus deiner Authenticator-App.",
   totp_state_off: "2FA ist nicht aktiv: die Anmeldung l\u00e4uft nur mit E-Mail und Passwort.",
   totp_hint_on: "Diesen Geheimschl\u00fcssel in eine Authenticator-App aufnehmen (z. B. Google Authenticator, Aegis, 2FAS), dann den aktuellen 6-stelligen Code eingeben und best\u00e4tigen.",
-  totp_hint_off: "Zum Deaktivieren den aktuellen 6-stelligen Code aus der Authenticator-App eingeben.",
+  totp_hint_off: "Zum Deaktivieren den aktuellen 6-stelligen Code aus der Authenticator-App eingeben - oder einen Backup-Code (wird dabei verbraucht).",
   totp_code: "6-stelliger Code",
   totp_go_on: "Pr\u00fcfen und aktivieren",
   totp_go_off: "Mit Code deaktivieren",
   totp_bad: "Code falsch oder abgelaufen.",
   totp_done: "2FA ist jetzt aktiv.",
   totp_offdone: "2FA ist jetzt deaktiviert.",
+  totp_login_label: "2FA-Code oder Backup-Code",
+  totp_login_hint: "6-stelliger Code aus der Authenticator-App - oder, falls das Gerät verloren ist, ein einmaliger Backup-Code.",
+  totp_backup_hint: "Backup-Codes: Jeder Code ist nur EINMAL gültig und ersetzt beim Login den 6-stelligen Code - auch zum Deaktivieren von 2FA (z. B. bei verlorenem Gerät). Jetzt ausdrucken oder sicher speichern: Diese Codes werden nie wieder angezeigt.",
+  totp_backup_left: "{n} Backup-Code(s) übrig.",
+  backup_warn: "Anmeldung mit einem Backup-Code ({n} übrig). Falls das 2FA-Gerät verloren ist: 2FA hier in den Einstellungen deaktivieren und auf dem neuen Gerät neu aktivieren - dabei entstehen neue Backup-Codes.",
   mail_hint: "SMTP versendet Mails (u. a. den sp\u00e4teren Passwort-Reset). IMAP ist f\u00fcr die sp\u00e4tere Option reserviert, Rechnungen direkt aus dem Postfach zu laden - jetzt konfigurierbar, gelesen wird es noch nicht. Alternativ l\u00e4sst sich die [mail]-Sektion der setup.ini von Hand bearbeiten.",
   mail_user: "Postfach-Login (gemeinsam)",
   mail_pass: "Postfach-Passwort",
@@ -2543,13 +2616,18 @@ en: {
   totp_state_on: "2FA is active: the login additionally requires a 6-digit one-time code from your authenticator app.",
   totp_state_off: "2FA is not active: the login uses e-mail and password only.",
   totp_hint_on: "Add this secret to an authenticator app (e.g. Google Authenticator, Aegis, 2FAS), then enter the current 6-digit code and confirm.",
-  totp_hint_off: "To disable 2FA enter the current 6-digit code from your authenticator app.",
+  totp_hint_off: "To disable 2FA enter the current 6-digit code from your authenticator app - or a backup code (which is consumed).",
   totp_code: "6-digit code",
   totp_go_on: "Verify and enable",
   totp_go_off: "Disable with code",
   totp_bad: "Code wrong or expired.",
   totp_done: "2FA is now active.",
   totp_offdone: "2FA is now disabled.",
+  totp_login_label: "2FA code or backup code",
+  totp_login_hint: "6-digit code from your authenticator app - or, if the device is lost, a one-time backup code.",
+  totp_backup_hint: "Backup codes: Each code works ONCE and replaces the 6-digit code at login - also for disabling 2FA (e.g. with a lost device). Print or save them now: these codes are never shown again.",
+  totp_backup_left: "{n} backup code(s) left.",
+  backup_warn: "Login performed with a backup code ({n} left). If the 2FA device is lost: disable 2FA here in the settings and enable it again on the new device - that generates fresh backup codes.",
   mail_hint: "SMTP sends mails (including the later password reset). IMAP is reserved for the later option to fetch invoices directly from the mailbox - configurable now, nothing reads it yet. Alternatively edit the [mail] section of setup.ini by hand.",
   mail_user: "Mailbox login (shared)",
   mail_pass: "Mailbox password",
@@ -2778,15 +2856,20 @@ async function testMail(){
 }
 
 let totpMode = "";   // "" | "enable" | "disable"
+let backupWarn = "";  // gesetzt, wenn der Login per Backup-Code lief
 async function totpLoad(){
   let r;
   try { r = await api("/api/totpstate"); } catch (e) { return; }
   if (r.error) return;
   const st = document.getElementById("totpState");
   const on = !!r.enabled;
-  st.textContent = on ? t("totp_state_on") : t("totp_state_off");
+  st.textContent = on
+    ? t("totp_state_on") + " " + tf("totp_backup_left", {n: r.backup_left})
+    : t("totp_state_off");
   document.getElementById("totpOn").classList.toggle("hidden", on);
   document.getElementById("totpOff").classList.toggle("hidden", !on);
+  const cb = document.getElementById("totpCodesBox");
+  if (cb) cb.classList.add("hidden");
 }
 async function totpStart(){
   const st = document.getElementById("totpStatus");
@@ -2828,6 +2911,12 @@ async function totpGoFn(){
     st.textContent = r.enabled ? t("totp_done") : t("totp_offdone");
     document.getElementById("totpBox").classList.add("hidden");
     await totpLoad();
+    if (r.enabled && (r.backup_codes || []).length){
+      document.getElementById("totpCodes").textContent =
+        (r.backup_codes || []).join("\n");
+      document.getElementById("totpBackupHint").textContent = t("totp_backup_hint");
+      document.getElementById("totpCodesBox").classList.remove("hidden");
+    }
   } finally { b.disabled = false; }
 }
 
@@ -3167,8 +3256,9 @@ function showLogin(errMsg){
   '<input type="text" id="lemail" autocomplete="username">' +
   '<label>' + t("password") + '</label>' +
   '<input type="password" id="lpass" autocomplete="current-password">' +
-  (data.totp ? '<label>' + t("totp_label") + '</label>' +
-   '<input type="text" id="ltotp" inputmode="numeric" autocomplete="one-time-code" maxlength="6">' : '') +
+  (data.totp ? '<label>' + t("totp_login_label") + '</label>' +
+   '<input type="text" id="ltotp" autocomplete="one-time-code" maxlength="12">' +
+   '<div class="hint" style="margin-top:4px">' + t("totp_login_hint") + '</div>' : '') +
   '<button type="submit" id="go">' + t("login_btn") + '</button>' +
   '<div class="hint">' + t("login_hint") + '</form>' +
   '<div class="hint" style="margin-top:14px"><button class="sec" id="pwForgot" style="margin:0">' +
@@ -3187,7 +3277,11 @@ function showLogin(errMsg){
                               password: document.getElementById("lpass").value,
                               totp: (document.getElementById("ltotp") || {}).value || ""})
       });
-      if (res.status === 200) { data.logged = true; init(); }
+      if (res.status === 200) {
+        const j = await res.json();
+        if (j.backup_used) backupWarn = tf("backup_warn", {n: j.backup_left});
+        data.logged = true; init();
+      }
       else if (res.status === 429) { showLogin((await res.json()).error); }
       else { showLogin(t("login_wrong")); }
     } catch (e) { b.disabled = false; }
@@ -3282,8 +3376,10 @@ function stepNav(n){
 function perm(p){ return ((data.state || {}).perms || {})[p] !== false; }
 
 function render(){
+  const bw = backupWarn; backupWarn = "";   // einmalig anzeigen
   const svc =
-  '<div class="card"><h2>1 &#183; ' + t("steps")[0] + '</h2>' +
+  '<div class="card">' + (bw ? '<div class="status warn">' + esc(bw) + '</div>' : '') +
+  '<h2>1 &#183; ' + t("steps")[0] + '</h2>' +
    '<button class="sec" id="scan">' + t("scan_btn") + '</button>' +
    '<div id="scanout" class="status"></div><hr>' +
    '<h3>' + t("pp") + '</h3>' +
@@ -4072,7 +4168,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(401, {"error": "not logged in"})
                 return
             a = self._session_account()
-            self._json(200, {"enabled": bool(a and a.get("totp_secret"))})
+            self._json(200, {"enabled": bool(a and a.get("totp_secret")),
+                             "backup_left": len((a or {}).get("backup_codes") or [])})
         elif self.path == "/api/accounts":
             # Accountverwaltung: Liste (nur mit dem Recht 'accounts')
             if not self._authed():
@@ -4134,12 +4231,14 @@ class Handler(BaseHTTPRequestHandler):
                                           "Try again in %d seconds." % left})
                 return
             payload = self._body()
-            acct = check_login(payload.get("email", ""), payload.get("password", ""),
-                               payload.get("totp", ""))
+            acct, backup_used = check_login(payload.get("email", ""),
+                                            payload.get("password", ""),
+                                            payload.get("totp", ""))
             if acct:
                 fail_reset(ip)
                 tok = create_session(acct["email"])
-                body = json.dumps({"ok": True}).encode("utf-8")
+                body = json.dumps({"ok": True, "backup_used": backup_used,
+                                   "backup_left": len(acct.get("backup_codes") or [])}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
@@ -4348,10 +4447,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not a.get("totp_secret"):
                     self._json(409, {"error": "2FA is not enabled"})
                     return
-                if not totp_ok(a["totp_secret"], code):
+                # Authenticator-Code ODER Backup-Code (wird dabei verbraucht)
+                if not totp_ok(a["totp_secret"], code) and not backup_code_use(a, code):
                     self._json(400, {"error": "code wrong or expired"})
                     return
                 del a["totp_secret"]
+                a.pop("backup_codes", None)
                 account_save(a)
                 LOG("2FA disabled from the setup page (%s)" % a["email"])
                 self._json(200, {"enabled": False})
@@ -4366,11 +4467,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": "code wrong or expired"})
                 return
             a["totp_secret"] = rec[0]
+            codes = backup_codes_generate()
+            a["backup_codes"] = [backup_code_hash(backup_code_norm(c))
+                                for c in codes]
             account_save(a)
             with TOTP_PENDING_LOCK:
                 TOTP_PENDING.pop(tok, None)
             LOG("2FA enabled for the login account (%s)" % a["email"])
-            self._json(200, {"enabled": True})
+            self._json(200, {"enabled": True, "backup_codes": codes})
         elif self.path == "/api/accountself":
             # Selbstverwaltung: eigenes Passwort und/oder eigene E-Mail
             # aendern - verlangt das aktuelle Passwort.

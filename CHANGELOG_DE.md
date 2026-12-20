@@ -122,6 +122,18 @@ und dieses Projekt folgt
   („Account", „Mail"), und die Rechte-Checkboxen der
   Accountverwaltung liegen kompakt in einer Zeile statt im
   bisherigen breiten Drei-Spalten-Raster.
+- 2FA-Backup-Codes: Die Aktivierung der Zwei-Faktor-
+  Authentifizierung erzeugt jetzt 10 einmalige Backup-Codes
+  (Format XXXXX-XXXXX, genau einmal sichtbar, gespeichert nur als
+  SHA-256-Hashes). Ein Backup-Code kann beim Login anstelle des
+  Authenticator-Codes eingegeben werden und deaktiviert auch 2FA
+  (jeweils einmalig nutzbar) - ein verlorenes Telefon sperrt also
+  weder aus noch erfordert es die Konsole. Das Login-Feld nimmt
+  beides an, der 2FA-Status zeigt die übrigen Codes, und ein Login
+  per Backup-Code zeigt eine Warnung mit Anleitung (2FA deaktivieren
+  und auf dem neuen Gerät neu aktivieren liefert neue Codes). Der
+  Konsolen-Fallback (--disable-2fa) und der 2FA-Tag in der
+  Accountliste bleiben unverändert.
 
 ### Behoben
 

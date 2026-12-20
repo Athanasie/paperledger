@@ -111,6 +111,16 @@ and this project adheres to
   ("Account", "Mail"), and the permission checkboxes (account
   management) are laid out compactly in one line instead of the
   previous wide three-column grid.
+- 2FA backup codes: activating two-factor authentication now
+  generates 10 one-time backup codes (format XXXXX-XXXXX, shown
+  exactly once, stored only as SHA-256 hashes). A backup code can
+  be entered in place of the authenticator code at login and also
+  disables 2FA (single use each) - so a lost phone neither locks
+  you out nor requires the console. The login field accepts both,
+  the 2FA state shows the remaining codes, a login via backup code
+  shows a warning with instructions (disable + re-enable 2FA on the
+  new device generates fresh codes). The console fallback
+  (--disable-2fa) and the account list tag stay unchanged.
 
 ### Fixed
 
