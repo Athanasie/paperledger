@@ -113,6 +113,15 @@ und dieses Projekt folgt
   auf das Standardkonto gebucht (EBK_ACCOUNT_ID). Die
   CATEGORY_MAP-Einträge tragen ein optionales „account_id";
   Dry-Run und Ergebnis nennen das verwendete Konto.
+- Einstellungsseite umstrukturiert: Die Unterseiten heißen jetzt
+  „Allgemein" - „Account" - „Mail" - „Updates" (in dieser
+  Reihenfolge), die Buttons liegen in einer Reihe. Die
+  Zwei-Faktor-Authentifizierung (2FA) ist von „Allgemein" in die
+  Unterseite „Account" gewandert (sie gehört zum Login-Account,
+  nicht zum Seiten-Look). Die Navigations-Labels sind kürzer
+  („Account", „Mail"), und die Rechte-Checkboxen der
+  Accountverwaltung liegen kompakt in einer Zeile statt im
+  bisherigen breiten Drei-Spalten-Raster.
 
 ### Behoben
 

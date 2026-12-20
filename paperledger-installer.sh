@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.8m"
+VERSION="0.0.8n"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -3791,8 +3791,11 @@ button{padding:9px 16px;border:0;border-radius:8px;background:var(--acc);
 color:#fff;font:inherit;cursor:pointer;margin-top:10px}
 button.sec{background:var(--tag);color:var(--tx)}
 button.sec.on{border:1px solid var(--acc);color:var(--tx)}
-.setnav{margin-bottom:4px}
+.setnav{margin-bottom:4px;display:flex;gap:8px;flex-wrap:wrap}
 .setnav>div{flex:0 1 auto;min-width:0}
+.setnav button{padding:7px 12px;margin-top:0}
+.permrow{display:flex;flex-wrap:wrap;gap:2px 18px;margin-top:6px}
+.permrow .check{margin-top:0}
 button:disabled{opacity:.5;cursor:default}
 .hint{background:var(--hintbg);border:1px solid var(--hintln);border-left:3px solid var(--acc);
 border-radius:8px;padding:10px 14px;color:var(--dim);font-size:13px;margin-top:8px}
@@ -3852,11 +3855,11 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     <h2 id="setTitle" style="margin:0"></h2>
     <button class="sec" id="setBack"></button>
   </div>
-  <div class="row setnav" style="margin:12px 0">
+  <div class="setnav" style="margin:12px 0">
     <div><button class="sec" id="navGeneral"></button></div>
-    <div><button class="sec" id="navUpdates"></button></div>
-    <div><button class="sec" id="navMail"></button></div>
     <div><button class="sec" id="navAccounts"></button></div>
+    <div><button class="sec" id="navMail"></button></div>
+    <div><button class="sec" id="navUpdates"></button></div>
   </div>
   <div id="pageGeneral">
   <div class="row">
@@ -3866,23 +3869,6 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <select id="selTheme"><option value="system"></option><option value="light"></option><option value="dark"></option></select></div>
     <div><label id="lblWarn"></label>
       <input type="text" id="warnDays" style="max-width:110px"></div>
-  </div>
-  <hr>
-  <h3 id="lbl2fa"></h3>
-  <div class="hint" id="totpState"></div>
-  <div class="row" style="margin-top:10px">
-    <div><button class="sec" id="totpOn"></button></div>
-    <div><button class="sec hidden" id="totpOff"></button></div>
-  </div>
-  <div class="hidden" id="totpBox">
-    <div class="hint" id="totpHint"></div>
-    <div id="totpQr" style="margin:10px 0"></div>
-    <div class="mono" id="totpSecret" style="word-break:break-all"></div>
-    <div class="row" style="margin-top:10px">
-      <div><label id="lblTotpCode"></label><input type="text" id="totpCode" inputmode="numeric" maxlength="6" style="max-width:140px"></div>
-    </div>
-    <button class="sec" id="totpGo"></button>
-    <div class="status" id="totpStatus"></div>
   </div>
   </div>
   <div class="hidden" id="pageUpdates">
@@ -3957,6 +3943,23 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     <div class="hint" id="selfHint"></div>
     <button class="sec" id="selfSave"></button>
     <div class="status" id="selfStatus"></div>
+    <hr>
+    <h3 id="lbl2fa"></h3>
+    <div class="hint" id="totpState"></div>
+    <div class="row" style="margin-top:10px">
+      <div><button class="sec" id="totpOn"></button></div>
+      <div><button class="sec hidden" id="totpOff"></button></div>
+    </div>
+    <div class="hidden" id="totpBox">
+      <div class="hint" id="totpHint"></div>
+      <div id="totpQr" style="margin:10px 0"></div>
+      <div class="mono" id="totpSecret" style="word-break:break-all"></div>
+      <div class="row" style="margin-top:10px">
+        <div><label id="lblTotpCode"></label><input type="text" id="totpCode" inputmode="numeric" maxlength="6" style="max-width:140px"></div>
+      </div>
+      <button class="sec" id="totpGo"></button>
+      <div class="status" id="totpStatus"></div>
+    </div>
     <div id="acctAdmin">
       <hr>
       <h3 id="lblAcctList"></h3>
@@ -3968,7 +3971,7 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
         <div><label id="lblAcctNewPw2"></label><input type="password" id="newPass" autocomplete="new-password"></div>
       </div>
       <div class="hint" id="permHint"></div>
-      <div class="row" id="permBoxes"></div>
+      <div class="permrow" id="permBoxes"></div>
       <button class="sec" id="acctCreate"></button>
       <div class="status" id="acctStatus"></div>
     </div>
@@ -4134,7 +4137,7 @@ de: {
   log_none: "Noch keine Eintr\u00e4ge - der Dienst hat bisher keine Vorg\u00e4nge protokolliert.",
   log_dry: "Achtung: Der Dienst l\u00e4uft im Dry-Run - es werden keine Buchungen erzeugt.",
   log_cols: ["Zeit", "Vorgang"],
-  mail_section: "Mail-Konto",
+  mail_section: "Mail",
   set_back: "Schlie\u00dfen",
   nav_general: "Allgemein",
   nav_updates: "Updates",
@@ -4181,7 +4184,7 @@ de: {
   pw_reset_sent: "Wenn die Adresse bekannt ist und ein Mail-Konto eingerichtet wurde, hast du gerade einen Reset-Link erhalten (30 Minuten g\u00fcltig).",
   pw_reset_hint: "Hinweis ohne Mail-Konto: in der Container-Konsole 'pct exec <CTID> -- python3 /opt/paperledger/setup_server.py --reset-login' ausf\u00fchren - die Einrichtungsseite bietet danach wieder die Kontoerstellung an.",
   pw_back: "Zur\u00fcck zur Anmeldung",
-  nav_accounts: "Konto",
+  nav_accounts: "Account",
   acct_self: "Eigener Account",
   acct_email: "E-Mail-Adresse (Login)",
   acct_oldpw: "Aktuelles Passwort",
@@ -4202,7 +4205,7 @@ de: {
   acct_you: "(du)",
   perm_hint: "Rechte des Accounts:",
   perm_services: "Dienste",
-  perm_mail: "Mail-Konto",
+  perm_mail: "Mail",
   perm_updates: "Updates",
   perm_accounts: "Accounts",
   perm_log: "Protokoll",
@@ -4341,7 +4344,7 @@ en: {
   log_none: "No entries yet - the service has not logged any activity so far.",
   log_dry: "Note: the service runs in dry-run mode - no bookings are created.",
   log_cols: ["Time", "Event"],
-  mail_section: "Mail account",
+  mail_section: "Mail",
   set_back: "Close",
   nav_general: "General",
   nav_updates: "Updates",
@@ -4409,7 +4412,7 @@ en: {
   acct_you: "(you)",
   perm_hint: "Permissions of the account:",
   perm_services: "Services",
-  perm_mail: "Mail account",
+  perm_mail: "Mail",
   perm_updates: "Updates",
   perm_accounts: "Accounts",
   perm_log: "Log",
@@ -4670,7 +4673,7 @@ async function loadAccountList(){
     html += '<div class="hint" style="margin-top:8px"><b>' + esc(a.email) + "</b> " +
       (a.totp ? '<span class="tag">' + t("acct_2fa") + "</span> " : "") +
       (a.self ? '<span class="tag">' + t("acct_you") + "</span>" : "") +
-      '<div class="row" style="margin-top:6px">' + permBoxesHtml(pre, a.perms) + "</div>";
+      '<div class="permrow" style="margin-top:6px">' + permBoxesHtml(pre, a.perms) + "</div>";
     if (!a.self){
       html += '<div style="margin-top:6px"><button class="sec" style="margin:0" onclick="acctSavePerms(\'' +
         esc(a.email) + '\')">' + t("acct_save") + "</button> " +
@@ -4763,9 +4766,9 @@ function showSetPage(p){
   document.getElementById("navUpdates").classList.toggle("on", p === "updates");
   document.getElementById("navMail").classList.toggle("on", p === "mail");
   document.getElementById("navAccounts").classList.toggle("on", p === "accounts");
-  if (p === "general") totpLoad();
   if (p === "mail" && data.logged) loadMail(false);
   if (p === "accounts"){
+    totpLoad();
     document.getElementById("selfEmail").value = (data.state || {}).email || "";
     document.getElementById("permBoxes").innerHTML = permBoxesHtml("pb_", {});
     loadAccountList();
@@ -6344,7 +6347,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.8m' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.8n' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

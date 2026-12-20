@@ -103,6 +103,14 @@ and this project adheres to
   are booked to the default account (EBK_ACCOUNT_ID). The
   CATEGORY_MAP entries carry an optional "account_id"; dry-run
   and result messages include the account used.
+- Settings page, restructured: the sub-pages are now "General" -
+  "Account" - "Mail" - "Updates" (in this order) with the buttons
+  in one row. Two-factor authentication (2FA) moved from "General"
+  to the "Account" sub-page (it belongs to the login account, not
+  to the page appearance). The navigation labels are shorter
+  ("Account", "Mail"), and the permission checkboxes (account
+  management) are laid out compactly in one line instead of the
+  previous wide three-column grid.
 
 ### Fixed
 
