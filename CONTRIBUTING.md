@@ -6,7 +6,8 @@ project is structured and what a good contribution looks like.
 ## Project context
 
 - **Status:** Beta. The core flow works (Proxmox LXC install, setup page,
-  Paperless-ngx webhook to ezBookkeeping, update channels), but bugs are
+  Paperless-ngx webhook and mail import into ezBookkeeping and/or
+  SparkyBudget, update channels), but bugs are
   expected - see the changelog and the beta notice in the README.
 - **Origin:** the existing code and documentation were written entirely by
   Mistral Vibe (an AI coding agent by Mistral AI) at the direction of the
