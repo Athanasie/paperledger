@@ -1,0 +1,68 @@
+name: Bug report
+description: Something does not work as expected
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. Please fill in the fields
+        below - versions matter a lot here.
+
+        **Important:** redact all secrets before pasting logs. Never paste API
+        tokens, webhook tokens or passwords.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: A clear description of the problem.
+      placeholder: The bridge booked the wrong amount for invoice ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Install with ...
+        2. Upload invoice ...
+        3. See error ...
+    validations:
+      required: true
+  - type: input
+    id: paperledger-version
+    attributes:
+      label: PaperLedger version
+      description: Shown on the setup page under options, or `cat /opt/paperledger/VERSION` in the container.
+      placeholder: "0.0.7 (main) / 0.0.7f (nightly)"
+    validations:
+      required: true
+  - type: input
+    id: update-channel
+    attributes:
+      label: Update channel
+      placeholder: main / nightly
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Proxmox VE version, Paperless-ngx version, ezBookkeeping version, browser (for setup page issues).
+      placeholder: |
+        Proxmox VE: 
+        Paperless-ngx: 
+        ezBookkeeping: 
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log output
+      description: Container console output, `journalctl -u paperledger` (in the container) or the setup page activity log. Redact secrets!
+      render: shell

@@ -10,6 +10,13 @@ and this project adheres to
 
 ### Added
 
+- Community files: `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1),
+  `CONTRIBUTING.md` (branch model, code rules, PR checklist),
+  `SECURITY.md` (supported versions, private vulnerability reporting,
+  trust model) and issue templates (bug report and feature request forms,
+  GitHub Discussions link). GitHub's community standards checklist is
+  now complete.
+
 - Setup page: updates can now be started directly from the page. "Check
   for updates" shows a "Perform update" button when a newer version
   exists; a dialog shows the changelog of the new sections and - on the

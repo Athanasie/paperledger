@@ -1,0 +1,30 @@
+name: Feature request
+description: Suggest an idea for PaperLedger
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the suggestion! Keep the project scope in mind: PaperLedger
+        is a self-hosted, LAN-only bridge between Paperless-ngx and
+        ezBookkeeping - no cloud services, no AI in the shipped code.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Describe the situation that is painful or impossible today.
+      placeholder: When I upload invoices from ..., I always have to ...
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: What would the solution look like?
+      description: A rough description is enough - details can be discussed later.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you have considered
+      description: Other workarounds, other tools, or a "do nothing" option.

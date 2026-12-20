@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Questions & discussions
+    url: https://github.com/Athanasie/paperledger/discussions
+    about: Ask questions and discuss the project here before opening an issue.
+  - name: Security vulnerabilities
+    url: https://github.com/Athanasie/paperledger/security
+    about: Please do not report security problems in public issues - use the Security page.
