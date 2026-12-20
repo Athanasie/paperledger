@@ -16,6 +16,9 @@ Failed attempts are rate limited (5 tries, then 15 minutes lockout).
 
 Endpoints (JSON, session cookie unless noted):
   GET  /api/authmode       public: does an account exist?
+  GET  /api/updatestatus   public by design: update progress (the setup
+                           server restarts during an update, which drops
+                           all sessions; the update journal has no secrets)
   POST /api/firstuser      first run only: create the account
   POST /api/login          e-mail + password -> session cookie
   POST /api/logout         invalidate the session
@@ -469,11 +472,11 @@ def do_updatecheck():
     except OSError:
         pass
 
-    def fetch(branch):
+    def fetch(branch, fname="VERSION"):
         # Via GitHub-Contents-API: der raw-Host wird von manchen
         # DNS-Filtern gedrosselt oder geblockt.
         url = ("https://api.github.com/repos/Athanasie/paperledger/"
-               "contents/VERSION?ref=%s" % branch)
+               "contents/%s?ref=%s" % (fname, branch))
         req = urllib.request.Request(url)
         req.add_header("Accept", "application/vnd.github.raw")
         if tok:
@@ -523,8 +526,98 @@ def do_updatecheck():
         out["update_available"] = kr > ki
     else:
         out["update_available"] = out["remote"] not in ("", out["installed"])
+    # Changelog-Auszug: alle Abschnitte NEUER als die installierte Version
+    # (bis zum Abschnitt-Header der installierten Basisversion). Nur bei
+    # verfuegbarem Update - der Check bleibt sonst schlank.
+    out["changelog"] = ""
+    if out["update_available"]:
+        try:
+            cl = fetch(out["remote_channel"], "CHANGELOG.md").splitlines()
+            base = out["installed"].rstrip("abcdefghijklmnopqrstuvwxyz")
+            cut = None
+            for i, ln in enumerate(cl):
+                if ln.startswith("## [") and ln.find("]") > 4:
+                    if ln[4:ln.index("]")].strip() == base:
+                        cut = i
+                        break
+            excerpt = cl[:cut] if cut is not None else cl[:150]
+            out["changelog"] = "\n".join(excerpt).strip()
+        except Exception:
+            out["changelog"] = ""
     out["ok"] = True
     return out
+
+
+UPDATE_UNIT = "paperledger-update"
+UPDATE_CMD = "/usr/local/bin/update"
+
+
+def do_updatestart(nightly_confirmed):
+    """
+    Starts the update command as a TRANSIENT systemd unit (paperledger-update)
+    via systemd-run. It must NOT run as a child process of the setup server:
+    the update restarts the setup service, and systemd kills every remaining
+    process in the stopped unit's cgroup - a child would die halfway through
+    the run. The transient unit is independent; its journal output is polled
+    by /api/updatestatus. On the nightly channel an explicit confirmation
+    (checkbox on the page) is required.
+    """
+    if not os.path.exists(UPDATE_CMD):
+        return {"ok": False,
+                "error": "update command not found (%s)" % UPDATE_CMD}
+    try:
+        act = subprocess.run(["systemctl", "is-active", UPDATE_UNIT],
+                             capture_output=True, text=True, timeout=10)
+        if (act.stdout or "").strip() == "active":
+            return {"ok": False, "error": "an update is already running"}
+    except Exception as e:
+        return {"ok": False, "error": "systemctl not usable: %s" % e}
+    channel = env_read("UPDATE_CHANNEL") or "main"
+    if channel == "nightly" and not nightly_confirmed:
+        return {"ok": False,
+                "error": "nightly channel selected - confirmation required"}
+    # Reste einer frueheren transienten Unit aufraeumen (sollte nach --collect
+    # nicht noetig sein, schadet aber auch nicht)
+    subprocess.run(["systemctl", "stop", UPDATE_UNIT], capture_output=True)
+    try:
+        r = subprocess.run(
+            ["systemd-run", "--collect", "--unit=%s" % UPDATE_UNIT,
+             "--description=paperledger update", UPDATE_CMD],
+            capture_output=True, text=True, timeout=30)
+    except FileNotFoundError:
+        return {"ok": False,
+                "error": "systemd-run not found - start the update in the"
+                         " container console instead"}
+    if r.returncode != 0:
+        return {"ok": False,
+                 "error": "could not start the update: %s" % (r.stderr or "").strip()}
+    LOG("Update started from the setup page (channel: %s)" % channel)
+    return {"ok": True}
+
+
+def do_updatestatus():
+    """
+    Read-only status of a running or finished update run: is the transient
+    unit active, the last journal lines and the currently installed
+    version. Public endpoint (see do_GET).
+    """
+    running = False
+    try:
+        act = subprocess.run(["systemctl", "is-active", UPDATE_UNIT],
+                             capture_output=True, text=True, timeout=10)
+        running = (act.stdout or "").strip() == "active"
+    except Exception:
+        pass
+    lines = []
+    try:
+        j = subprocess.run(
+            ["journalctl", "-u", UPDATE_UNIT, "-n", "120", "--no-pager", "-o", "cat"],
+            capture_output=True, text=True, timeout=10)
+        lines = [ln for ln in (j.stdout or "").replace("\r", "").splitlines()]
+    except Exception:
+        pass
+    return {"ok": True, "running": running, "lines": lines,
+            "version": app_version()}
 
 
 def env_write(cfg):
@@ -1094,6 +1187,8 @@ table.log td.lvl-warn{color:var(--warn)}
 .modal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;z-index:50}
 .modal.hidden{display:none}
 .modal .mcard{background:var(--card);border:1px solid var(--line);border-radius:10px;max-width:520px;padding:20px;margin:16px}
+.chgtitle{margin-top:12px;font-weight:600;color:var(--tx);font-size:14px}
+.chg{max-height:12em;overflow:auto;white-space:pre-wrap;background:var(--hintbg);border:1px solid var(--hintln);border-radius:6px;padding:8px 10px;margin:6px 0 10px 0;font:12px/1.5 var(--mono);color:var(--tx)}
 .badge{display:inline-block;background:var(--tag);border-radius:6px;padding:1px 6px;font-size:11px}
 ol.wf{margin:8px 0 0;padding-left:22px}
 ol.wf li{margin-bottom:8px}
@@ -1125,7 +1220,8 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     <div><label id="lblVer"></label>
       <span id="verOut" class="mono"></span></div>
     <div><button class="sec" id="verBtn"></button>
-      <button class="sec hidden" id="mainBtn"></button></div>
+      <button class="sec hidden" id="mainBtn"></button>
+      <button class="sec hidden" id="updRunBtn"></button></div>
   </div>
   <div class="hint" id="verRes"></div>
   <div class="modal hidden" id="dgModal">
@@ -1135,6 +1231,18 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <div class="check"><input type="checkbox" id="dgChk"><label style="margin:0" for="dgChk" id="dgChkLbl"></label></div>
       <button class="sec" id="dgCancel"></button>
       <button class="sec" id="dgGo" disabled></button>
+    </div>
+  </div>
+  <div class="modal hidden" id="updModal">
+    <div class="mcard">
+      <h2 id="updTitle"></h2>
+      <div class="hint" id="updText"></div>
+      <div class="chgtitle" id="updChgTitle"></div>
+      <pre class="chg" id="updChg"></pre>
+      <div class="check hidden" id="updNightWrap"><input type="checkbox" id="updChk"><label style="margin:0" for="updChk" id="updChkLbl"></label></div>
+      <pre class="chg hidden" id="updOut"></pre>
+      <button class="sec" id="updClose"></button>
+      <button class="sec" id="updGo" disabled></button>
     </div>
   </div>
 </div>
@@ -1163,14 +1271,28 @@ de: {
   ver_check: "Nach Updates suchen",
   ver_checking: "Pr\u00fcfe GitHub ...",
   ver_current: "Kein Update verf\u00fcgbar: {i} ist aktuell (Kanal {c}).",
-  ver_available: "Neue Version verf\u00fcgbar: {i} -> {r}. 'update' in der Container-Konsole ausf\u00fchren.",
+  ver_available: "Neue Version verf\u00fcgbar: {i} -> {r}. Mit 'Update durchf\u00fchren' direkt hier installieren (oder 'update' in der Container-Konsole).",
   main_btn: "Zur letzten Main-Version wechseln",
   dg_title: "Zur letzten stabilen Version wechseln?",
-  dg_text: "Der Update-Kanal wird auf Main gestellt und der n\u00e4chste 'update'-Lauf im Container installiert die letzte stabile Version - auch wenn sie \u00e4lter ist als die installierte Nightly (Downgrade). Funktionen j\u00fcngerer Nightly-Versionen k\u00f6nnen danach fehlen oder sich anders verhalten. Es wird automatisch ein Backup angelegt und bei einem Fehler zur\u00fcckgerollt; Buchungen in ezBookkeeping werden nicht ver\u00e4ndert. Der Wechsel wird nicht automatisch ausgef\u00fchrt: Starte danach das Update manuell in der Container-Konsole ('update' bzw. pct exec <Container-ID> -- update).",
+  dg_text: "Der Update-Kanal wird auf Main gestellt und der n\u00e4chste 'update'-Lauf im Container installiert die letzte stabile Version - auch wenn sie \u00e4lter ist als die installierte Nightly (Downgrade). Funktionen j\u00fcngerer Nightly-Versionen k\u00f6nnen danach fehlen oder sich anders verhalten. Es wird automatisch ein Backup angelegt und bei einem Fehler zur\u00fcckgerollt; Buchungen in ezBookkeeping werden nicht ver\u00e4ndert. Der Wechsel wird nicht automatisch ausgef\u00fchrt: Starte danach das Update \u00fcber 'Update durchf\u00fchren' auf dieser Seite (oder 'update' in der Container-Konsole).",
   dg_chk: "Ich m\u00f6chte bewusst zur stabilen Version zur\u00fcckkehren (Downgrade durchf\u00fchren)",
   dg_cancel: "Abbrechen",
   dg_go: "Wechsel vorbereiten",
-  dg_done: "Kanal auf Main gestellt, Downgrade einmalig freigegeben. Jetzt 'update' in der Container-Konsole ausf\u00fchren - es installiert die letzte stabile Version.",
+  dg_done: "Kanal auf Main gestellt, Downgrade einmalig freigegeben. Jetzt 'Update durchf\u00fchren' auf dieser Seite bet\u00e4tigen (oder 'update' in der Container-Konsole) - es installiert die letzte stabile Version.",
+  upd_run: "Update durchf\u00fchren",
+  upd_title: "Update durchf\u00fchren",
+  upd_text: "Installiert Version {r} (Kanal: {c}). Ablauf: Dateien laden, Syntax pr\u00fcfen, Backup anlegen, Dienste neu starten, Health-Check - bei einem Fehler wird automatisch zur\u00fcckgerollt. W\u00e4hrend des Neustarts verliert diese Seite kurz die Verbindung, das Update l\u00e4uft im Container weiter.",
+  upd_chg: "Changelog (neue Abschnitte):",
+  upd_nochg: "(Changelog nicht erreichbar)",
+  upd_night: "Ich verstehe: Nightly-Builds sind weniger getestet. Ich pr\u00fcfe danach meine Buchungen (Tag 'Paperless').",
+  upd_start: "Update starten",
+  upd_close: "Schlie\u00dfen",
+  upd_started: "Update gestartet - Protokoll:",
+  upd_reconn: "(Setup-Server startet neu - warte auf Verbindung ...)",
+  upd_done: "Update abgeschlossen: Version {v}. Die Seite l\u00e4dt neu - ggf. danach erneut anmelden.",
+  upd_uptodate: "Keine \u00c4nderung n\u00f6tig: bereits aktuell ({v}).",
+  upd_fail: "Update nicht erfolgreich (siehe Protokoll). Installierte Version: {v}.",
+  upd_timeout: "Das Update dauert ungew\u00f6hnlich lange - bitte sp\u00e4ter erneut pr\u00fcfen oder die Container-Konsole kontrollieren.",
   login_title: "Anmelden",
   email: "E-Mail-Adresse",
   password: "Passwort",
@@ -1278,14 +1400,28 @@ en: {
   ver_check: "Check for updates",
   ver_checking: "Checking GitHub ...",
   ver_current: "No update available: {i} is up to date (channel {c}).",
-  ver_available: "New version available: {i} -> {r}. Run 'update' in the container console.",
+  ver_available: "New version available: {i} -> {r}. Install it directly here with 'Perform update' (or run 'update' in the container console).",
   main_btn: "Switch to the latest Main release",
   dg_title: "Switch to the latest stable release?",
-  dg_text: "The update channel is set to Main and the next 'update' run in the container installs the latest stable release - even if it is older than the installed nightly build (downgrade). Features of newer nightly builds may be missing or behave differently afterwards. A backup is created automatically and rolled back on failure; bookings in ezBookkeeping are not changed. The switch is not performed automatically: run the update manually in the container console afterwards ('update' or pct exec <container-id> -- update).",
+  dg_text: "The update channel is set to Main and the next 'update' run in the container installs the latest stable release - even if it is older than the installed nightly build (downgrade). Features of newer nightly builds may be missing or behave differently afterwards. A backup is created automatically and rolled back on failure; bookings in ezBookkeeping are not changed. The switch is not performed automatically: run the update via 'Perform update' on this page afterwards (or 'update' in the container console).",
   dg_chk: "I knowingly want to return to the stable release (perform the downgrade)",
   dg_cancel: "Cancel",
   dg_go: "Prepare switch",
-  dg_done: "Channel set to Main, downgrade allowed once. Now run 'update' in the container console - it installs the latest stable release.",
+  dg_done: "Channel set to Main, downgrade allowed once. Now click 'Perform update' on this page (or run 'update' in the container console) - it installs the latest stable release.",
+  upd_run: "Perform update",
+  upd_title: "Perform update",
+  upd_text: "Installs version {r} (channel: {c}). Procedure: download the files, syntax check, create a backup, restart the services, health check - on failure it rolls back automatically. This page briefly loses the connection during the restart; the update keeps running in the container.",
+  upd_chg: "Changelog (new sections):",
+  upd_nochg: "(Changelog unavailable)",
+  upd_night: "I understand: nightly builds are less tested. I will review my bookings afterwards (tag 'Paperless').",
+  upd_start: "Start update",
+  upd_close: "Close",
+  upd_started: "Update started - log:",
+  upd_reconn: "(Setup server is restarting - waiting for connection ...)",
+  upd_done: "Update complete: version {v}. The page reloads - you may have to log in again afterwards.",
+  upd_uptodate: "Nothing to do: already up to date ({v}).",
+  upd_fail: "Update did not succeed (see log). Installed version: {v}.",
+  upd_timeout: "The update is taking unusually long - check again later or look at the container console.",
   login_title: "Log in",
   email: "E-mail address",
   password: "Password",
@@ -1427,6 +1563,12 @@ function applyI18n(){
   document.getElementById("dgChkLbl").textContent = t("dg_chk");
   document.getElementById("dgCancel").textContent = t("dg_cancel");
   document.getElementById("dgGo").textContent = t("dg_go");
+  document.getElementById("updRunBtn").textContent = t("upd_run");
+  document.getElementById("updTitle").textContent = t("upd_title");
+  document.getElementById("updChgTitle").textContent = t("upd_chg");
+  document.getElementById("updChkLbl").textContent = t("upd_night");
+  document.getElementById("updClose").textContent = t("upd_close");
+  document.getElementById("updGo").textContent = t("upd_start");
 }
 
 document.getElementById("settingsBtn").onclick = () => {
@@ -1465,6 +1607,8 @@ document.getElementById("verBtn").onclick = async function(){
       : tf("ver_current", {i: r.installed, c: r.channel});
     if (r.note) msg += " " + r.note;
     res.textContent = msg;
+    data.upd = r.update_available ? r : null;
+    document.getElementById("updRunBtn").classList.toggle("hidden", !r.update_available);
   } catch (e) { res.textContent = String(e); }
   finally { btn.disabled = false; }
 };
@@ -1495,6 +1639,83 @@ document.getElementById("dgGo").onclick = async function(){
     } else { res.textContent = r.error || ""; }
   } catch (e) { document.getElementById("verRes").textContent = String(e); }
 };
+
+// ---- Update direkt aus der Seite (transiente Unit, Fortschritt via Journal) ----
+let updTimer = null;
+document.getElementById("updRunBtn").onclick = function(){
+  const r = data.upd;
+  if (!r) return;
+  const night = r.channel === "nightly";
+  document.getElementById("updText").textContent =
+    tf("upd_text", {r: r.remote, c: r.remote_channel || r.channel});
+  document.getElementById("updChg").textContent = r.changelog || t("upd_nochg");
+  document.getElementById("updNightWrap").classList.toggle("hidden", !night);
+  const chk = document.getElementById("updChk");
+  chk.checked = false;
+  const go = document.getElementById("updGo");
+  go.classList.remove("hidden");
+  go.disabled = night;
+  const out = document.getElementById("updOut");
+  out.textContent = "";
+  out.classList.add("hidden");
+  document.getElementById("updModal").classList.remove("hidden");
+};
+document.getElementById("updChk").onchange = function(){
+  document.getElementById("updGo").disabled = !this.checked;
+};
+document.getElementById("updClose").onclick = function(){
+  if (updTimer){ clearTimeout(updTimer); updTimer = null; }
+  document.getElementById("updModal").classList.add("hidden");
+};
+document.getElementById("updGo").onclick = async function(){
+  const go = this, out = document.getElementById("updOut");
+  go.disabled = true;
+  out.classList.remove("hidden");
+  out.textContent = t("upd_started") + "\n";
+  try {
+    const r = await api("/api/updatestart",
+      {nightly: document.getElementById("updChk").checked});
+    if (!r.ok){ out.textContent += (r.error || "failed") + "\n"; go.disabled = false; return; }
+  } catch (e) { out.textContent += String(e) + "\n"; go.disabled = false; return; }
+  go.classList.add("hidden");
+  updPoll(0, "");
+};
+function updPoll(n, seen){
+  // alle 2s: Journal der transienten Unit lesen; waehrend des
+  // Setup-Server-Neustarts schlaegt der Abruf kurz fehl -> weiter warten
+  updTimer = setTimeout(async () => {
+    let r = null;
+    const out = document.getElementById("updOut");
+    try { r = await api("/api/updatestatus", null); }
+    catch (e) {
+      out.textContent = t("upd_reconn") + "\n" + seen;
+      if (n >= 300){ updFinish("timeout", ""); return; }
+      updPoll(n + 1, seen);
+      return;
+    }
+    const joined = (r.lines || []).join("\n");
+    if (joined){ seen = joined; out.textContent = t("upd_started") + "\n" + joined; }
+    if (/Update complete:/.test(joined)) { updFinish("done", r.version); return; }
+    if (/Already up to date/.test(joined)) { updFinish("uptodate", r.version); return; }
+    if (/^ERROR/m.test(joined) || /rolled back/.test(joined) || /Aborted/.test(joined)) {
+      updFinish("fail", r.version); return;
+    }
+    if (!r.running && !joined && n >= 30) { updFinish("fail", r.version); return; }
+    if (n >= 300) { updFinish("timeout", r.version); return; }
+    updPoll(n + 1, seen);
+  }, 2000);
+}
+function updFinish(kind, ver){
+  updTimer = null;
+  const out = document.getElementById("updOut");
+  let msg = "";
+  if (kind === "done") msg = tf("upd_done", {v: ver || "?"});
+  else if (kind === "uptodate") msg = tf("upd_uptodate", {v: ver || "?"});
+  else if (kind === "fail") msg = tf("upd_fail", {v: ver || "?"});
+  else msg = t("upd_timeout");
+  out.textContent += "\n" + msg;
+  if (kind === "done" || kind === "uptodate") setTimeout(() => location.reload(), 2500);
+}
 
 function showLogin(errMsg){
   app.innerHTML =
@@ -2147,6 +2368,12 @@ class Handler(BaseHTTPRequestHandler):
             # public: tells the page whether to show the first-run account
             # creation or the login form
             self._json(200, {"account": load_auth() is not None})
+        elif self.path == "/api/updatestatus":
+            # public BY DESIGN: during an update the setup server restarts,
+            # which discards every login session - the page must still be
+            # able to follow the update run. The journal of the transient
+            # update unit contains no secrets (file names, versions, timing).
+            self._json(200, do_updatestatus())
         elif self.path == "/api/state":
             if not self._authed():
                 self._json(401, {"error": "not logged in"})
@@ -2287,6 +2514,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(500, {"error": "could not write the .env"})
         elif self.path == "/api/updatecheck":
             self._json(200, do_updatecheck())
+        elif self.path == "/api/updatestart":
+            # Update als transiente Unit starten (siehe do_updatestart)
+            self._json(200, do_updatestart(bool(payload.get("nightly"))))
         elif self.path == "/api/switchmain":
             # Kanal auf Main stellen und EINMALIG ein Downgrade freigeben;
             # der update-Befehl entfernt die Freigabe nach dem Lauf selbst.

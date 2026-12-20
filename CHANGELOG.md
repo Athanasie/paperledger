@@ -8,6 +8,20 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- Setup page: updates can now be started directly from the page. "Check
+  for updates" shows a "Perform update" button when a newer version
+  exists; a dialog shows the changelog of the new sections and - on the
+  nightly channel - requires a mandatory confirmation checkbox. The
+  update runs as a transient systemd unit (paperledger-update, started
+  via systemd-run) so it survives the service restarts it performs;
+  the page follows its journal output and reloads when done (a new
+  login may be required, because the restart discards sessions).
+  /api/updatestatus is public by design for that reason and returns
+  only update log lines, running state and the installed version.
+  The console command `update` keeps working as an alternative.
+
 ### Changed
 
 - Setup page: the per-correspondent category dropdowns now show the top 5
