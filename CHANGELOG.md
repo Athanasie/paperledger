@@ -92,6 +92,24 @@ and this project adheres to
   the old single-account format is migrated with all permissions.
   --reset-login removes all accounts; --disable-2fa picks the
   account via SETUP_EMAIL (or the single account with 2FA).
+- Bookings: the booking time is now taken from the invoice (a
+  time on the date line, ISO timestamps) - previously every
+  booking landed at 00:00. Documents without a time fall back to
+  the Paperless ingestion timestamp (created/added, converted to
+  the configured timezone); dry-run and results include the time.
+- Bookings: account per correspondent. The correspondent table
+  on the setup page has a third column for an ezBookkeeping
+  account per correspondent; correspondents without a selection
+  are booked to the default account (EBK_ACCOUNT_ID). The
+  CATEGORY_MAP entries carry an optional "account_id"; dry-run
+  and result messages include the account used.
+
+### Fixed
+
+- Webhook handler: invalid JSON in the payload is now answered
+  with 400 AND logged as a warning (including the client IP) -
+  previously the request failed silently, which made webhook
+  debugging impossible.
 
 ## [0.0.8] - 2026-12-20
 

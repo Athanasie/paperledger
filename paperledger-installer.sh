@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.0.8k"
+VERSION="0.0.8m"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -1034,7 +1034,7 @@ import re
 import sqlite3
 import sys
 import threading
-from datetime import datetime, date
+from datetime import datetime, date, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib import request as urlreq
 from urllib.error import HTTPError, URLError
@@ -1116,17 +1116,27 @@ class Config:
             if isinstance(matches, str):
                 matches = [matches]
             matches = [str(m).strip().lower() for m in matches if str(m).strip()]
+            account_id = str(entry.get("account_id", "") or "").strip()
             if category and matches:
-                rules.append({"category": category, "match": matches})
+                rules.append({"category": category, "match": matches,
+                              "account_id": account_id})
         return rules
 
-    def match_category(self, haystack: str) -> str:
-        """Liefert den Kategorienamen fuer einen Absender-/Titeltext oder ''."""
+    def match_rule(self, haystack: str) -> dict:
+        """Liefert die erste passende Regel oder {} (leeres dict)."""
         haystack = (haystack or "").lower()
         for rule in self.category_map:
             if any(m in haystack for m in rule["match"]):
-                return rule["category"]
-        return ""
+                return rule
+        return {}
+
+    def match_category(self, haystack: str) -> str:
+        """Liefert den Kategorienamen fuer einen Absender-/Titeltext oder ''."""
+        return self.match_rule(haystack).get("category", "")
+
+    def match_account_id(self, haystack: str) -> str:
+        """Konto je Absender aus der Regel oder '' (-> EBK_ACCOUNT_ID)."""
+        return self.match_rule(haystack).get("account_id", "")
 
 
 # ---------------------------------------------------------------------------
@@ -1298,7 +1308,13 @@ AMOUNT_KEYWORDS = [
 
 CURRENCY_RE = re.compile(r"(€|\$|£|EUR|USD|GBP|CHF|Euro)", re.IGNORECASE)
 DATE_DE_RE = re.compile(r"\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b")
-DATE_ISO_RE = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b")
+# kein \b am Ende: ISO-Zeitstempel haengen ein 'T' an den Tag an
+DATE_ISO_RE = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)")
+# Uhrzeit 14:32 / 14:32:05; '+' und ':' davor schliessen Zeitzone und
+# Minuten-Reste aus ('+01:00' ist keine Uhrzeit)
+TIME_RE = re.compile(r"(?<![0-9:+])([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?!\d)")
+# Uhrzeit direkt in einem ISO-Zeitstempel (...T20:45:12)
+ISO_TIME_RE = re.compile(r"\d{4}-\d{1,2}-\d{1,2}T([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?")
 # Deutsche Formate (1.234,56 / 89,00), englische Formate (1,234.56 / 89.00)
 AMOUNT_RE = re.compile(
     r"\d{1,3}(?:\.\d{3})+,\d{2}"
@@ -1367,14 +1383,45 @@ def extract_amount_cents(text: str, strict: bool = True):
 
 def extract_invoice_date(text: str):
     """Ermittelt das Rechnungsdatum; Rueckgabe datetime.date oder None."""
+    return extract_invoice_datetime(text)[0]
+
+
+def extract_invoice_datetime(text: str):
+    """Rechnungsdatum und -uhrzeit aus dem OCR-Text. Die Uhrzeit wird
+    bevorzugt aus der Zeile gelesen, in der das Datum steht; Rueckgabe
+    (date|None, time|None)."""
     lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
     for keyword in ("rechnungsdatum", "datum", "date"):
         for line in lines:
             if keyword in line.lower():
                 found = _first_date_in_text(line)
                 if found:
-                    return found
-    return _first_date_in_text(text or "")
+                    return found, _first_time_in_text(line)
+    found = _first_date_in_text(text or "")
+    if found:
+        return found, _first_time_in_text(text or "")
+    return None, None
+
+
+def _first_time_in_text(text: str):
+    match = ISO_TIME_RE.search(text) or TIME_RE.search(text)
+    if not match:
+        return None
+    hour, minute = int(match.group(1)), int(match.group(2))
+    second = int(match.group(3) or 0)
+    try:
+        return time(hour, minute, second)
+    except ValueError:
+        return None
+
+
+def _paperless_datetime(raw):
+    """Voll-Zeitstempel aus der Paperless-API (ISO 8601, ggf. mit
+    Millisekunden und Offset) als datetime oder None."""
+    try:
+        return datetime.fromisoformat(str(raw or "").strip())
+    except ValueError:
+        return None
 
 
 def _first_date_in_text(text: str):
@@ -1469,26 +1516,40 @@ def process_document(cfg: Config, state: State, ebk: EzBookkeeping,
             "Kein Rechnungsbetrag im OCR-Text von Dokument %d gefunden "
             "(AMOUNT_STRICT=%s). Nicht gebucht." % (doc_id, cfg.strict_amount))
 
-    invoice_date = extract_invoice_date(content)
-    fallback_date = None
+    invoice_date, invoice_time = extract_invoice_datetime(content)
+    fallback_date, fallback_time = None, None
     for field in ("created", "added"):
         raw = doc.get(field)
         if raw:
+            ts = _paperless_datetime(raw)
+            if ts:
+                local = ts.astimezone(ZoneInfo(cfg.ebk_timezone))
+                fallback_date = local.date()
+                fallback_time = local.timetz().replace(tzinfo=None)
+                break
+            # aeltere Formate: nur ein Datum
             found = _first_date_in_text(str(raw))
             if found:
                 fallback_date = found
                 break
     use_date = invoice_date or fallback_date
+    # Uhrzeit: Dokumenttext vor Paperless-Erfassungszeit, sonst 00:00
+    use_time = invoice_time or fallback_time
     if use_date is None:
         raise ProcessingError("Weder Rechnungsdatum noch Paperless-Datum "
                                "fuer Dokument %d ermittelbar." % doc_id)
     when = datetime(use_date.year, use_date.month, use_date.day,
+                    use_time.hour if use_time else 0,
+                    use_time.minute if use_time else 0,
+                    use_time.second if use_time else 0,
                     tzinfo=ZoneInfo(cfg.ebk_timezone))
 
-    # Kategorie bestimmen
+    # Kategorie und Konto bestimmen (Konto je Absender, sonst Standardkonto)
     category_name = cfg.match_category("%s %s" % (correspondent, title))
     if not category_name:
         category_name = cfg.default_category
+    account_id = cfg.match_account_id("%s %s" % (correspondent, title)) \
+        or cfg.ebk_account_id
     categories = ebk.categories()
     category_id = categories.get(category_name.lower())
     if not category_id:
@@ -1504,21 +1565,27 @@ def process_document(cfg: Config, state: State, ebk: EzBookkeeping,
 
     if cfg.dry_run:
         LOG.info("[DRY-RUN] Wuerde buchen: %.2f am %s, Kategorie '%s', "
-                 "Kommentar '%s'", amount_cents / 100.0, when.date().isoformat(),
-                 category_name, comment)
+                 "Konto '%s', Kommentar '%s'", amount_cents / 100.0,
+                 when.strftime("%Y-%m-%d %H:%M"), category_name, account_id,
+                 comment)
         return {"status": "dry_run", "document_id": doc_id,
                 "amount_cents": amount_cents, "date": when.date().isoformat(),
-                "category": category_name}
+                "time": when.strftime("%H:%M:%S"),
+                "category": category_name, "account_id": account_id}
 
     ebk_id = ebk.add_expense(
         amount_cents=amount_cents, when=when, category_id=category_id,
-        account_id=cfg.ebk_account_id, tag_ids=[tag_id], comment=comment)
+        account_id=account_id, tag_ids=[tag_id], comment=comment)
     state.record(doc_id, ebk_id, title, amount_cents, category_name)
-    LOG.info("Dokument %d gebucht: %.2f in Kategorie '%s' (ezBookkeeping-ID %s).",
-             doc_id, amount_cents / 100.0, category_name, ebk_id or "?")
+    LOG.info("Dokument %d gebucht: %.2f in Kategorie '%s' auf Konto '%s' "
+             "(ezBookkeeping-ID %s).",
+             doc_id, amount_cents / 100.0, category_name, account_id,
+             ebk_id or "?")
     return {"status": "booked", "document_id": doc_id,
             "transaction_id": ebk_id, "amount_cents": amount_cents,
-            "date": when.date().isoformat(), "category": category_name}
+            "date": when.date().isoformat(),
+            "time": when.strftime("%H:%M:%S"),
+            "category": category_name, "account_id": account_id}
 
 
 # ---------------------------------------------------------------------------
@@ -1564,6 +1631,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length") or 0)
             payload = json.loads(self.rfile.read(length).decode("utf-8", "replace"))
         except (ValueError, json.JSONDecodeError) as exc:
+            LOG.warning("Webhook mit ungueltigem JSON abgewiesen (%s): %s",
+                        self.client_address[0], exc)
             self._send(400, {"error": "invalid payload: %s" % exc})
             return
         try:
@@ -1657,6 +1726,17 @@ def selftest() -> int:
           extract_amount_cents(SAMPLE_NO_AMOUNT, strict=True), None)
     check("Datum deutsch", extract_invoice_date(SAMPLE_INVOICE).isoformat(), "2026-03-15")
     check("Datum ISO", extract_invoice_date(SAMPLE_INVOICE_DOT).isoformat(), "2026-04-02")
+    _, tm = extract_invoice_datetime("Rechnungsdatum: 15.03.2026 14:32 Uhr")
+    check("Uhrzeit aus der Datum-Zeile", tm.strftime("%H:%M") if tm else None, "14:32")
+    _, tm2 = extract_invoice_datetime(SAMPLE_INVOICE)
+    check("Keine Uhrzeit im Text -> None", str(tm2), "None")
+    _, tm3 = extract_invoice_datetime("Date: 2026-05-01T09:05:07")
+    check("Uhrzeit ISO", tm3.strftime("%H:%M:%S") if tm3 else None, "09:05:07")
+    ts = _paperless_datetime("2026-12-19T20:45:12.345+01:00")
+    check("Paperless-Zeitstempel (ISO 8601 mit Offset)",
+          ts.strftime("%H:%M:%S") if ts else None, "20:45:12")
+    check("Zeitzone wird nicht als Uhrzeit gelesen",
+          str(_first_time_in_text("2026-12-19T20:45:12.345+01:00")), "20:45:12")
     check("Tausenderpunkt deutsch", _parse_amount_to_cents("1.234,56"), 123456)
     check("Komma ohne Waehrung", _parse_amount_to_cents("89,00"), 8900)
     check("Englische Tausender", _parse_amount_to_cents("1,234.56"), 123456)
@@ -1675,11 +1755,18 @@ def selftest() -> int:
     os.environ.setdefault("EBK_ACCOUNT_ID", "1")
     os.environ["CATEGORY_MAP"] = json.dumps(
         [{"category": "Strom", "match": ["Stadtwerke", "Energie"]},
-         {"category": "Internet", "match": ["Vodafone", "Telekom"]}])
+         {"category": "Internet", "match": ["Vodafone", "Telekom"],
+          "account_id": "7"}])
     os.environ.pop("EBK_DEFAULT_CATEGORY", None)
     cfg = Config()
     check("Kategorie Stadtwerke", cfg.match_category("Stadtwerke Musterstadt GmbH"), "Strom")
     check("Kategorie unbekannt -> Standard", cfg.match_category("Unbekannt X"), "")
+    check("Konto je Absender (Telekom)",
+          cfg.match_account_id("Telekom Rechnung"), "7")
+    check("Konto Fallback (Stadtwerke -> Standardkonto)",
+          cfg.match_account_id("Stadtwerke GmbH"), "")
+    check("Konto Fallback (unbekannt -> Standardkonto)",
+          cfg.match_account_id("Unbekannt X"), "")
 
     if failures:
         print("\n%d Test(s) fehlgeschlagen." % len(failures))
@@ -3995,10 +4082,13 @@ de: {
   defcat_lbl: "Standardkategorie f\u00fcr nicht zugeordnete Absender",
   cat_lbl: "Kategorie je Absender (statt CATEGORY_MAP-JSON)",
   cat_load: "Absender aus Paperless-ngx laden",
-  cat_hint2: "Die Absender werden aus Paperless-ngx geladen; die Kategorie wird anhand des Namens automatisch vorgeschlagen und kann je Absender umgestellt werden. Absender ohne Auswahl erhalten die Standardkategorie. (Bestehende manuelle Regeln aus der gespeicherten Kategorie-Zuordnung werden beim Laden automatisch angewendet.)",
+  cat_hint2: "Die Absender werden aus Paperless-ngx geladen; die Kategorie wird anhand des Namens automatisch vorgeschlagen und kann je Absender umgestellt werden. Zusätzlich kann hier je Absender ein abweichendes ezBookkeeping-Konto gewählt werden - Absender ohne Konto-Auswahl werden auf das oben gewhlte Standardkonto gebucht. (Bestehende manuelle Regeln aus der gespeicherten Kategorie-Zuordnung werden beim Laden automatisch angewendet.)",
   cat_std: "(Standardkategorie)",
   cat_col_corr: "Absender",
   cat_col_cat: "Kategorie",
+  acc_col: "Konto",
+  acc_std: "(Standardkonto)",
+  sum_acct: "Konten je Absender",
   cat_none: "Keine Absender in Paperless-ngx gefunden.",
   cat_need: "Zuerst beide Verbindungen testen (Schritt 1), dann die Absender laden.",
   cat_sugg: "Vorschläge",
@@ -4199,10 +4289,13 @@ en: {
   defcat_lbl: "Default category for unmatched senders",
   cat_lbl: "Category per correspondent (instead of the CATEGORY_MAP JSON)",
   cat_load: "Load correspondents from Paperless-ngx",
-  cat_hint2: "The correspondents are loaded from Paperless-ngx; the category is suggested automatically by name and can be changed per correspondent. Correspondents without a selection get the default category. (Existing manual rules from the stored category map are applied automatically when loading.)",
+  cat_hint2: "The correspondents are loaded from Paperless-ngx; the category is suggested automatically by name and can be changed per correspondent. Additionally a different ezBookkeeping account can be selected per correspondent - correspondents without an account selection are booked to the default account chosen above. (Existing manual rules from the stored category map are applied automatically when loading.)",
   cat_std: "(default category)",
   cat_col_corr: "Correspondent",
   cat_col_cat: "Category",
+  acc_col: "Account",
+  acc_std: "(default account)",
+  sum_acct: "Accounts per correspondent",
   cat_none: "No correspondents found in Paperless-ngx.",
   cat_need: "Test both connections first (step 1), then load the correspondents.",
   cat_sugg: "Suggestions",
@@ -5274,17 +5367,23 @@ function renderCatRows(){
   const out = document.getElementById("catRows");
   if (!out || !data.correspondents) return;
   data.catAssign = {};
-  let html = '<table class="log"><tr><th>' + t("cat_col_corr") + '</th><th>' + t("cat_col_cat") + '</th></tr>';
+  data.acctAssign = {};
+  let html = '<table class="log"><tr><th>' + t("cat_col_corr") + '</th><th>' + t("cat_col_cat") + '</th><th>' + t("acc_col") + '</th></tr>';
   data.correspondents.forEach((c, i) => {
     const ranked = suggestRanked(c.name);
     let sel = ranked[0] || "";
+    let acsel = "";
     for (const rule of data.savedCatMap || []){
       if ((rule.match || []).some(m => c.name.toLowerCase().includes(String(m).toLowerCase()))){
         const cat = (data.categories || []).find(x => x.bare === rule.category);
-        if (cat){ sel = String(cat.id); if (!ranked.includes(sel)) ranked.unshift(sel); break; }
+        if (cat){ sel = String(cat.id); if (!ranked.includes(sel)) ranked.unshift(sel);
+          acsel = String(rule.account_id || "");
+          if (acsel && !(data.accounts || []).some(a => String(a.id) === acsel)) acsel = "";
+          break; }
       }
     }
     data.catAssign[c.name] = sel;
+    data.acctAssign[c.name] = acsel;
     const byId = id => (data.categories || []).find(x => String(x.id) === String(id));
     const sugg = ranked.map(byId).filter(Boolean);
     const suggIds = sugg.map(x => String(x.id));
@@ -5293,11 +5392,19 @@ function renderCatRows(){
       "<option value='" + esc(String(x.id)) + "'"
       + (String(x.id) === String(sel) ? " selected" : "")
       + ">" + esc(x.name) + "</option>";
+    const optAcc = a =>
+      "<option value='" + esc(String(a.id)) + "'"
+      + (String(a.id) === String(acsel) ? " selected" : "")
+      + ">" + esc(a.name) + "</option>";
     html += '<tr><td>' + esc(c.name) + '</td><td>' +
       '<select class="catSel" data-idx="' + i + '">' +
       "<option value=''>" + esc(t("cat_std")) + "</option>" +
       (sugg.length ? "<optgroup label='" + esc(t("cat_sugg")) + "'>" + sugg.map(opt).join("") + "</optgroup>" : "") +
       "<optgroup label='" + esc(t("cat_all")) + "'>" + rest.map(opt).join("") + "</optgroup>" +
+      '</select></td><td>' +
+      '<select class="accSel" data-idx="' + i + '">' +
+      "<option value=''>" + esc(t("acc_std")) + "</option>" +
+      (data.accounts || []).map(optAcc).join("") +
       '</select></td></tr>';
   });
   html += '</table>';
@@ -5309,11 +5416,17 @@ function renderCatRows(){
       updateSummary();
     };
   });
+  out.querySelectorAll("select.accSel").forEach(s => {
+    s.onchange = function(){
+      data.acctAssign[data.correspondents[+this.dataset.idx].name] = this.value;
+      updateSummary();
+    };
+  });
   updateSummary();
 }
 
 function buildCatMap(){
-  // Kategorie-Zuordnung aus der Tabelle; solange keine Absender
+  // Kategorie-/Konto-Zuordnung aus der Tabelle; solange keine Absender
   // geladen sind, bleibt die gespeicherte CATEGORY_MAP unveraendert.
   if (!data.correspondents){
     return (data.savedCatMap && data.savedCatMap.length)
@@ -5324,7 +5437,12 @@ function buildCatMap(){
     const id = data.catAssign[corr.name];
     if (!id) continue;
     const cat = (data.categories || []).find(x => String(x.id) === String(id));
-    if (cat) rules.push({category: cat.bare, match: [corr.name]});
+    if (cat){
+      const rule = {category: cat.bare, match: [corr.name]};
+      const aid = data.acctAssign[corr.name];
+      if (aid) rule.account_id = aid;
+      rules.push(rule);
+    }
   }
   return JSON.stringify(rules);
 }
@@ -5370,7 +5488,9 @@ function updateSummary(){
     "Dry-Run:       " + (c.dry_run ? "yes" : "no") + "\n" +
     "Token bis:     " + (c.ebk_token_expiry ? c.ebk_token_expiry + " (" + (document.getElementById("tokExp").value || "?") + "d)" : "-") + "\n" +
     "Webhook token: " + (c.webhook_token ? "(set)" :
-      ((data.state || {}).configured ? "(kept)" : "(missing)"));
+      ((data.state || {}).configured ? "(kept)" : "(missing)")) + "\n" +
+    t("sum_acct") + ": " + (data.correspondents
+      ? Object.values(data.acctAssign || {}).filter(Boolean).length : 0);
 }
 
 function setWfUrl(u){
@@ -6224,7 +6344,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.0.8k' > "$TMP/stage/VERSION"
+printf '%s\n' '0.0.8m' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

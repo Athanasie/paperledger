@@ -2270,10 +2270,13 @@ de: {
   defcat_lbl: "Standardkategorie f\u00fcr nicht zugeordnete Absender",
   cat_lbl: "Kategorie je Absender (statt CATEGORY_MAP-JSON)",
   cat_load: "Absender aus Paperless-ngx laden",
-  cat_hint2: "Die Absender werden aus Paperless-ngx geladen; die Kategorie wird anhand des Namens automatisch vorgeschlagen und kann je Absender umgestellt werden. Absender ohne Auswahl erhalten die Standardkategorie. (Bestehende manuelle Regeln aus der gespeicherten Kategorie-Zuordnung werden beim Laden automatisch angewendet.)",
+  cat_hint2: "Die Absender werden aus Paperless-ngx geladen; die Kategorie wird anhand des Namens automatisch vorgeschlagen und kann je Absender umgestellt werden. Zusätzlich kann hier je Absender ein abweichendes ezBookkeeping-Konto gewählt werden - Absender ohne Konto-Auswahl werden auf das oben gewhlte Standardkonto gebucht. (Bestehende manuelle Regeln aus der gespeicherten Kategorie-Zuordnung werden beim Laden automatisch angewendet.)",
   cat_std: "(Standardkategorie)",
   cat_col_corr: "Absender",
   cat_col_cat: "Kategorie",
+  acc_col: "Konto",
+  acc_std: "(Standardkonto)",
+  sum_acct: "Konten je Absender",
   cat_none: "Keine Absender in Paperless-ngx gefunden.",
   cat_need: "Zuerst beide Verbindungen testen (Schritt 1), dann die Absender laden.",
   cat_sugg: "Vorschläge",
@@ -2474,10 +2477,13 @@ en: {
   defcat_lbl: "Default category for unmatched senders",
   cat_lbl: "Category per correspondent (instead of the CATEGORY_MAP JSON)",
   cat_load: "Load correspondents from Paperless-ngx",
-  cat_hint2: "The correspondents are loaded from Paperless-ngx; the category is suggested automatically by name and can be changed per correspondent. Correspondents without a selection get the default category. (Existing manual rules from the stored category map are applied automatically when loading.)",
+  cat_hint2: "The correspondents are loaded from Paperless-ngx; the category is suggested automatically by name and can be changed per correspondent. Additionally a different ezBookkeeping account can be selected per correspondent - correspondents without an account selection are booked to the default account chosen above. (Existing manual rules from the stored category map are applied automatically when loading.)",
   cat_std: "(default category)",
   cat_col_corr: "Correspondent",
   cat_col_cat: "Category",
+  acc_col: "Account",
+  acc_std: "(default account)",
+  sum_acct: "Accounts per correspondent",
   cat_none: "No correspondents found in Paperless-ngx.",
   cat_need: "Test both connections first (step 1), then load the correspondents.",
   cat_sugg: "Suggestions",
@@ -3549,17 +3555,23 @@ function renderCatRows(){
   const out = document.getElementById("catRows");
   if (!out || !data.correspondents) return;
   data.catAssign = {};
-  let html = '<table class="log"><tr><th>' + t("cat_col_corr") + '</th><th>' + t("cat_col_cat") + '</th></tr>';
+  data.acctAssign = {};
+  let html = '<table class="log"><tr><th>' + t("cat_col_corr") + '</th><th>' + t("cat_col_cat") + '</th><th>' + t("acc_col") + '</th></tr>';
   data.correspondents.forEach((c, i) => {
     const ranked = suggestRanked(c.name);
     let sel = ranked[0] || "";
+    let acsel = "";
     for (const rule of data.savedCatMap || []){
       if ((rule.match || []).some(m => c.name.toLowerCase().includes(String(m).toLowerCase()))){
         const cat = (data.categories || []).find(x => x.bare === rule.category);
-        if (cat){ sel = String(cat.id); if (!ranked.includes(sel)) ranked.unshift(sel); break; }
+        if (cat){ sel = String(cat.id); if (!ranked.includes(sel)) ranked.unshift(sel);
+          acsel = String(rule.account_id || "");
+          if (acsel && !(data.accounts || []).some(a => String(a.id) === acsel)) acsel = "";
+          break; }
       }
     }
     data.catAssign[c.name] = sel;
+    data.acctAssign[c.name] = acsel;
     const byId = id => (data.categories || []).find(x => String(x.id) === String(id));
     const sugg = ranked.map(byId).filter(Boolean);
     const suggIds = sugg.map(x => String(x.id));
@@ -3568,11 +3580,19 @@ function renderCatRows(){
       "<option value='" + esc(String(x.id)) + "'"
       + (String(x.id) === String(sel) ? " selected" : "")
       + ">" + esc(x.name) + "</option>";
+    const optAcc = a =>
+      "<option value='" + esc(String(a.id)) + "'"
+      + (String(a.id) === String(acsel) ? " selected" : "")
+      + ">" + esc(a.name) + "</option>";
     html += '<tr><td>' + esc(c.name) + '</td><td>' +
       '<select class="catSel" data-idx="' + i + '">' +
       "<option value=''>" + esc(t("cat_std")) + "</option>" +
       (sugg.length ? "<optgroup label='" + esc(t("cat_sugg")) + "'>" + sugg.map(opt).join("") + "</optgroup>" : "") +
       "<optgroup label='" + esc(t("cat_all")) + "'>" + rest.map(opt).join("") + "</optgroup>" +
+      '</select></td><td>' +
+      '<select class="accSel" data-idx="' + i + '">' +
+      "<option value=''>" + esc(t("acc_std")) + "</option>" +
+      (data.accounts || []).map(optAcc).join("") +
       '</select></td></tr>';
   });
   html += '</table>';
@@ -3584,11 +3604,17 @@ function renderCatRows(){
       updateSummary();
     };
   });
+  out.querySelectorAll("select.accSel").forEach(s => {
+    s.onchange = function(){
+      data.acctAssign[data.correspondents[+this.dataset.idx].name] = this.value;
+      updateSummary();
+    };
+  });
   updateSummary();
 }
 
 function buildCatMap(){
-  // Kategorie-Zuordnung aus der Tabelle; solange keine Absender
+  // Kategorie-/Konto-Zuordnung aus der Tabelle; solange keine Absender
   // geladen sind, bleibt die gespeicherte CATEGORY_MAP unveraendert.
   if (!data.correspondents){
     return (data.savedCatMap && data.savedCatMap.length)
@@ -3599,7 +3625,12 @@ function buildCatMap(){
     const id = data.catAssign[corr.name];
     if (!id) continue;
     const cat = (data.categories || []).find(x => String(x.id) === String(id));
-    if (cat) rules.push({category: cat.bare, match: [corr.name]});
+    if (cat){
+      const rule = {category: cat.bare, match: [corr.name]};
+      const aid = data.acctAssign[corr.name];
+      if (aid) rule.account_id = aid;
+      rules.push(rule);
+    }
   }
   return JSON.stringify(rules);
 }
@@ -3645,7 +3676,9 @@ function updateSummary(){
     "Dry-Run:       " + (c.dry_run ? "yes" : "no") + "\n" +
     "Token bis:     " + (c.ebk_token_expiry ? c.ebk_token_expiry + " (" + (document.getElementById("tokExp").value || "?") + "d)" : "-") + "\n" +
     "Webhook token: " + (c.webhook_token ? "(set)" :
-      ((data.state || {}).configured ? "(kept)" : "(missing)"));
+      ((data.state || {}).configured ? "(kept)" : "(missing)")) + "\n" +
+    t("sum_acct") + ": " + (data.correspondents
+      ? Object.values(data.acctAssign || {}).filter(Boolean).length : 0);
 }
 
 function setWfUrl(u){

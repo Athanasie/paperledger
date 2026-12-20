@@ -101,6 +101,25 @@ und dieses Projekt folgt
   mit allen Rechten migriert. --reset-login entfernt alle
   Accounts; --disable-2fa wählt den Account über SETUP_EMAIL (oder
   den einzigen Account mit 2FA).
+- Buchungen: die Buchungs-Uhrzeit kommt jetzt aus der Rechnung
+  (Uhrzeit in der Datumszeile, ISO-Zeitstempel) - vorher landete
+  jede Buchung um 00:00 Uhr. Ohne Uhrzeit im Dokument greift der
+  Paperless-Erfassungszeitstempel (created/added, umgerechnet in
+  die eingestellte Zeitzone); Dry-Run und Ergebnis enthalten die
+  Uhrzeit.
+- Buchungen: Konto je Absender. Die Absender-Tabelle auf der
+  Einrichtungsseite hat eine dritte Spalte für ein
+  ezBookkeeping-Konto je Absender; Absender ohne Auswahl werden
+  auf das Standardkonto gebucht (EBK_ACCOUNT_ID). Die
+  CATEGORY_MAP-Einträge tragen ein optionales „account_id";
+  Dry-Run und Ergebnis nennen das verwendete Konto.
+
+### Behoben
+
+- Webhook-Handler: ungültiges JSON im Payload wird jetzt mit 400
+  beantwortet UND mit einer Warnung geloggt (inkl. Client-IP) -
+  vorher scheiterte die Anfrage still, was Webhook-Probleme
+  praktisch nicht auffindbar machte.
 
 ## [0.0.8] - 2026-12-20
 
