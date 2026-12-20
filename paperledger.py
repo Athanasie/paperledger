@@ -6,8 +6,9 @@ Paperless-ngx -> ezBookkeeping Brueckendienst
 
 Empfaengt Workflow-Webhooks von Paperless-ngx (Dokumenttyp/Tag "Rechnung"),
 liest das Dokument samt OCR-Text ueber die Paperless-REST-API, extrahiert
-Rechnungsbetrag und Rechnungsdatum und legt die Buchung ueber die
-ezBookkeeping-REST-API an ("transactions/add.json").
+Rechnungsbetrag und Rechnungsdatum und legt die Buchung an - im
+Buchungsziel ezBookkeeping (REST-API) oder SparkyBudget (Web-Login,
+/addTransaction).
 
 Designziele:
   * Nur Python-Standardbibliothek (keine pip-Abhaengigkeiten, Python >= 3.9)
@@ -40,8 +41,10 @@ from datetime import time as dtime
 from email import message_from_bytes
 from email import utils as email_utils
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib import parse as urlparse
 from urllib import request as urlreq
 from urllib.error import HTTPError, URLError
+import http.cookiejar
 from zoneinfo import ZoneInfo
 
 LOG = logging.getLogger("paperledger")
@@ -91,10 +94,38 @@ class Config:
         else:
             self.paperless_url = os.environ.get("PAPERLESS_URL", "").strip().rstrip("/")
             self.paperless_token = os.environ.get("PAPERLESS_TOKEN", "").strip()
-        self.ebk_url = self._req("EBK_URL").rstrip("/")
-        self.ebk_token = self._req("EBK_TOKEN")
+        self.booking_target = (os.environ.get("BOOKING_TARGET")
+                               or "ebk").strip().lower()
+        if self.booking_target not in ("ebk", "sparky"):
+            raise ConfigError("BOOKING_TARGET muss 'ebk' oder 'sparky' sein.")
+        # ezBookkeeping-Zugangsdaten sind nur Pflicht, wenn auch dorthin
+        # gebucht wird - im Sparky-Modus bleiben vorhandene Werte erhalten
+        # (Umschalten ohne Datenverlust).
+        if self.booking_target == "ebk":
+            self.ebk_url = self._req("EBK_URL").rstrip("/")
+            self.ebk_token = self._req("EBK_TOKEN")
+            self.ebk_account_id = self._req("EBK_ACCOUNT_ID")
+        else:
+            self.ebk_url = os.environ.get("EBK_URL", "").strip().rstrip("/")
+            self.ebk_token = os.environ.get("EBK_TOKEN", "").strip()
+            self.ebk_account_id = os.environ.get("EBK_ACCOUNT_ID", "").strip()
         self.ebk_timezone = os.environ.get("EBK_TIMEZONE", "Europe/Berlin")
-        self.ebk_account_id = self._req("EBK_ACCOUNT_ID")
+        self.sparky_url = os.environ.get("SPARKY_URL", "").strip().rstrip("/")
+        self.sparky_user = os.environ.get("SPARKY_USER", "").strip()
+        self.sparky_pass = os.environ.get("SPARKY_PASS", "").strip()
+        self.sparky_account_id = os.environ.get(
+            "SPARKY_ACCOUNT_ID", "").strip()
+        self.sparky_account_name = os.environ.get(
+            "SPARKY_ACCOUNT_NAME", "").strip()
+        if self.booking_target == "sparky":
+            for name, value in (("SPARKY_URL", self.sparky_url),
+                                ("SPARKY_USER", self.sparky_user),
+                                ("SPARKY_PASS", self.sparky_pass),
+                                ("SPARKY_ACCOUNT_ID", self.sparky_account_id)):
+                if not value:
+                    raise ConfigError(
+                        "Erforderliche Umgebungsvariable %s ist nicht "
+                        "gesetzt (Buchungsziel sparky)." % name)
         self.default_category = os.environ.get("EBK_DEFAULT_CATEGORY", "").strip()
         self.tag_name = os.environ.get("EBK_TAG_NAME", "Paperless").strip() or "Paperless"
         self.required_document_type = os.environ.get("REQUIRED_DOCUMENT_TYPE", "").strip()
@@ -275,6 +306,146 @@ class EzBookkeeping:
             if isinstance(inner, dict):
                 tx_id = inner.get("id")
         return str(tx_id) if tx_id else ""
+
+
+# ---------------------------------------------------------------------------
+# SparkyBudget-Client (alternatives Buchungsziel)
+# ---------------------------------------------------------------------------
+
+class SparkyRelogin(Exception):
+    """Signal: Session ist abgelaufen, einmal neu einloggen."""
+
+
+def sparky_is_login_page(body: str) -> bool:
+    """Erkennt die SparkyBudget-Login-Seite (Session abgelaufen oder
+    Login fehlgeschlagen)."""
+    return ('name="password"' in body) or ('name="username"' in body)
+
+
+class SparkyBudget:
+    """Minimaler Client fuer die SparkyBudget-Weboberflaeche.
+
+    SparkyBudget hat keine API-Tokens: angemeldet wird mit dem Web-Login
+    (Session-Cookie, 1 Tag gueltig). Bei abgelaufener Session wird einmal
+    automatisch neu eingeloggt. Buchungen laufen ueber /addTransaction,
+    das die Unterkategorie direkt an der Transaktion setzt."""
+
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.base = cfg.sparky_url
+        self._jar = http.cookiejar.CookieJar()
+        self._opener = urlreq.build_opener(
+            urlreq.HTTPCookieProcessor(self._jar))
+        self._logged_in = False
+        self._accounts = None
+        self._subcategories = None
+
+    @staticmethod
+    def expense_amount(amount_cents: int) -> float:
+        """SparkyBudget rechnet wie ein Bankkonto: Ausgaben negativ."""
+        return round(-amount_cents / 100.0, 2)
+
+    def _login(self):
+        data = urlparse.urlencode({
+            "username": self.cfg.sparky_user,
+            "password": self.cfg.sparky_pass,
+        }).encode("utf-8")
+        resp = self._opener.open(self.base + "/login", data=data, timeout=30)
+        body = resp.read().decode("utf-8", "replace")
+        if sparky_is_login_page(body) or str(resp.geturl()).endswith("/login"):
+            raise RuntimeError(
+                "SparkyBudget-Login fehlgeschlagen - Benutzer oder Passwort "
+                "falsch (SPARKY_USER/SPARKY_PASS).")
+        self._logged_in = True
+
+    def _fetch(self, path: str, data=None, json_body=None, retry: bool = True):
+        self._ensure_login()
+        headers = {}
+        body_data = data
+        if json_body is not None:
+            body_data = json.dumps(json_body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urlreq.Request(self.base + path, data=body_data,
+                             headers=headers,
+                             method="POST" if body_data is not None else "GET")
+        try:
+            resp = self._opener.open(req, timeout=40)
+            body = resp.read().decode("utf-8", "replace")
+        except HTTPError as exc:
+            raise RuntimeError("SparkyBudget HTTP %s bei %s" % (exc.code, path))
+        # Abgelaufene Session: flask_login leitet auf die Login-Seite um
+        if sparky_is_login_page(body):
+            if not retry:
+                raise RuntimeError(
+                    "SparkyBudget-Session auch nach Neu-Anmeldung ungueltig.")
+            self._logged_in = False
+            return self._fetch(path, data=data, json_body=json_body,
+                              retry=False)
+        try:
+            return json.loads(body)
+        except json.JSONDecodeError:
+            if not retry:
+                raise RuntimeError(
+                    "SparkyBudget lieferte bei %s kein JSON (Antwort "
+                    "beginnt mit: %s)." % (path, body[:80]))
+            self._logged_in = False
+            return self._fetch(path, data=data, json_body=json_body,
+                              retry=False)
+
+    def _ensure_login(self):
+        if not self._logged_in:
+            self._login()
+
+    def accounts(self) -> dict:
+        """AccountID -> Anzeigename (GET /getAccounts, select2-Format)."""
+        if self._accounts is None:
+            data = self._fetch("/getAccounts")
+            if not isinstance(data, list):
+                raise RuntimeError("SparkyBudget-Konten konnten nicht "
+                                   "geladen werden (%s)." % data)
+            self._accounts = {str(a.get("id")): str(a.get("text") or "")
+                              for a in data}
+        return self._accounts
+
+    def subcategories(self) -> dict:
+        """Kleinbuchstaben -> Unterkategorienname (D_Category)."""
+        if self._subcategories is None:
+            data = self._fetch("/getCategorySubCategory")
+            rows = data.get("data") if isinstance(data, dict) else data
+            self._subcategories = {
+                str(r.get("SubCategory", "")).lower():
+                    str(r.get("SubCategory", ""))
+                for r in rows or [] if r.get("SubCategory")}
+        return self._subcategories
+
+    def add_expense(self, amount_cents: int, when: datetime, payee: str,
+                    description: str, memo: str, subcategory: str,
+                    account_id: str, account_name: str = "") -> str:
+        """Legt eine Ausgabe an (POST /addTransaction) und liefert die
+        von SparkyBudget generierte TransactionID (MD5-Hash) zurueck."""
+        amount = self.expense_amount(amount_cents)
+        date_s = when.strftime("%Y-%m-%d")
+        if not account_name:
+            account_name = self.accounts().get(account_id, "")
+        payload = {
+            "accountID": account_id,
+            "accountName": account_name,
+            "payee": payee or "",
+            "description": description or "",
+            "transactionDate": date_s,
+            "amount": amount,
+            "memo": memo or "",
+            "subcategory": subcategory or "",
+        }
+        result = self._fetch("/addTransaction", json_body=payload)
+        if not (isinstance(result, dict) and result.get("success")):
+            raise RuntimeError("SparkyBudget-Buchung fehlgeschlagen: %s"
+                               % (result.get("error") if isinstance(result, dict)
+                                  else result))
+        # Gleiche ID wie SparkyBudget: md5(accountID+payee+description+date+amount)
+        raw = "%s%s%s%s%s" % (account_id, payload["payee"],
+                              payload["description"], date_s, amount)
+        return hashlib.md5(raw.encode("utf-8")).hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -738,7 +909,33 @@ def process_document(cfg: Config, state: State, ebk: EzBookkeeping,
     if not category_name:
         category_name = cfg.default_category
     account_id = cfg.match_account_id("%s %s" % (correspondent, title)) \
-        or cfg.ebk_account_id
+        or (cfg.sparky_account_id
+            if cfg.booking_target == "sparky" else cfg.ebk_account_id)
+    if cfg.booking_target == "sparky":
+        # SparkyBudget: Kategorie direkt an der Buchung setzen (der
+        # CSV-Upload-Weg kennt keine Kategorien, /addTransaction schon).
+        # Unbekannte Unterkategorien werden nur vermerkt - SparkyBudget
+        # nimmt beliebige Namen an und laesst sich nachtraeglich
+        # korrigieren.
+        if category_name and category_name.lower() not in ebk.subcategories():
+            LOG.warning("Kategorie '%s' existiert (noch) nicht in "
+                        "SparkyBudget - die Buchung wird trotzdem "
+                        "angelegt.", category_name)
+        ebk_id = ebk.add_expense(
+            amount_cents=amount_cents, when=when,
+            payee=correspondent or "unbekannter Absender",
+            description=title, memo=comment, subcategory=category_name,
+            account_id=account_id, account_name=cfg.sparky_account_name)
+        state.record(doc_id, ebk_id, title, amount_cents, category_name)
+        LOG.info("Dokument %d gebucht: %.2f in Kategorie '%s' auf Konto "
+                 "'%s' (SparkyBudget-ID %s).",
+                 doc_id, amount_cents / 100.0, category_name, account_id,
+                 ebk_id[:12])
+        return {"status": "booked", "document_id": doc_id,
+                "transaction_id": ebk_id, "amount_cents": amount_cents,
+                "date": when.date().isoformat(),
+                "time": when.strftime("%H:%M:%S"),
+                "category": category_name, "account_id": account_id}
     categories = ebk.categories()
     category_id = categories.get(category_name.lower())
     if not category_id:
@@ -1164,7 +1361,9 @@ def process_mail(cfg: Config, state: State, ebk, msg, dry=None, mode="auto") -> 
                     subject, amount_cents / 100.0, dup_hint)
     haystack = "%s %s" % (from_addr, subject)
     category_name = cfg.match_category(haystack) or cfg.default_category
-    account_id = cfg.match_account_id(haystack) or cfg.ebk_account_id
+    account_id = cfg.match_account_id(haystack) or (
+        cfg.sparky_account_id if cfg.booking_target == "sparky"
+        else cfg.ebk_account_id)
     when = datetime(use_date.year, use_date.month, use_date.day,
                     use_time.hour if use_time else 0,
                     use_time.minute if use_time else 0,
@@ -1187,6 +1386,25 @@ def process_mail(cfg: Config, state: State, ebk, msg, dry=None, mode="auto") -> 
                 "amount_cents": amount_cents, "date": when.date().isoformat(),
                 "time": when.strftime("%H:%M:%S"), "category": category_name,
                 "account_id": account_id}
+    if cfg.booking_target == "sparky":
+        if category_name and category_name.lower() not in ebk.subcategories():
+            LOG.warning("Kategorie '%s' existiert (noch) nicht in "
+                        "SparkyBudget - die Mail wird trotzdem gebucht.",
+                        category_name)
+        ebk_id = ebk.add_expense(
+            amount_cents=amount_cents, when=when,
+            payee=from_addr or subject or "unbekannter Absender",
+            description=subject or "(ohne Betreff)", memo=comment,
+            subcategory=category_name, account_id=account_id,
+            account_name=cfg.sparky_account_name)
+        state.mail_record(message_id, ebk_id, subject, from_addr,
+                          amount_cents, category_name)
+        LOG.info("Mail gebucht: %.2f '%s' von %s (SparkyBudget-ID %s).",
+                 amount_cents / 100.0, subject, from_addr, ebk_id[:12])
+        return {"status": "booked", "subject": subject, "from": from_addr,
+                "amount_cents": amount_cents, "date": when.date().isoformat(),
+                "time": when.strftime("%H:%M:%S"), "category": category_name,
+                "account_id": account_id, "transaction_id": ebk_id}
     category_id = ebk.categories().get(category_name.lower())
     if not category_id:
         raise ProcessingError(
@@ -1314,7 +1532,10 @@ def mail_loop(cfg: Config, state: State, ebk) -> None:
 
 def serve(cfg: Config) -> None:
     state = State(cfg.state_db)
-    ebk = EzBookkeeping(cfg)
+    if cfg.booking_target == "sparky":
+        ebk = SparkyBudget(cfg)
+    else:
+        ebk = EzBookkeeping(cfg)
     paperless = Paperless(cfg)
     BridgeHandler.cfg = cfg
     BridgeHandler.state = state
@@ -1323,8 +1544,10 @@ def serve(cfg: Config) -> None:
     httpd = ThreadingHTTPServer((cfg.host, cfg.port), BridgeHandler)
     LOG.info("Brueckendienst laeuft auf %s:%d (Dry-Run: %s).",
              cfg.host, cfg.port, cfg.dry_run)
-    LOG.info("Paperless: %s | ezBookkeeping: %s | Zeitzone: %s",
-             cfg.paperless_url or "(deaktiviert)", cfg.ebk_url, cfg.ebk_timezone)
+    LOG.info("Paperless: %s | Buchungsziel: %s (%s) | Zeitzone: %s",
+             cfg.paperless_url or "(deaktiviert)", cfg.booking_target,
+             cfg.sparky_url if cfg.booking_target == "sparky"
+             else cfg.ebk_url, cfg.ebk_timezone)
     mc = MailImportConfig()
     if mc.enabled:
         if mc.ready:
@@ -1579,6 +1802,16 @@ def selftest() -> int:
               "rechnung@stadtwerke-musterstadt.de")
         check("Verlauf: Limit greift", len(st.recent(1)), 1)
         st.conn.close()
+
+    check("Sparky: Ausgaben negativ (Bankkonvention)",
+          SparkyBudget.expense_amount(14387), -143.87)
+    check("Sparky: kleiner Betrag", SparkyBudget.expense_amount(1), -0.01)
+    check("Sparky: Login-Seite erkannt",
+          sparky_is_login_page('<form><input name="password"></form>'),
+          True)
+    check("Sparky: Startseite nicht als Login fehlinterpretiert",
+          sparky_is_login_page('<table id="balanceTable"></table>'),
+          False)
 
     if failures:
         print("\n%d Test(s) fehlgeschlagen." % len(failures))

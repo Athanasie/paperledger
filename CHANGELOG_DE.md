@@ -12,6 +12,18 @@ und dieses Projekt folgt
 
 ### Hinzugefügt
 
+- SparkyBudget als alternatives Buchungsziel: Das Buchungsziel
+  (ezBookkeeping oder SparkyBudget) ist im Assistenten und im neuen
+  Reiter "Buchhaltung" der Einstellungen wählbar - beim Umschalten
+  bleiben die Zugangsdaten beider Dienste erhalten. SparkyBudget hat
+  keine API-Tokens: Die Brücke meldet sich mit dem Web-Login an
+  (SPARKY_USER/SPARKY_PASS) und bucht über /addTransaction, wobei die
+  Unterkategorie direkt gesetzt wird (der Payee ist der Absender);
+  Ausgaben werden wie beim Bankkonto negativ gebucht. Konten und
+  Unterkategorien laden über die JSON-Endpunkte der Weboberfläche.
+  Verbindungstest mit 0,01-EUR-Testbuchung (SparkyBudget hat keinen
+  Lösch-Endpunkt - die Testbuchung bleibt sichtbar und ist
+  gekennzeichnet).
 - Update-PopUp jetzt zuverlässig: Das update-Kommando schreibt seinen
   Hinweis-Marker erst seit 0.0.9o - das erste Update danach lief noch
   mit dem alten Kommando und zeigte daher kein PopUp. Der Server merkt

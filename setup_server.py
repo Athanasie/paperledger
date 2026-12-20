@@ -98,6 +98,7 @@ import tempfile
 import threading
 import time
 import email.utils
+import http.cookiejar
 import urllib.parse
 import urllib.request
 import urllib.error
@@ -1919,6 +1920,16 @@ def env_write(cfg):
         "EBK_ACCOUNT_ID=%s" % cfg["account_id"],
         "EBK_TIMEZONE=%s" % cfg["timezone"],
         "",
+        "# --- booking target ---",
+        "BOOKING_TARGET=%s" % (cfg.get("booking_target") or "ebk"),
+        "",
+        "# --- SparkyBudget (alternative booking target) ---",
+        "SPARKY_URL=%s" % (cfg.get("sparky_url") or ""),
+        "SPARKY_USER=%s" % (cfg.get("sparky_user") or ""),
+        "SPARKY_PASS=%s" % (cfg.get("sparky_pass") or ""),
+        "SPARKY_ACCOUNT_ID=%s" % (cfg.get("sparky_account_id") or ""),
+        "SPARKY_ACCOUNT_NAME=%s" % (cfg.get("account_name") or ""),
+        "",
         "# --- booking ---",
         "EBK_TAG_NAME=%s" % cfg["tag_name"],
         "EBK_DEFAULT_CATEGORY=%s" % cfg["default_category"],
@@ -2291,12 +2302,177 @@ def do_check_ebk(url, token):
             "default_account_id": default_account_id}
 
 
+def sparky_login(url, user, password):
+    """Session-Login bei SparkyBudget (Form-Login, Session-Cookie).
+    Liefert (opener, url, notes); wirft RuntimeError mit Klartext."""
+    if not url.startswith("http"):
+        url = "https://" + url
+    url = url.rstrip("/")
+    url, notes = resolve_tls(url)
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(jar))
+    data = urllib.parse.urlencode(
+        {"username": user or "", "password": password or ""}).encode("utf-8")
+    try:
+        resp = opener.open(url + "/login", data=data, timeout=25)
+        body = resp.read().decode("utf-8", "replace")
+    except Exception as exc:
+        raise RuntimeError("Unreachable: %s" % exc)
+    if ('name="password"' in body) or str(resp.geturl()).endswith("/login"):
+        raise RuntimeError(
+            "Login failed (HTTP 200): wrong username/password "
+            "(SparkyBudget .env: SPARKY_USER/SPARKY_PASS).")
+    return opener, url, notes
+
+
+def sparky_fetch(opener, base, path):
+    """GET hinter der SparkyBudget-Session; liefert JSON."""
+    resp = opener.open(base + path, timeout=25)
+    body = resp.read().decode("utf-8", "replace")
+    if 'name="password"' in body:
+        raise RuntimeError("session expired - check the connection again")
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError:
+        raise RuntimeError("unexpected response (not JSON) from %s" % path)
+
+
+def do_check_sparky(url, user, password):
+    # Leere Felder (Seiten-Reload): gespeicherte Werte aus der .env
+    # verwenden, damit die Dropdowns ohne erneute Eingabe gefuellt werden.
+    if not url:
+        url = env_read("SPARKY_URL")
+    if not user:
+        user = env_read("SPARKY_USER")
+    if not password:
+        password = env_read("SPARKY_PASS")
+    if not url:
+        return {"ok": False, "error": "URL is required"}
+    if not user or not password:
+        return {"ok": False, "url": url,
+                "error": "Username and password are required "
+                         "(SparkyBudget web login)"}
+    try:
+        opener, surl, notes = sparky_login(url, user, password)
+    except RuntimeError as exc:
+        return {"ok": False, "url": url, "error": str(exc)}
+    accounts = []
+    categories = []
+    try:
+        for a in sparky_fetch(opener, surl, "/getAccounts"):
+            accounts.append({"id": str(a.get("id")),
+                             "name": a.get("text") or str(a.get("id"))})
+    except (RuntimeError, Exception) as exc:
+        return {"ok": False, "url": surl, "notes": notes,
+                "error": "Accounts could not be loaded: %s" % exc}
+    try:
+        data = sparky_fetch(opener, surl, "/getCategorySubCategory")
+        rows = data.get("data") if isinstance(data, dict) else data
+        for r in rows or []:
+            bare = str(r.get("SubCategory", "")).strip()
+            cat = str(r.get("Category", "")).strip()
+            if bare:
+                full = "%s (%s)" % (bare, cat) if cat and cat != bare else bare
+                categories.append({"id": bare, "name": full, "bare": bare})
+    except (RuntimeError, Exception) as exc:
+        return {"ok": False, "url": surl, "notes": notes,
+                "error": "Categories could not be loaded: %s" % exc}
+    return {"ok": True, "url": surl, "notes": notes,
+            "accounts": accounts, "categories": categories,
+            "default_account_id": ""}
+
+
+def do_test_sparky(result, keep):
+    """SparkyBudget-Verbindungstest: Login, Konto/Kategorie pruefen,
+    0.01 EUR-Testbuchung. Ein Loeschen ist nicht moeglich (SparkyBudget
+    hat keinen Loesch-Endpunkt) - die Testbuchung bleibt sichtbar."""
+    url = env_read("SPARKY_URL")
+    user = env_read("SPARKY_USER")
+    pw = env_read("SPARKY_PASS")
+    acc = env_read("SPARKY_ACCOUNT_ID")
+    acc_name = env_read("SPARKY_ACCOUNT_NAME")
+    def_cat = env_read("EBK_DEFAULT_CATEGORY")
+    if not url:
+        result["error"] = "SparkyBudget is not configured (SPARKY_URL)"
+        return result
+    try:
+        opener, surl, _ = sparky_login(url, user, pw)
+    except RuntimeError as exc:
+        result["error"] = "SparkyBudget login failed: %s" % exc
+        return result
+    result["sparky_login"] = True
+    accounts = {}
+    try:
+        for a in sparky_fetch(opener, surl, "/getAccounts"):
+            accounts[str(a.get("id"))] = a.get("text") or ""
+    except RuntimeError as exc:
+        result["error"] = str(exc)
+        return result
+    result["sparky_accounts"] = len(accounts)
+    if acc and acc not in accounts:
+        result["error"] = ("Account '%s' not found in SparkyBudget "
+                           "(available: %s)" % (acc, ", ".join(sorted(accounts)) or "-"))
+        return result
+    if not acc:
+        result["error"] = "No booking account configured (SPARKY_ACCOUNT_ID)"
+        return result
+    if not acc_name:
+        acc_name = accounts.get(acc, "")
+    subcats = []
+    try:
+        data = sparky_fetch(opener, surl, "/getCategorySubCategory")
+        rows = data.get("data") if isinstance(data, dict) else data
+        subcats = [str(r.get("SubCategory", "")).strip() for r in rows or []
+                   if r.get("SubCategory")]
+    except RuntimeError as exc:
+        result["error"] = str(exc)
+        return result
+    if def_cat and def_cat not in subcats:
+        result["category_fallback"] = True
+        result["category_used"] = subcats[0] if subcats else ""
+    payload = {
+        "accountID": acc,
+        "accountName": acc_name,
+        "payee": "PaperLedger",
+        "description": "paperledger connection test",
+        "transactionDate": time.strftime("%Y-%m-%d"),
+        "amount": -0.01,
+        "memo": "PaperLedger connection test (cannot be deleted "
+                "automatically - remove it in SparkyBudget)",
+        "subcategory": (def_cat if def_cat in subcats
+                        else (subcats[0] if subcats else "")),
+    }
+    try:
+        resp = opener.open(urllib.request.Request(
+            surl + "/addTransaction",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"}, method="POST"),
+            timeout=25)
+        body = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception as exc:
+        result["error"] = "Test booking failed: %s" % exc
+        return result
+    if not body.get("success"):
+        result["error"] = "Test booking failed: %s" % body.get("error", body)
+        return result
+    result["booked_id"] = hashlib.md5(
+        ("%s%s%s%s%s" % (acc, payload["payee"], payload["description"],
+                         payload["transactionDate"], payload["amount"]))
+        .encode("utf-8")).hexdigest()
+    result["deleted"] = False
+    result["no_delete"] = True
+    return result
+
+
 def do_save(cfg):
     # Leere Token-Felder: gespeicherte Werte aus der .env uebernehmen
     # (Seiten-Reload - Geheimnisse kommen nie zurueck ins Formular).
     if os.path.exists(ENV_PATH):
         for key, envkey in (("paperless_token", "PAPERLESS_TOKEN"),
                             ("ebk_token", "EBK_TOKEN"),
+                            ("sparky_pass", "SPARKY_PASS"),
+                            ("account_name", "SPARKY_ACCOUNT_NAME"),
                             ("webhook_token", "WEBHOOK_TOKEN"),
                             ("account_id", "EBK_ACCOUNT_ID")):
             if not cfg.get(key):
@@ -2317,7 +2493,38 @@ def do_save(cfg):
         if not cfg.get("webhook_token") and not os.path.exists(ENV_PATH):
             import secrets
             cfg["webhook_token"] = secrets.token_hex(32)
-    required = ["ebk_url", "ebk_token", "account_id", "webhook_token"]
+    # Buchungsziel: ezBookkeeping oder SparkyBudget. Die Zugangsdaten des
+    # jeweils ANDEREN Ziels bleiben unangetastet (Umschalten ohne
+    # Datenverlust) - sie werden aus der .env uebernommen bzw. leer
+    # geschrieben.
+    target = str(cfg.get("booking_target")
+                 or env_read("BOOKING_TARGET") or "ebk").strip().lower()
+    if target not in ("ebk", "sparky"):
+        return {"ok": False, "error": "booking_target must be 'ebk' or 'sparky'"}
+    cfg["booking_target"] = target
+    if target == "sparky":
+        required = ["sparky_url", "sparky_user", "sparky_pass",
+                    "account_id", "webhook_token"]
+        cfg["sparky_account_id"] = cfg.get("account_id", "") or ""
+        cfg["ebk_account_id"] = (env_read("EBK_ACCOUNT_ID")
+                                 if os.path.exists(ENV_PATH) else "") or ""
+        cfg["ebk_url"] = (env_read("EBK_URL")
+                          if os.path.exists(ENV_PATH) else "") or ""
+        cfg["ebk_token"] = (env_read("EBK_TOKEN")
+                            if os.path.exists(ENV_PATH) else "") or ""
+    else:
+        required = ["ebk_url", "ebk_token", "account_id", "webhook_token"]
+        cfg["ebk_account_id"] = cfg.get("account_id", "") or ""
+        cfg["sparky_account_id"] = (env_read("SPARKY_ACCOUNT_ID")
+                                    if os.path.exists(ENV_PATH) else "") or ""
+        cfg["sparky_url"] = (env_read("SPARKY_URL")
+                             if os.path.exists(ENV_PATH) else "") or ""
+        cfg["sparky_user"] = (env_read("SPARKY_USER")
+                              if os.path.exists(ENV_PATH) else "") or ""
+        cfg["sparky_pass"] = (env_read("SPARKY_PASS")
+                              if os.path.exists(ENV_PATH) else "") or ""
+        cfg["sparky_account_name"] = (env_read("SPARKY_ACCOUNT_NAME")
+                                      if os.path.exists(ENV_PATH) else "") or ""
     if use_pp:
         required = ["paperless_url", "paperless_token"] + required
     for key in required:
@@ -2338,6 +2545,10 @@ def do_save(cfg):
     if use_pp:
         cfg["paperless_url"] = cfg["paperless_url"].rstrip("/")
     cfg["ebk_url"] = cfg["ebk_url"].rstrip("/")
+    if target == "sparky":
+        if not cfg["sparky_url"].startswith("http"):
+            cfg["sparky_url"] = "http://" + cfg["sparky_url"]
+        cfg["sparky_url"] = cfg["sparky_url"].rstrip("/")
     # TLS wie beim Verbindungstest: Adressen, die das Zertifikat nicht
     # abdeckt (z.B. IP statt Hostname), auf den Zertifikatsnamen umschreiben
     # (inkl. /etc/hosts-Eintrag und CA-Bundle), damit der Dienst nie eine
@@ -2352,6 +2563,11 @@ def do_save(cfg):
     if more:
         notes.extend(more)
     cfg["ebk_url"] = fixed_url
+    if target == "sparky" and cfg["sparky_url"]:
+        fixed_url, more = resolve_tls(cfg["sparky_url"])
+        if more:
+            notes.extend(more)
+        cfg["sparky_url"] = fixed_url
     cfg.setdefault("tag_name", "Paperless")
     cfg.setdefault("default_category", "")
     cfg.setdefault("category_map", "[]")
@@ -2436,6 +2652,8 @@ def do_test(keep):
             return result
     else:
         result["paperless_read"] = None
+    if (env_read("BOOKING_TARGET") or "ebk").strip().lower() == "sparky":
+        return do_test_sparky(result, keep)
     auth = {"Authorization": "Bearer " + ebk_tok, "X-Timezone-Name": tz}
     cat_id = None
     st, body = call_api("GET", ebk_url + "/api/v1/transaction/categories/list.json", auth)
@@ -2513,7 +2731,11 @@ def do_log():
     """
     out = {"ok": False, "items": [], "dry_run": None}
     out["dry_run"] = (env_read("DRY_RUN") or "true").lower() != "false"
-    if not env_read("EBK_URL"):
+    if (env_read("BOOKING_TARGET") or "ebk").strip().lower() == "sparky":
+        if not env_read("SPARKY_URL"):
+            out["error"] = "not configured yet"
+            return out
+    elif not env_read("EBK_URL"):
         out["error"] = "not configured yet"
         return out
     try:
@@ -3063,7 +3285,19 @@ de: {
   use_pp_lbl: "Paperless-ngx einrichten (Dokumente &#8594; Buchungen \u00fcber den Webhook)",
   use_pp_toggle: "Paperless-ngx nutzen",
   use_mi_lbl: "Mail-Import einrichten (Rechnungen aus dem Postfach buchen)",
-  use_ebk_note: "ezBookkeeping wird immer ben\u00f6tigt - dort landen die Buchungen.",
+  use_tgt_note: "Das ausgew\u00e4hlte Buchungsziel erh\u00e4lt die Buchungen aus Paperless-ngx und dem Mail-Import. Beim Umschalten bleiben die Zugangsdaten beider Dienste erhalten.",
+  nav_booking: "Buchhaltung",
+  tgt_lbl: "Buchungsziel",
+  tgt_ebk: "ezBookkeeping (API-Token)",
+  tgt_sparky: "SparkyBudget (Web-Login)",
+  sparky: "SparkyBudget",
+  sp_user: "Benutzername",
+  sp_pass: "Passwort (SparkyBudget)",
+  sp_cred_hint: "Web-Login von SparkyBudget (in dessen .env gesetzt: SPARKY_USER / SPARKY_PASS). SparkyBudget hat keine API-Tokens - die Br\u00fccke meldet sich mit diesem Login an.",
+  sp_ok: "OK - Login funktioniert, {a} Konten, {c} Unterkategorien geladen.",
+  acc_lbl_sparky: "Konto f\u00fcr Ausgaben (SparkyBudget)",
+  cat_hint_sparky: "SparkyBudget arbeitet mit <b>Unterkategorien</b> - die Buchung setzt die Unterkategorie direkt, der Payee ist der Absender.",
+  ct_sparky_nodel: "Testbuchung bleibt in SparkyBudget sichtbar (kein L\u00f6sch-Endpunkt) - bei Bedarf dort entfernen.",
   use_mi_note: "Mail-Konto und Import-Regeln richtest du nach dem Speichern ein: Einstellungen &#8594; Mail (Postfach) und Einstellungen &#8594; Mail-Import (Regeln). Der Haken aktiviert den Import bereits; Absender/Keywords bleiben dabei als Ein-/Aus-Schalter ohne Datenverlust umstellbar.",
   nav_pp: "Paperless-ngx",
   nav_ebk: "ezBookkeeping",
@@ -3368,7 +3602,19 @@ en: {
   use_pp_lbl: "Set up Paperless-ngx (documents &#8594; bookings via the webhook)",
   use_pp_toggle: "Use Paperless-ngx",
   use_mi_lbl: "Set up mail import (book invoices from the mailbox)",
-  use_ebk_note: "ezBookkeeping is always required - that is where the bookings go.",
+  use_tgt_note: "The selected booking target receives the bookings from Paperless-ngx and the mail import. Switching keeps the credentials of both services.",
+  nav_booking: "Booking",
+  tgt_lbl: "Booking target",
+  tgt_ebk: "ezBookkeeping (API token)",
+  tgt_sparky: "SparkyBudget (web login)",
+  sparky: "SparkyBudget",
+  sp_user: "Username",
+  sp_pass: "Password (SparkyBudget)",
+  sp_cred_hint: "SparkyBudget web login (set in its .env: SPARKY_USER / SPARKY_PASS). SparkyBudget has no API tokens - the bridge logs in with these credentials.",
+  sp_ok: "OK - login works, {a} accounts, {c} sub-categories loaded.",
+  acc_lbl_sparky: "Account for expenses (SparkyBudget)",
+  cat_hint_sparky: "SparkyBudget works with <b>sub-categories</b> - the booking sets the sub-category directly, the payee is the correspondent.",
+  ct_sparky_nodel: "Test booking stays visible in SparkyBudget (no delete endpoint) - remove it there if needed.",
   use_mi_note: "Mail account and import rules are configured after saving: Settings &#8594; Mail (mailbox) and Settings &#8594; Mail-Import (rules). The checkbox enables the import right away; senders/keywords stay switchable on/off without data loss.",
   nav_pp: "Paperless-ngx",
   nav_ebk: "ezBookkeeping",
@@ -3717,7 +3963,7 @@ function applyI18n(){
   document.getElementById("mailTest").textContent = t("mail_test");
   document.getElementById("navMailImport").textContent = t("mi_nav");
   document.getElementById("navPaperless").textContent = t("nav_pp");
-  document.getElementById("navEbk").textContent = t("nav_ebk");
+  document.getElementById("navEbk").textContent = t("nav_booking");
   document.getElementById("navBackup").textContent = t("bu_nav");
   document.getElementById("buHint").textContent = t("bu_hint");
   document.getElementById("buCreate").textContent = t("bu_create");
@@ -4496,7 +4742,10 @@ function svcSelectCard(){
   return '<div class="card"><h2>' + t("use_title") + '</h2>' +
    '<div class="check"><input type="checkbox" id="usePp"' + (data.usePp !== false ? " checked" : "") + '><label style="margin:0" for="usePp">' + t("use_pp_lbl") + '</label></div>' +
    '<div class="check"><input type="checkbox" id="useMi"' + (data.useMi ? " checked" : "") + '><label style="margin:0" for="useMi">' + t("use_mi_lbl") + '</label></div>' +
-   '<div class="hint">' + t("use_ebk_note") + '</div>' +
+   '<div style="margin-top:10px"><label>' + t("tgt_lbl") + '</label>' +
+   '<div class="check"><input type="radio" name="btarget" id="tgtEbk" value="ebk"' + (bookingTarget() !== "sparky" ? ' checked' : '') + '><label style="margin:0" for="tgtEbk">' + t("tgt_ebk") + '</label></div>' +
+   '<div class="check"><input type="radio" name="btarget" id="tgtSparky" value="sparky"' + (bookingTarget() === "sparky" ? ' checked' : '') + '><label style="margin:0" for="tgtSparky">' + t("tgt_sparky") + '</label></div></div>' +
+   '<div class="hint">' + t("use_tgt_note") + '</div>' +
    '<div class="hint' + (data.useMi ? "" : " hidden") + '" id="useMiNote">' + t("use_mi_note") + '</div>' +
    '</div>';
 }
@@ -4507,6 +4756,20 @@ function ppSectionHtml(){
    '<div><label>' + t("api_token") + '</label><input type="password" id="ppTok"></div></div>' +
    '<div class="hint">' + t("pp_tok_hint") + '</div>' +
    '<button id="ppTest">' + t("test_conn") + '</button><div id="ppStatus" class="status"></div>';
+}
+
+function bookingTarget(){
+  if (data.target) return data.target;
+  return (((data.state || {}).config || {}).booking_target) || "ebk";
+}
+
+function sparkySectionHtml(){
+  return '<h3>' + t("sparky") + '</h3>' +
+   '<div class="row"><div><label>' + t("url") + '</label><input type="text" id="spUrl" placeholder="http://192.168.1.50:5050 or http://sparkybudget.example.com"></div></div>' +
+   '<div class="row"><div><label>' + t("sp_user") + '</label><input type="text" id="spUser" autocomplete="off"></div>' +
+   '<div><label>' + t("sp_pass") + '</label><input type="password" id="spPass" autocomplete="new-password"></div></div>' +
+   '<div class="hint">' + t("sp_cred_hint") + '</div>' +
+   '<button id="spTest">' + t("test_conn") + '</button><div id="spStatus" class="status"></div>';
 }
 
 function ebkSectionHtml(){
@@ -4579,7 +4842,7 @@ function testPartHtml(configured){
 function rerenderWizard(){
   // Dienstauswahl umschalten: eingegebene Werte ueber den Re-Render retten
   const keep = {};
-  ["ppUrl","ppTok","ebkUrl","ebkTok","tokExp","tag","reqtype","tz","wtok","maxEur","acc","defcat"].forEach(id => {
+  ["ppUrl","ppTok","ebkUrl","ebkTok","tokExp","spUrl","spUser","spPass","tag","reqtype","tz","wtok","maxEur","acc","defcat"].forEach(id => {
     const el = document.getElementById(id);
     if (el) keep[id] = el.value;
   });
@@ -4611,13 +4874,13 @@ function render(){
      '<button class="sec" id="scan">' + t("scan_btn") + '</button>' +
      '<div id="scanout" class="status"></div>' +
      (usePp ? '<hr>' + ppSectionHtml() : '') +
-     '<hr>' + ebkSectionHtml() +
+     '<hr>' + (bookingTarget() === "sparky" ? sparkySectionHtml() : ebkSectionHtml()) +
      (data.useMi ? '<div class="hint">' + t("use_mi_note") + '</div>' : '') +
      '</div>';
     html += '<div class="card"><h2>2 &#183; ' + t("steps")[1] + '</h2>' +
-     '<div class="row"><div><label>' + t("acc_lbl") + '</label><select id="acc"></select></div>' +
+     '<div class="row"><div><label>' + t(bookingTarget() === "sparky" ? "acc_lbl_sparky" : "acc_lbl") + '</label><select id="acc"></select></div>' +
      '<div><label>' + t("defcat_lbl") + '</label><select id="defcat"></select></div></div>' +
-     '<div class="hint">' + t("cat_hint") + '</div>' +
+     '<div class="hint">' + t(bookingTarget() === "sparky" ? "cat_hint_sparky" : "cat_hint") + '</div>' +
      (usePp ? catSectionHtml() : '') +
      (usePp ? docFieldsHtml() : '') +
      '<div class="row"><div><label>' + t("tz_lbl") + '</label><input type="text" id="tz" value="Europe/Berlin"></div></div>' +
@@ -4683,10 +4946,14 @@ function render(){
      '<div id="wfCfg">' + wfHtml() + '</div>' +
      '</div>';
     ebkBody.innerHTML =
-     '<hr>' + ebkSectionHtml() + '<hr>' +
-     '<div class="row"><div><label>' + t("acc_lbl") + '</label><select id="acc"></select></div>' +
+     '<div><label>' + t("tgt_lbl") + '</label>' +
+     '<div class="check"><input type="radio" name="btargetCfg" id="tgtEbkCfg" value="ebk"' + (bookingTarget() !== "sparky" ? ' checked' : '') + '><label style="margin:0" for="tgtEbkCfg">' + t("tgt_ebk") + '</label></div>' +
+     '<div class="check"><input type="radio" name="btargetCfg" id="tgtSparkyCfg" value="sparky"' + (bookingTarget() === "sparky" ? ' checked' : '') + '><label style="margin:0" for="tgtSparkyCfg">' + t("tgt_sparky") + '</label></div></div>' +
+     '<div class="hint">' + t("use_tgt_note") + '</div>' +
+     '<hr>' + (bookingTarget() === "sparky" ? sparkySectionHtml() : ebkSectionHtml()) + '<hr>' +
+     '<div class="row"><div><label>' + t(bookingTarget() === "sparky" ? "acc_lbl_sparky" : "acc_lbl") + '</label><select id="acc"></select></div>' +
      '<div><label>' + t("defcat_lbl") + '</label><select id="defcat"></select></div></div>' +
-     '<div class="hint">' + t("cat_hint") + '</div>' +
+     '<div class="hint">' + t(bookingTarget() === "sparky" ? "cat_hint_sparky" : "cat_hint") + '</div>' +
      '<div class="row"><div><label>' + t("tz_lbl") + '</label><input type="text" id="tz" value="Europe/Berlin"></div></div>' +
      maxHtml() +
      '<div class="check"><input type="checkbox" id="dry"><label style="margin:0" for="dry">' + t("dry_lbl") + '</label></div>' +
@@ -4704,6 +4971,10 @@ function render(){
       if (up) up.onchange = function(){ data.usePp = this.checked; rerenderWizard(); };
       const um = document.getElementById("useMi");
       if (um) um.onchange = function(){ data.useMi = this.checked; rerenderWizard(); };
+      ["tgtEbk","tgtSparky"].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.onchange = function(){ data.target = this.value; rerenderWizard(); };
+      });
       document.getElementById("scan").onclick = () => scanNet("scanout", "ppUrl", "ebkUrl");
       document.getElementById("save").onclick = () => save("saveStatus");
       document.getElementById("finish").onclick = finish;
@@ -4716,9 +4987,14 @@ function render(){
       };
       document.getElementById("ppSave").onclick = () => save("ppSaveStatus");
       document.getElementById("ebkSave").onclick = () => save("ebkSaveStatus");
+      ["tgtEbkCfg","tgtSparkyCfg"].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.onchange = function(){ data.target = this.value; render(); };
+      });
     }
     if (document.getElementById("ppTest")) document.getElementById("ppTest").onclick = testPp;
     if (document.getElementById("ebkTest")) document.getElementById("ebkTest").onclick = testEbk;
+    if (document.getElementById("spTest")) document.getElementById("spTest").onclick = testSparky;
     if (document.getElementById("catLoad")) document.getElementById("catLoad").onclick = loadCorrespondents;
     if (document.getElementById("wgen")) document.getElementById("wgen").onclick = genTok;
     if (document.getElementById("ctest")) document.getElementById("ctest").onclick = ctest;
@@ -4879,6 +5155,35 @@ async function testEbk(){
   }
   updateSummary();
 }
+async function testSparky(){
+  const st = document.getElementById("spStatus");
+  if (!st) return;
+  st.textContent = t("testing");
+  const r = await api("/api/check/sparky",
+    {url: document.getElementById("spUrl").value.trim(),
+     user: document.getElementById("spUser").value.trim(),
+     password: document.getElementById("spPass").value.trim()});
+  if (r.ok){
+    document.getElementById("spUrl").value = r.url;
+    data.sparky = {url: r.url, user: document.getElementById("spUser").value.trim()};
+    data.accounts = r.accounts || [];
+    data.accNames = {};
+    (r.accounts || []).forEach(a => { data.accNames[String(a.id)] = a.name || ""; });
+    data.categories = r.categories || [];
+    fillSelect("acc", data.accounts, t("choose_acc"));
+    fillSelect("defcat", data.categories, t("no_cat"));
+    if (data.correspondents) renderCatRows();
+    st.className = "status ok";
+    st.textContent = tf("sp_ok", {a: data.accounts.length, c: data.categories.length}) +
+      (r.notes && r.notes.length ? " " + r.notes.join(" ") : "");
+  } else {
+    st.className = "status err";
+    st.textContent = (r.error || "failed") +
+      (r.notes && r.notes.length ? " " + r.notes.join(" ") : "");
+  }
+  updateSummary();
+}
+
 async function loadCorrespondents(){
   const out = document.getElementById("catRows");
   if (!(data.categories || []).length){
@@ -5048,7 +5353,13 @@ function cfg(){
     dry_run: chk("dry", true),
     amount_strict: chk("strict", true),
     max_booking_eur: g("maxEur").trim() || "0",
-    update_channel: g("selChan") || "main"
+    update_channel: g("selChan") || "main",
+    booking_target: bookingTarget(),
+    sparky_url: g("spUrl").trim(),
+    sparky_user: g("spUser").trim(),
+    sparky_pass: g("spPass").trim(),
+    account_name: bookingTarget() === "sparky"
+      ? ((data.accNames || {})[String(g("acc"))] || "") : ""
   };
   // Assistent: der Mail-Import-Haken aktiviert den Import dauerhaft;
   // im Betrieb verwaltet die Mail-Import-Seite den Schalter selbst
@@ -5064,7 +5375,9 @@ function updateSummary(){
   const c = cfg();
   sumEl.textContent =
     "Paperless:     " + c.paperless_url + "\n" +
-    "ezBookkeeping: " + c.ebk_url + "\n" +
+    (bookingTarget() === "sparky"
+      ? "SparkyBudget:  " + c.sparky_url
+      : "ezBookkeeping: " + c.ebk_url) + "\n" +
     "Account ID:    " + c.account_id + "\n" +
     "Dry-Run:       " + (c.dry_run ? "yes" : "no") + "\n" +
     "Token bis:     " + (c.ebk_token_expiry ? c.ebk_token_expiry + " (" + (document.getElementById("tokExp").value || "?") + "d)" : "-") + "\n" +
@@ -5136,6 +5449,7 @@ async function ctest(){
     msg += t("ct_pp") + ": " + (r.paperless_read ? t("ct_ok") : t("ct_fail")) + " | ";
   msg += t("ct_book") + ": " + (r.booked_id ? tf("ct_created", {i: r.booked_id}) : t("ct_fail"));
   if (r.deleted !== undefined) msg += " | " + (r.deleted ? t("ct_del") : t("ct_nodel"));
+  if (r.no_delete) msg += " | " + t("ct_sparky_nodel");
   msg += extra;
   const ppOk = r.paperless_read === null || r.paperless_read === undefined || r.paperless_read;
   st.className = "status " + (r.booked_id && ppOk ? "ok" : "err");
@@ -5448,6 +5762,8 @@ function prefillForm(){
   if (!c) return;
   if (c.paperless_url) document.getElementById("ppUrl").value = c.paperless_url;
   if (c.ebk_url) document.getElementById("ebkUrl").value = c.ebk_url;
+  if (c.sparky_url){ const el = document.getElementById("spUrl"); if (el) el.value = c.sparky_url; }
+  if (c.sparky_user){ const el = document.getElementById("spUser"); if (el) el.value = c.sparky_user; }
   if (typeof c.max_booking_eur !== "undefined")
     document.getElementById("maxEur").value = c.max_booking_eur || "0";
   document.getElementById("tag").value = c.tag_name || "Paperless";
@@ -5458,7 +5774,7 @@ function prefillForm(){
     document.getElementById("dry").checked = !!data.state.dry_run;
   if (c.amount_strict !== undefined) document.getElementById("strict").checked = !!c.amount_strict;
   if (c.update_channel) document.getElementById("selChan").value = c.update_channel;
-  ["ppTok", "ebkTok", "wtok"].forEach(id => {
+  ["ppTok", "ebkTok", "spPass", "wtok"].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.placeholder = t("tok_kept");
   });
@@ -5471,9 +5787,16 @@ async function loadEbkLists(c){
   // Auswahl wiederherstellen. Keine Statusmeldungen - der manuelle
   // Verbindungstest zeigt Fehler im Detail.
   try {
-    const r = await api("/api/check/ebk", {url: "", token: ""});
+    const sparky = ((c || {}).booking_target || "ebk") === "sparky";
+    const r = sparky
+      ? await api("/api/check/sparky", {url: "", user: "", password: ""})
+      : await api("/api/check/ebk", {url: "", token: ""});
     if (!r.ok) return;
     data.accounts = r.accounts || [];
+    if (sparky){
+      data.accNames = {};
+      (r.accounts || []).forEach(a => { data.accNames[String(a.id)] = a.name || ""; });
+    }
     data.categories = r.categories || [];
     fillSelect("acc", data.accounts, t("choose_acc"));
     fillSelect("defcat", data.categories, t("no_cat"));
@@ -5488,12 +5811,16 @@ async function loadEbkLists(c){
       const cat = data.categories.find(x =>
         (x.bare || "").toLowerCase() === String(c.default_category).toLowerCase());
       if (cat) defcat.value = cat.id;
-    } else {
+    } else if (!sparky) {
       const misc = data.categories.find(x =>
         (x.name || "").trim().toLowerCase() === "verschiedenes > andere ausgaben");
       if (misc) defcat.value = misc.id;
     }
-    if (r.url) document.getElementById("ebkUrl").value = r.url;
+    if (r.url && !sparky) document.getElementById("ebkUrl").value = r.url;
+    if (sparky && r.url){
+      const el = document.getElementById("spUrl"); if (el) el.value = r.url;
+      if (c.sparky_user){ const u = document.getElementById("spUser"); if (u) u.value = c.sparky_user; }
+    }
     updateSummary();
   } catch (e) { /* still leer - Verbindungstest zeigt Details */ }
 }
@@ -5767,7 +6094,13 @@ class Handler(BaseHTTPRequestHandler):
                     "use_paperless": (env_read("PAPERLESS_ENABLED") or "true")
                                      .strip().lower() not in ("0", "false", "no", "off"),
                     "ebk_url": env_read("EBK_URL"),
-                    "account_id": env_read("EBK_ACCOUNT_ID"),
+                    "account_id": (env_read("SPARKY_ACCOUNT_ID")
+                                   if (env_read("BOOKING_TARGET") or "ebk").strip().lower() == "sparky"
+                                   else env_read("EBK_ACCOUNT_ID")),
+                    "booking_target": env_read("BOOKING_TARGET") or "ebk",
+                    "sparky_url": env_read("SPARKY_URL") or "",
+                    "sparky_user": env_read("SPARKY_USER") or "",
+                    "sparky_account_name": env_read("SPARKY_ACCOUNT_NAME") or "",
                     "default_category": env_read("EBK_DEFAULT_CATEGORY"),
                     "category_map": env_read("CATEGORY_MAP") or "[]",
                     "tag_name": env_read("EBK_TAG_NAME") or "Paperless",
@@ -6018,6 +6351,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(403, {"error": "no permission for the service configuration"})
                 return
             self._json(200, do_check_ebk(payload.get("url", ""), payload.get("token", "")))
+        elif self.path == "/api/check/sparky":
+            if not self._perm("services"):
+                self._json(403, {"error": "no permission for the service configuration"})
+                return
+            self._json(200, do_check_sparky(payload.get("url", ""),
+                                            payload.get("user", ""),
+                                            payload.get("password", "")))
         elif self.path == "/api/save":
             if not self._perm("services"):
                 self._json(403, {"error": "no permission for the service configuration"})

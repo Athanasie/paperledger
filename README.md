@@ -9,8 +9,9 @@ English | [Deutsch](README_DE.md) | [Changelog](CHANGELOG.md)
 
 A small, self-hosted service that automatically books invoices and receipts
 from document management into your bookkeeping — currently from
-Paperless-ngx into ezBookkeeping. It runs entirely locally in your own
-network and requires neither cloud services nor AI models.
+Paperless-ngx into ezBookkeeping or SparkyBudget (selectable booking
+target). It runs entirely locally in your own network and requires
+neither cloud services nor AI models.
 
 ```
 Mail attachment (PDF)
@@ -23,9 +24,9 @@ Bridge service (this script)
    |  1. load document + OCR text via the Paperless REST API
    |  2. extract amount and date from the OCR text (rules, no LLM)
    |  3. assign a category based on the correspondent
-   |  4. create the booking via the ezBookkeeping REST API
+   |  4. create the booking (ezBookkeeping REST API or SparkyBudget)
       v
-ezBookkeeping (expense with tag "Paperless")
+ezBookkeeping / SparkyBudget (expense, category per correspondent)
 ```
 
 ## Features
@@ -138,7 +139,16 @@ Copy `.env.example` to `.env` and fill in your values:
 | `WEBHOOK_TOKEN` | yes | Secret for the webhook (header `X-Webhook-Token`) |
 | `PAPERLESS_URL` | yes | Base URL of the Paperless-ngx instance |
 | `PAPERLESS_TOKEN` | yes | Paperless API token |
-| `EBK_URL` | yes | Base URL of the ezBookkeeping instance |
+| `BOOKING_TARGET` | no | `ebk` (default) or `sparky`: which service receives the bookings |
+| `EBK_URL` | yes\* | Base URL of the ezBookkeeping instance |
+| `SPARKY_URL` | yes\* | Base URL of the SparkyBudget instance |
+| `SPARKY_USER` / `SPARKY_PASS` | yes\* | SparkyBudget web login (SparkyBudget has no API tokens) |
+| `SPARKY_ACCOUNT_ID` | yes\* | SparkyBudget account (AccountID) expenses are booked to |
+| `SPARKY_ACCOUNT_NAME` | no | Display name of that account (filled automatically) |
+
+\* required for the selected booking target only; the credentials of the
+other target stay stored, so you can switch back and forth without data
+loss.
 | `EBK_TOKEN` | yes | ezBookkeeping API token (Bearer) |
 | `EBK_TOKEN_EXPIRY` | no | Expiry date (YYYY-MM-DD) of the EBK token; the setup page shows a countdown and warns in time |
 | `EBK_ACCOUNT_ID` | yes | ID of the account expenses are booked to |

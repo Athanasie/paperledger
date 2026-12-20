@@ -10,6 +10,16 @@ and this project adheres to
 
 ### Added
 
+- SparkyBudget as an alternative booking target: the booking target
+  (ezBookkeeping or SparkyBudget) is selectable in the first-run wizard
+  and on the new "Booking" settings tab - switching keeps the
+  credentials of both services. SparkyBudget has no API tokens: the
+  bridge logs in with the web login (SPARKY_USER/SPARKY_PASS) and books
+  via /addTransaction, setting the sub-category directly (the payee is
+  the correspondent); expenses are booked negative like a bank account.
+  Accounts and sub-categories load via the web UI's JSON endpoints.
+  Connection test with 0.01 EUR test booking (SparkyBudget has no
+  delete endpoint - the test booking stays visible and is labelled).
 - Reliable update popup: the update command only started writing its
   notice marker in 0.0.9o, so the first update after that feature ran
   with the old command and showed no popup. The server now tracks the
