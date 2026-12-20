@@ -40,13 +40,64 @@ ezBookkeeping / SparkyBudget (expense, category per correspondent)
 
 ## Screenshots
 
-**Setup page: URLs and API tokens are validated live, with hints on
-where to find each token**
-![Setup page: services step with live validation](docs/img/setup-services.png)
+**Login: e-mail + password (optional 2FA); the account is created on the
+first visit**
+![Login](docs/img/login.png)
 
-**Options: update channel, "Latest changes" and the one-click update
-(including the switch back to the latest Main release)**
-![Options: update channel, latest changes, perform update](docs/img/options-update.png)
+**Initial setup: pick the services you use, enter URLs and tokens -
+everything is validated live**
+![Initial setup](docs/img/setup-initial.png)
+
+**Main page of a configured instance: connection test with a 0.01 EUR
+test booking, history and the activity log**
+![Main page](docs/img/main-page.png)
+
+**Connection test: Paperless-ngx read access, 0.01 EUR test booking and
+the workflow instructions**
+![Connection test](docs/img/connection-test.png)
+
+**History: the last bookings made by the bridge**
+![History](docs/img/history.png)
+
+**Settings - general: language, appearance, token expiry warning and the
+reset (signal red)**
+![Settings: general](docs/img/settings-general.png)
+
+**Settings - reset: deletes the whole service configuration; the opt-in
+checkboxes additionally remove mail account, booking history, backups
+or the auto-update timer**
+![Settings: reset](docs/img/settings-reset.png)
+
+**Settings - account: own e-mail/password, 2FA and further accounts
+with their permissions**
+![Settings: account](docs/img/settings-account.png)
+
+**Settings - mail account: SMTP for sending (password reset mails),
+IMAP for the invoice import, with a send/receive test**
+![Settings: mail](docs/img/settings-mail.png)
+
+**Settings - mail import: check interval, blacklist, subject keywords
+and a dry analysis without booking**
+![Settings: mail import](docs/img/settings-mailimport.png)
+
+**Settings - Paperless-ngx: optional, toggleable without losing the
+stored data**
+![Settings: Paperless-ngx](docs/img/settings-paperless.png)
+
+**Settings - booking: target (ezBookkeeping, SparkyBudget or both),
+accounts, default categories and the per-sender rules**
+![Settings: booking](docs/img/settings-booking.png)
+
+**Settings - backups: create, restore, rename and delete**
+![Settings: backups](docs/img/settings-backups.png)
+
+**Settings - updates: channel, one-click update, automatic updates with
+frequency and time**
+![Settings: updates](docs/img/settings-updates.png)
+
+**Workflow instructions for the Paperless-ngx webhook (with copyable
+placeholders)**
+![Workflow instructions for Paperless-ngx](docs/img/workflow-instructions.png)
 
 **Activity log: webhooks received, documents processed, bookings and
 update runs - nothing is read from Paperless-ngx or ezBookkeeping**

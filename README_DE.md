@@ -40,12 +40,64 @@ ezBookkeeping (Ausgangsbuchung mit Tag "Paperless")
 
 ## Screenshots
 
-**Einrichtung: Kategorie je Absender mit Top-5-Vorschlägen - statt das
-CATEGORY_MAP-JSON von Hand zu schreiben**
-![Kategorie je Absender mit Vorschlägen](docs/img/booking-categories.png)
+**Login: E-Mail + Passwort (optional 2FA); der Account wird beim ersten
+Besuch angelegt**
+![Login](docs/img/login.png)
 
-**Workflow-Anleitung für Paperless-ngx (Schritt 4 der Einrichtung, mit
-kopierfertigen Platzhaltern)**
+**Ersteinrichtung: Dienste wählen, URLs und Token eintragen - alles
+wird live geprüft**
+![Ersteinrichtung](docs/img/setup-initial.png)
+
+**Hauptseite einer konfigurierten Instanz: Verbindungstest mit
+0,01-EUR-Testbuchung, Verlauf und Protokoll**
+![Hauptseite](docs/img/main-page.png)
+
+**Verbindungstest: Paperless-Lesezugriff, 0,01-EUR-Testbuchung und die
+Workflow-Anleitung**
+![Verbindungstest](docs/img/connection-test.png)
+
+**Verlauf: die letzten Buchungen der Brücke**
+![Verlauf](docs/img/history.png)
+
+**Einstellungen - Allgemein: Sprache, Erscheinungsbild, Warnfrist für
+den Token und der Reset (Signalfarbe Rot)**
+![Einstellungen: Allgemein](docs/img/settings-general.png)
+
+**Einstellungen - Reset: löscht die komplette Dienst-Konfiguration; die
+Opt-In-Häkchen entfernen zusätzlich Mail-Konto, Buchungsverlauf,
+Backups oder den Auto-Update-Timer**
+![Einstellungen: Reset](docs/img/settings-reset.png)
+
+**Einstellungen - Account: eigene E-Mail/Passwort, 2FA und weitere
+Accounts mit ihren Rechten**
+![Einstellungen: Account](docs/img/settings-account.png)
+
+**Einstellungen - Mail-Konto: SMTP zum Senden (Passwort-Reset-Mails),
+IMAP für den Rechnungs-Import, mit Sende-/Empfangstest**
+![Einstellungen: Mail](docs/img/settings-mail.png)
+
+**Einstellungen - Mail-Import: Prüfintervall, Blacklist,
+Betreff-Keywords und eine Analyse ohne Buchung**
+![Einstellungen: Mail-Import](docs/img/settings-mailimport.png)
+
+**Einstellungen - Paperless-ngx: optional, ohne Verlust der
+gespeicherten Daten ein-/ausschaltbar**
+![Einstellungen: Paperless-ngx](docs/img/settings-paperless.png)
+
+**Einstellungen - Buchhaltung: Ziel (ezBookkeeping, SparkyBudget oder
+beide), Konten, Standardkategorien und die Regeln je Absender**
+![Einstellungen: Buchhaltung](docs/img/settings-booking.png)
+
+**Einstellungen - Backups: anlegen, wiederherstellen, umbenennen und
+löschen**
+![Einstellungen: Backups](docs/img/settings-backups.png)
+
+**Einstellungen - Updates: Kanal, Update-Knopf, Auto-Updates mit
+Häufigkeit und Uhrzeit**
+![Einstellungen: Updates](docs/img/settings-updates.png)
+
+**Workflow-Anleitung für den Paperless-ngx-Webhook (mit kopierfertigen
+Platzhaltern)**
 ![Workflow-Anleitung für Paperless-ngx](docs/img/workflow-instructions.png)
 
 **Aktivitätsprotokoll: empfangene Webhooks, verarbeitete Dokumente,
