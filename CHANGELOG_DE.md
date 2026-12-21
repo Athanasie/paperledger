@@ -12,6 +12,14 @@ und dieses Projekt folgt
 
 ### Hinzugefügt
 ### Hinzugefügt
+- Behoben: Syntaxfehler auf der Einstellungsseite (seit 0.1.0i) - die
+  SparkyBudget-Hinweistexte (DE und EN) enthielten unescapepte
+  doppelte Anfuehrungszeichen in doppelten JavaScript-Strings; der
+  Browser brach das Parsen des gesamten Skripts ab ("missing } after
+  property list") und die Seite blieb leer. Die Anfuehrungszeichen
+  sind jetzt einfache. Zusaetzlich scannt die Release-Pipeline jeden
+  Uebersetzungswert vor dem Ausliefern auf unescapepte innere
+  Anfuehrungszeichen.
 - Mail-Import: Betreffs mit MIME encoded-words (=?UTF-8?B?...?=,
   Base64 - z.B. PayPal-Belege) werden VOR der Betreff-Keyword-Pruefung
   dekodiert. Zuvor wurde der rohe kodierte Betreff geprueft - die

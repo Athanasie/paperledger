@@ -10,6 +10,13 @@ and this project adheres to
 
 ### Added
 ### Added
+- Fixed: syntax error in the settings page (since 0.1.0i) - the
+  SparkyBudget hint texts (DE and EN) contained unescaped double
+  quotes inside double-quoted JavaScript strings; the browser aborted
+  parsing the whole script ("missing } after property list"), leaving
+  the page blank with an empty banner. The quotes are now plain
+  single quotes. Plus: the release pipeline now scans every
+  translation value for unescaped inner quotes before shipping.
 - Mail import: subjects with MIME encoded-words (=?UTF-8?B?...?=,
   base64 - e.g. PayPal receipts) are decoded BEFORE the subject-keyword
   check. Previously the raw encoded subject was checked, so the keywords
