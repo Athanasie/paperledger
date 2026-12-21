@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0o"
+VERSION="0.1.0p"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -1168,6 +1168,11 @@ class Config:
         self.state_db = os.environ.get("STATE_DB", "state.db")
         self.dry_run = os.environ.get("DRY_RUN", "").strip().lower() in ("1", "true", "yes", "on")
         self.strict_amount = os.environ.get("AMOUNT_STRICT", "true").strip().lower() not in ("0", "false", "no", "off")
+        # Kategorie-Heuristik (bekannte Absender + Inhalts-Keywords),
+        # abschaltbar - explizite Absender-Regeln schlagen sie immer.
+        self.category_hints = (
+            os.environ.get("CATEGORY_HINTS", "true").strip().lower()
+            not in ("0", "false", "no", "off"))
         self.category_map = self._parse_category_map(os.environ.get("CATEGORY_MAP", "").strip())
         # Standard-Unterkategorie fuer SparkyBudget: eigene Vorgabe, sonst
         # die gleiche wie bei ezBookkeeping (Namen muessen dort existieren).
@@ -1298,6 +1303,138 @@ def booking_fields(cfg, rule: dict, target: str):
     category = (rule.get("category") or cfg.default_category) or ""
     account = (rule.get("account_id") or cfg.ebk_account_id) or ""
     return category, account
+
+
+# ---------------------------------------------------------------------------
+# Kategorie-Erkennung (Heuristik, abschaltbar via CATEGORY_HINTS=false):
+# bekannte Absender und Inhalts-Keywords sagen die Kategorie-Absicht
+# ('food', 'drinks', ...) - aufgeloest gegen die Kategorienamen des
+# jeweiligen Buchungsziels. Explizite Absender-Regeln schlagen das immer.
+# ---------------------------------------------------------------------------
+
+SENDER_HINTS = [
+    ("lidl", "food"), ("rewe", "food"), ("netto", "food"), ("aldi", "food"),
+    ("edeka", "food"), ("penny", "food"), ("kaufland", "food"),
+    ("famila", "food"), ("tegut", "food"), ("globus", "food"),
+    ("flaschenpost", "drinks"), ("dursty", "drinks"),
+    ("rossmann", "drogerie"), ("müller", "drogerie"), ("budni", "drogerie"),
+    ("shell", "fuel"), ("aral", "fuel"), ("esso", "fuel"), ("jet", "fuel"),
+    ("o2", "telecom"), ("telekom", "telecom"), ("vodafone", "telecom"),
+    ("mnet", "telecom"),
+    ("zalando", "clothing"), ("h&m", "clothing"), ("c&a", "clothing"),
+    ("kik", "clothing"), ("ernsting", "clothing"),
+    ("apotheke", "pharmacy"), ("docmorris", "pharmacy"),
+    ("shop-apotheke", "pharmacy"),
+    ("mindfactory", "tech"), ("cyberport", "tech"),
+    ("notebooksbilliger", "tech"),
+    ("thalia", "books"), ("weltbild", "books"),
+]
+
+CONTENT_HINTS = [
+    ("shirt", "clothing"), ("hoodie", "clothing"), ("pullover", "clothing"),
+    ("jeans", "clothing"), ("jacke", "clothing"), ("schuhe", "clothing"),
+    ("sneaker", "clothing"), ("socken", "clothing"),
+    ("pizza", "food"), ("brot", "food"), ("milch", "food"), ("käse", "food"),
+    ("joghurt", "food"), ("obst", "food"), ("gemüse", "food"),
+    ("nudeln", "food"), ("banane", "food"), ("butter", "food"),
+    ("bier", "drinks"), ("cola", "drinks"), ("saft", "drinks"),
+    ("wein", "drinks"), ("sekt", "drinks"), ("limonade", "drinks"),
+    ("mineralwasser", "drinks"),
+    ("benzin", "fuel"), ("diesel", "fuel"), ("tanken", "fuel"),
+    ("strom", "utilities"), ("erdgas", "utilities"),
+    ("mobilfunk", "telecom"), ("datenvolumen", "telecom"),
+    ("laptop", "tech"), ("smartphone", "tech"), ("usb", "tech"),
+    ("taschenbuch", "books"), ("roman", "books"),
+]
+
+INTENT_WORDS = {
+    "food": ["lebensmittel", "einkauf", "supermarkt", "groceries",
+             "food", "nahrung", "vorrat"],
+    "drinks": ["getränk", "getraenk", "drinks"],
+    "clothing": ["kleidung", "mode", "clothing", "apparel", "textil"],
+    "drogerie": ["drogerie", "kosmetik", "hygiene", "pflege"],
+    "fuel": ["tanken", "kraftstoff", "fuel", "sprit", "tankstelle"],
+    "telecom": ["mobilfunk", "telefon", "telecom", "handy", "internet",
+                "netz"],
+    "tech": ["technik", "elektronik", "electronics", "computer",
+             "hardware"],
+    "pharmacy": ["apotheke", "pharmacy", "gesundheit", "arznei",
+                 "medikament"],
+    "books": ["bücher", "buecher", "books", "lektüre", "lektuere"],
+    "utilities": ["strom", "gas", "energie", "utilities", "versorger"],
+}
+
+
+def _intent_from_haystacks(haystacks, table):
+    """Erster Treffer aus der Hint-Tabelle; kurze Muster muessen als
+    eigenstaendiges Wort vorkommen (Token-Gleichheit), laengere duerfen
+    Substring sein."""
+    for hay in haystacks:
+        if not hay:
+            continue
+        low = str(hay).lower()
+        tokens = set(re.split(r"[^a-z0-9&]+", low))
+        for pattern, intent in table:
+            if pattern in tokens or (len(pattern) > 4 and pattern in low):
+                return intent
+    return ""
+
+
+def infer_intent(sender, title, text):
+    """(Intent, Quelle) - Absender-Muster gehen vor Inhalts-Keywords."""
+    intent = _intent_from_haystacks([sender], SENDER_HINTS)
+    if intent:
+        return intent, "sender"
+    intent = _intent_from_haystacks([title, text], CONTENT_HINTS)
+    if intent:
+        return intent, "content"
+    return "", ""
+
+
+def resolve_intent_category(intent, names):
+    """Intent -> passender Kategoriename (kleingeschrieben) oder ''."""
+    for name in names or []:
+        name = str(name).lower()
+        for word in INTENT_WORDS.get(intent, []):
+            if word in name:
+                return name
+    return ""
+
+
+def enrich_rule_with_hints(cfg, backends, rule, todo, sender, title, text):
+    """Regel um heuristisch erkannte Kategorien ergaenzen - nur fuer
+    Ziele ohne explizite Kategorie. Gibt die (ggf. kopierte) Regel
+    zurueck; alles Bestehende bleibt unberuehrt."""
+    if not getattr(cfg, "category_hints", True):
+        return rule
+    explicit = {
+        "ebk": (rule or {}).get("category", ""),
+        "sparky": (rule or {}).get("sparky_category", ""),
+        "firefly": (rule or {}).get("firefly_category", ""),
+    }
+    missing = [t for t in (todo or []) if not explicit.get(t)]
+    if not missing:
+        return rule
+    intent, source = infer_intent(sender, title, text)
+    if not intent:
+        return rule
+    pools = {}
+    if "ebk" in missing and backends.get("ebk"):
+        pools["ebk"] = backends["ebk"].categories().keys()
+    if "sparky" in missing and backends.get("sparky"):
+        pools["sparky"] = backends["sparky"].subcategories()
+    if "firefly" in missing and backends.get("firefly"):
+        pools["firefly"] = backends["firefly"].categories()
+    keys = {"ebk": "category", "sparky": "sparky_category",
+            "firefly": "firefly_category"}
+    for tgt, names in pools.items():
+        name = resolve_intent_category(intent, names)
+        if name:
+            rule = dict(rule or {})
+            rule[keys[tgt]] = name
+            LOG.info("Kategorie heuristisch erkannt (%s, Intent '%s') "
+                      "fuer Ziel %s: '%s'", source, intent, tgt, name)
+    return rule
 
 
 def pack_txids(txids) -> str:
@@ -2412,6 +2549,8 @@ def process_document(cfg: Config, state: State, backends: dict,
     targets = booking_targets(cfg, rule)
     booked = state.booked_targets(doc_id)
     todo = [t for t in targets if t not in booked]
+    rule = enrich_rule_with_hints(cfg, backends, rule, todo,
+                                  correspondent, title, content)
     if not todo:
         return {"status": "duplicate", "document_id": doc_id}
 
@@ -3021,6 +3160,8 @@ def process_mail(cfg: Config, state: State, backends, msg,
             # Modus 'auto' ohne PDF-Text: weiter mit dem Mailtext unten.
     if not text:
         text = mail_body_text(msg)
+    rule = enrich_rule_with_hints(cfg, backends, rule, todo,
+                                  from_addr, subject, text)
     amount_cents = extract_amount_cents(text, strict=cfg.strict_amount)
     invoice_date, invoice_time = extract_invoice_datetime(text)
     fallback_date = None
@@ -3711,6 +3852,28 @@ def selftest() -> int:
           booking_fields(_ff, {"firefly_category": "Reise",
                                "firefly_account_id": "9"}, "firefly"),
           ("Reise", "9"))
+    check("Hints: Absender Lidl -> food",
+          infer_intent("Netto Marken-Discount", "", "")[0], "food")
+    check("Hints: Absender Flaschenpost -> drinks",
+          infer_intent("flaschenpost GmbH", "", "")[0], "drinks")
+    check("Hints: Inhalt Shirt -> clothing",
+          infer_intent("", "Deine Bestellung", "1x Shirt, 1x Hose")[0],
+          "clothing")
+    check("Hints: Absender schlaegt Inhalt",
+          infer_intent("REWE Markt GmbH", "Shirt", "Pizza")[1], "sender")
+    check("Hints: Buchhaltung matcht nicht 'buch'",
+          infer_intent("", "Buchhaltung", "Zahlungsbuch")[0], "")
+    check("Hints: Aufloesung gegen Kategorienamen",
+          resolve_intent_category("food",
+                                  ["lebensmittel", "getränke", "kleidung"]),
+          "lebensmittel")
+    check("Hints: Aufloesung ohne Treffer leer",
+          resolve_intent_category("food", ["kleidung", "technik"]), "")
+    check("Hints: Regel mit Kategorie bleibt unberuehrt",
+          enrich_rule_with_hints(
+              types.SimpleNamespace(category_hints=True), {},
+              {"category": "Eigene", "match": ["X"]}, ["ebk"],
+              "Lidl", "", "").get("category"), "Eigene")
     check("Ziele: ebk-Standard",
           booking_targets(types.SimpleNamespace(booking_target="ebk"), {}),
           ["ebk"])
@@ -11284,7 +11447,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0o' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0p' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by
