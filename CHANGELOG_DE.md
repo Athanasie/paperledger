@@ -12,6 +12,14 @@ und dieses Projekt folgt
 
 ### Hinzugefügt
 ### Hinzugefügt
+- Sparky Budget: Konto je Absender. Die Absender-Tabelle auf der
+  Einstellungsseite 'Buchhaltung' erhält die Spalte "Konto
+  (SparkyBudget)" (sichtbar, sobald SparkyBudget als Buchungsziel aktiv
+  ist). Die Auswahl wird je Regel als sparky_account_id gespeichert und
+  der Brückendienst bucht den Absender in das gewählte Sparky-Konto
+  statt in das globale (SPARKY_ACCOUNT_ID). Bereits gespeicherte Regeln
+  behalten ihre Werte; Absender ohne Auswahl buchen weiter auf das
+  Standardkonto.
 - Nightly-only Test-Button auf der Mail-Import-Seite: "ALLE Mails
   verarbeiten" arbeitet jedes Mail im Postfach erneut ab - bewusst
   OHNE Dubletten-Schutz (Message-ID-Sperre und Unseen-Filter werden

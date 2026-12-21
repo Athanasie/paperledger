@@ -10,6 +10,14 @@ and this project adheres to
 
 ### Added
 ### Added
+- Sparky Budget: account per sender. The sender table on the 'Booking'
+  settings page gains an "Account (SparkyBudget)" column (shown whenever
+  SparkyBudget is active as a booking target). The selection is stored
+  per rule as sparky_account_id and the bridge books that sender into
+  the selected Sparky account instead of the global one
+  (SPARKY_ACCOUNT_ID). Rules stored earlier keep their values;
+  correspondents without a selection continue to book to the default
+  account.
 - Nightly-only test button on the mail import page: "Process ALL
   mails" re-processes every mail in the mailbox - deliberately WITHOUT
   the duplicate protection (message-ID lock and unseen filter are

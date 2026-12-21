@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0h"
+VERSION="0.1.0i"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -7192,6 +7192,7 @@ de: {
   tgt_std: "wie Standard",
   tgt_col: "Ziel",
   sp_cat_col: "Kategorie (SparkyBudget)",
+  sp_acc_col: "Konto (SparkyBudget)",
   sp_acc_lbl: "Konto f\u00fcr Ausgaben (SPARKY_ACCOUNT_ID)",
   sp_defcat_lbl: "Standard-Unterkategorie (SparkyBudget)",
   sparky: "SparkyBudget",
@@ -7264,7 +7265,7 @@ de: {
   defcat_lbl: "Standardkategorie f\u00fcr nicht zugeordnete Absender",
   cat_lbl: "Kategorie je Absender (statt CATEGORY_MAP-JSON)",
   cat_load: "Absender aus Paperless-ngx laden",
-  cat_hint2: "Die Absender werden aus Paperless-ngx geladen; die Kategorie wird anhand des Namens automatisch vorgeschlagen und kann je Absender umgestellt werden. Zusätzlich kann hier je Absender ein abweichendes ezBookkeeping-Konto gewählt werden - Absender ohne Konto-Auswahl werden auf das oben gewhlte Standardkonto gebucht. (Bestehende manuelle Regeln aus der gespeicherten Kategorie-Zuordnung werden beim Laden automatisch angewendet.)",
+  cat_hint2: "Die Absender werden aus Paperless-ngx geladen; die Kategorie wird anhand des Namens automatisch vorgeschlagen und kann je Absender umgestellt werden. Zusätzlich kann hier je Absender ein abweichendes ezBookkeeping-Konto gewählt werden - Absender ohne Konto-Auswahl werden auf das oben gewhlte Standardkonto gebucht. Je Absender l\u00e4sst sich auch ein abweichendes SparkyBudget-Konto w\u00e4hlen (Spalte "Konto (SparkyBudget)"). (Bestehende manuelle Regeln aus der gespeicherten Kategorie-Zuordnung werden beim Laden automatisch angewendet.)",
   cat_std: "(Standardkategorie)",
   cat_col_corr: "Absender",
   cat_col_cat: "Kategorie",
@@ -7537,6 +7538,7 @@ en: {
   tgt_std: "like default",
   tgt_col: "Target",
   sp_cat_col: "Category (SparkyBudget)",
+  sp_acc_col: "Account (SparkyBudget)",
   sp_acc_lbl: "Account for expenses (SPARKY_ACCOUNT_ID)",
   sp_defcat_lbl: "Default sub-category (SparkyBudget)",
   sparky: "SparkyBudget",
@@ -7609,7 +7611,7 @@ en: {
   defcat_lbl: "Default category for unmatched senders",
   cat_lbl: "Category per correspondent (instead of the CATEGORY_MAP JSON)",
   cat_load: "Load correspondents from Paperless-ngx",
-  cat_hint2: "The correspondents are loaded from Paperless-ngx; the category is suggested automatically by name and can be changed per correspondent. Additionally a different ezBookkeeping account can be selected per correspondent - correspondents without an account selection are booked to the default account chosen above. (Existing manual rules from the stored category map are applied automatically when loading.)",
+  cat_hint2: "The correspondents are loaded from Paperless-ngx; the category is suggested automatically by name and can be changed per correspondent. Additionally a different ezBookkeeping account can be selected per correspondent - correspondents without an account selection are booked to the default account chosen above. A different SparkyBudget account can be selected per correspondent as well (column "Account (SparkyBudget)"). (Existing manual rules from the stored category map are applied automatically when loading.)",
   cat_std: "(default category)",
   cat_col_corr: "Correspondent",
   cat_col_cat: "Category",
@@ -9266,12 +9268,13 @@ function renderCatRows(){
   const tgtSparky = activeSparky();
   data.catAssign = {};
   data.spCatAssign = {};
+  data.spAcctAssign = {};
   data.acctAssign = {};
   data.tgtAssign = {};
   let html = '<table class="log"><tr><th>' + t("cat_col_corr") + '</th><th>' +
     t("tgt_col") + '</th>' +
     (tgtEbk ? '<th>' + t("cat_col_cat") + '</th><th>' + t("acc_col") + '</th>' : '') +
-    (tgtSparky ? '<th>' + t("sp_cat_col") + '</th>' : '') + '</tr>';
+    (tgtSparky ? '<th>' + t("sp_cat_col") + '</th><th>' + t("sp_acc_col") + '</th>' : '') + '</tr>';
   data.correspondents.forEach((c, i) => {
     // Gespeicherte Regel (sofern vorhanden) wiederherstellen
     let rule = null;
@@ -9306,6 +9309,14 @@ function renderCatRows(){
       spsel = sr[0] || "";
     }
     data.spCatAssign[c.name] = spsel;
+    // SparkyBudget: Konto je Absender aus der gespeicherten Regel
+    let spasel = "";
+    if (rule && rule.sparky_account_id){
+      const sa = (data.spAccounts || [])
+        .find(x => String(x.id) === String(rule.sparky_account_id));
+      if (sa) spasel = String(sa.id);
+    }
+    data.spAcctAssign[c.name] = spasel;
     // Ziel je Absender ('' = wie das globale Buchungsziel)
     data.tgtAssign[c.name] = (rule && rule.target) || "";
     const opt = (x, selId) =>
@@ -9357,6 +9368,13 @@ function renderCatRows(){
           spSugg.map(x => opt(x, spsel)).join("") + "</optgroup>" : "") +
         "<optgroup label='" + esc(t("cat_all")) + "'>" +
           spRest.map(x => opt(x, spsel)).join("") + "</optgroup>" +
+        '</select></td><td>' +
+        '<select class="spAccSel" data-idx="' + i + '">' +
+        "<option value=''>" + esc(t("acc_std")) + "</option>" +
+        (data.spAccounts || []).map(a =>
+          "<option value='" + esc(String(a.id)) + "'" +
+          (String(a.id) === String(spasel) ? " selected" : "") +
+          ">" + esc(a.name) + "</option>").join("") +
         '</select></td>';
     }
     html += '</tr>';
@@ -9374,6 +9392,7 @@ function renderCatRows(){
   };
   wire("catSel", data.catAssign);
   wire("spCatSel", data.spCatAssign);
+  wire("spAccSel", data.spAcctAssign);
   wire("accSel", data.acctAssign);
   wire("tgtSel", data.tgtAssign);
   updateSummary();
@@ -9391,6 +9410,7 @@ function buildCatMap(){
   for (const corr of data.correspondents){
     const id = data.catAssign[corr.name];
     const spid = data.spCatAssign[corr.name];
+    const spaid = (data.spAcctAssign || {})[corr.name] || "";
     const cat = (data.categories || []).find(x => String(x.id) === String(id));
     const spcat = (data.spCategories || [])
       .find(x => String(x.id) === String(spid));
@@ -9400,6 +9420,7 @@ function buildCatMap(){
     const aid = data.acctAssign[corr.name];
     if (aid) rule.account_id = aid;
     if (spcat) rule.sparky_category = spcat.bare;
+    if (spaid) rule.sparky_account_id = spaid;
     if (tgt) rule.target = tgt;
     rules.push(rule);
   }
@@ -11004,7 +11025,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0h' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0i' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by
