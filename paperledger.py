@@ -1803,6 +1803,21 @@ def _html_to_text(h: str) -> str:
     return "\n".join(ln.strip() for ln in h.splitlines() if ln.strip())
 
 
+def decode_mime_header(raw: str) -> str:
+    """Dekodiert MIME encoded-words (=?UTF-8?B?...?= oder Q) in
+    Kopfzeilen wie dem Betreff. Ohne Dekodierung schlagen die
+    Betreff-Keywords fehl, sobald ein Mailer base64 nutzt (der
+    Betreff ist dann fuer die Regelpruefung unlesbar), und Log/UI
+    zeigen die rohen Kodierbloecke."""
+    if "=?" not in (raw or ""):
+        return raw or ""
+    try:
+        from email.header import decode_header, make_header
+        return str(make_header(decode_header(raw)))
+    except Exception:  # noqa: BLE001 - im Zweifel den Rohstring behalten
+        return raw
+
+
 def mail_body_text(msg) -> str:
     """Textkoerper einer Mail: text/plain-Teile; wenn es die nicht
     gibt, HTML-Teile zu Text konvertiert. Die Zeilenstruktur bleibt
@@ -1940,7 +1955,8 @@ def process_mail(cfg: Config, state: State, backends, msg,
     if dry is None:
         dry = cfg.dry_run
     from_addr = email_utils.parseaddr(str(msg.get("From") or ""))[1]
-    subject = re.sub(r"[\r\n]+", " ", str(msg.get("Subject") or "")).strip()
+    subject = re.sub(r"[\r\n]+", " ",
+                     decode_mime_header(str(msg.get("Subject") or ""))).strip()
     message_id = mail_message_id(msg)
     # Wohin wird gebucht? Absender-Regel vor dem globalen Ziel.
     haystack = "%s %s" % (from_addr, subject)
@@ -2179,7 +2195,8 @@ def mail_run_once(cfg: Config, state: State, backends, mark_seen: bool = True,
                 continue
             msg = message_from_bytes(msg_data[0][1])
             from_addr = email_utils.parseaddr(str(msg.get("From") or ""))[1]
-            subject = re.sub(r"[\r\n]+", " ", str(msg.get("Subject") or "")).strip()
+            subject = re.sub(r"[\r\n]+", " ",
+                     decode_mime_header(str(msg.get("Subject") or ""))).strip()
             if not mc.matches(from_addr, subject):
                 results.append({"status": "ignored", "subject": subject,
                                 "from": from_addr})

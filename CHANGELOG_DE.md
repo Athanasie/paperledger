@@ -12,6 +12,15 @@ und dieses Projekt folgt
 
 ### Hinzugefügt
 ### Hinzugefügt
+- Mail-Import: Betreffs mit MIME encoded-words (=?UTF-8?B?...?=,
+  Base64 - z.B. PayPal-Belege) werden VOR der Betreff-Keyword-Pruefung
+  dekodiert. Zuvor wurde der rohe kodierte Betreff geprueft - die
+  Keywords konnten nicht passen und die Mail wurde mit "passt nicht zu
+  den Regeln" uebersprungen; Protokoll und Analyse-Tabelle zeigten die
+  Kodierbloecke. Q-kodierte Betreffs (bei denen die Keywords als
+  lesbares ASCII erhalten blieben) funktionierten zufaellig - beide
+  Kodierungen werden jetzt dekodiert, Protokoll/UI zeigen den
+  lesbaren Betreff.
 - Protokoll-Ansicht: journalds eigenes Meta-Rauschen wird gefiltert - das Abfragen der transienten Update-Unit (paperledger-update existiert nur WAEHREND eines Web-Updates) liess journald bei jedem Seitenaufruf 'Failed to open /run/systemd/transient/...' ins Journal schreiben, auf Instanzen ohne jemals gelaufenes Web-Update. Nur kosmetisch, aber verwirrend.
 - UI (WIP, gesperrt): die Einstellungsseite Mail-Import zeigt
   'Direkt-Import (PDF/Foto)' und 'Nextcloud-Import' mit deaktivierten

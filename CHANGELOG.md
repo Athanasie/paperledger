@@ -10,6 +10,14 @@ and this project adheres to
 
 ### Added
 ### Added
+- Mail import: subjects with MIME encoded-words (=?UTF-8?B?...?=,
+  base64 - e.g. PayPal receipts) are decoded BEFORE the subject-keyword
+  check. Previously the raw encoded subject was checked, so the keywords
+  could not match and the mail was skipped with "does not match the
+  rules"; the log and the analysis table showed the encoded blocks.
+  Q-encoded subjects (where the keywords stayed readable ASCII) worked
+  by accident - both encodings are now decoded, and log/UI show the
+  readable subject.
 - Log view: journald's own meta noise is filtered out - querying the
   transient update unit (paperledger-update exists only WHILE a
   web-triggered update runs) made journald log 'Failed to open
