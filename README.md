@@ -158,8 +158,30 @@ The API token is created manually; the setup page asks for it as `EBK_TOKEN`:
    sub-categories (with their full path). Bookings and `CATEGORY_MAP`
    entries must use sub-category names.
 
-### 2. Paperless-ngx: create an API token
+### Receipt attachments (ezBookkeeping)
 
+Paperledger can attach the invoice to every ezBookkeeping booking as a
+picture — switch it on under Settings → Booking (`EBK_ATTACHMENTS`):
+
+- What gets attached: the pages of the invoice PDF (documents and mail
+  attachments, up to 3) or, for text-only mails, a rendering of the mail
+  (subject, sender, date, text). ezBookkeeping accepts images only, so
+  PDFs are rendered as JPEG (quality 85, 110 DPI — small enough for
+  reverse proxy body limits); `poppler-utils` is installed by the
+  installer and the `update` command.
+- Requirements: the ezBookkeeping address must be **https** (receipts are
+  never sent unencrypted, not even in the LAN), and ezBookkeeping must
+  have `[features] enable_transaction_picture = true` in its
+  `ezbookkeeping.ini` (off by default).
+- Best effort: if anything fails (proxy, feature disabled, PDF without
+  text), the booking still goes through — without the receipt.
+- If the pictures upload fine but ezBookkeeping shows "Bild konnte nicht
+  geladen werden": check ezBookkeeping's own `domain`/`root_url`
+  configuration — it must point to the external https URL. Uploads
+  dropped mid-way with a misleading SSL error usually mean a small
+  `client_max_body_size` on a reverse proxy (a 413 is named in the log).
+
+### 2. Paperless-ngx: create an API token
 1. Click your username (top right) → "My profile" → "API authentication
    token". Copy the token (or regenerate it) — it remains permanently
    visible in your profile and can be copied at any time; regenerating
@@ -210,7 +232,7 @@ Copy `.env.example` to `.env` and fill in your values:
 | Variable | Required | Meaning |
 | --- | --- | --- |
 | `WEBHOOK_TOKEN` | yes | Secret for the webhook (header `X-Webhook-Token`) |
-| `BOOKING_TARGET` | no | `ebk` (default), `sparky` or `both`: which service receives the bookings — selectable per sender as well |
+| `BOOKING_TARGET` | no | `ebk` (default), `sparky`, `firefly`, `both` (EBK + Sparky) or `all` (all three): which service receives the bookings — selectable per sender as well |
 | `PAPERLESS_ENABLED` | no | `false`: run as a pure mail import without Paperless-ngx (the webhook stays inactive) |
 | `PAPERLESS_URL` | yes\*\* | Base URL of the Paperless-ngx instance |
 | `PAPERLESS_TOKEN` | yes\*\* | Paperless API token |

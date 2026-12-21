@@ -167,6 +167,31 @@ als `EBK_TOKEN` ab:
    Ausgabe-Unterkategorien mit vollem Pfad; auch `CATEGORY_MAP`-Einträge
    müssen Unterkategorien benennen.
 
+### Buchungsbelege (ezBookkeeping)
+
+Paperledger kann jede ezBookkeeping-Buchung mit dem Beleg als Bild
+versehen — einschalten unter Einstellungen → Buchhaltung
+(`EBK_ATTACHMENTS`):
+
+- Was angehängt wird: die Seiten der Rechnungs-PDF (Dokumente und
+  Mail-Anhänge, bis 3 Seiten) oder bei reinen Text-Mails ein Rendering
+  der Mail (Betreff, Absender, Datum, Text). ezBookkeeping nimmt nur
+  Bilder — PDFs werden als JPEG gerendert (Qualität 85, 110 DPI, klein
+  genug für Body-Limits von Reverse Proxys); `poppler-utils` installieren
+  der Installer und der `update`-Befehl.
+- Voraussetzungen: die ezBookkeeping-Adresse muss **https** sein (Belege
+  werden nie unverschlüsselt gesendet, auch nicht im LAN), und in der
+  `ezbookkeeping.ini` von ezBookkeeping muss `[features]
+  enable_transaction_picture = true` stehen (Standard: aus).
+- Best effort: Schlägt etwas fehl (Proxy, Feature deaktiviert, PDF ohne
+  Text), wird trotzdem gebucht — nur ohne Beleg.
+- Zeigt ezBookkeeping nach erfolgreichem Upload „Bild konnte nicht
+  geladen werden": die ezBookkeeping-eigene Konfiguration
+  `domain`/`root_url` prüfen — sie muss auf die externe https-URL
+  zeigen. Abgebrochene Uploads mit irreführendem SSL-Fehler deuten auf
+  ein kleines `client_max_body_size` am Reverse Proxy (ein 413 steht
+  explizit im Protokoll).
+
 ### 2. Paperless-ngx: API-Token erzeugen
 
 1. Oben rechts auf den Benutzernamen klicken → „Mein Profil“ →
@@ -224,7 +249,7 @@ Kopieren Sie `.env.example` zu `.env` und tragen Sie Ihre Werte ein:
 | Variable | Pflicht | Bedeutung |
 | --- | --- | --- |
 | `WEBHOOK_TOKEN` | ja | Geheimnis für den Webhook (Header `X-Webhook-Token`) |
-| `BOOKING_TARGET` | nein | `ebk` (Standard), `sparky` oder `both`: wohin gebucht wird — auch je Absender wählbar |
+| `BOOKING_TARGET` | nein | `ebk` (Standard), `sparky`, `firefly`, `both` (EBK + Sparky) oder `all` (alle drei): wohin gebucht wird — auch je Absender wählbar |
 | `PAPERLESS_ENABLED` | nein | `false`: reiner Mail-Import ohne Paperless-ngx (der Webhook bleibt inaktiv) |
 | `PAPERLESS_URL` | ja\*\* | Basis-URL der Paperless-ngx-Instanz |
 | `PAPERLESS_TOKEN` | ja\*\* | Paperless-API-Token |
