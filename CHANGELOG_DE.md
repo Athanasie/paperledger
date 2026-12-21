@@ -12,6 +12,31 @@ und dieses Projekt folgt
 
 ### Hinzugefügt
 ### Hinzugefügt
+- Firefly III als Buchungsziel (Backend): BOOKING_TARGET erhält die
+  Werte 'firefly' und 'all' (ezBookkeeping + SparkyBudget + Firefly
+  parallel; 'both' bleibt EBK + Sparky). Ausgaben werden über die
+  Firefly-REST-API v1 mit einem Personal Access Token gebucht - als
+  Withdrawal mit dem Konto FIREFLY_ACCOUNT_ID als Quelle, dem Absender
+  als Gegenkonto (legt Firefly bei Bedarf selbst an), der Kategorie
+  nach Namen und dem üblichen Tag. Funktioniert für Dokumente und
+  Mail-Import; Absender-Regeln unterstützen firefly_category /
+  firefly_account_id / Ziel 'firefly' und 'all' bereits. Konfiguration
+  per .env (siehe env.example: FIREFLY_URL, FIREFLY_TOKEN,
+  FIREFLY_ACCOUNT_ID, FIREFLY_DEFAULT_CATEGORY) oder headless-Installer
+  (--env-file) - die Einstellungs-UI für Firefly folgt im nächsten
+  Nightly.
+
+- FAQ: drei neue Einträge im README (EN + DE) - parallele Buchung in
+  ezBookkeeping und SparkyBudget ("both", Teilerfolg bleibt erhalten,
+  Wiederholungen erzeugen nie Doppelungen), das Buchungsziel je Absender
+  und wie der SparkyBudget-Login ohne API-Token funktioniert.
+
+### Behoben
+- Die Buchungs-Backends werden jetzt nach den vorhandenen Zugangsdaten
+  gebaut statt nur nach dem globalen Buchungsziel. Zuvor konnte eine
+  Absender-Regel ein Ziel wählen, dessen Backend nicht konstruiert
+  wurde (z. B. global 'ebk' mit Absender-Regel auf 'sparky') - diese
+  Buchung lief dann gegen ein nicht vorhandenes Backend.
 - Sparky Budget: Konto je Absender. Die Absender-Tabelle auf der
   Einstellungsseite 'Buchhaltung' erhält die Spalte "Konto
   (SparkyBudget)" (sichtbar, sobald SparkyBudget als Buchungsziel aktiv

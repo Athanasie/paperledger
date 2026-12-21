@@ -516,6 +516,28 @@ setup page URL or run `cat /opt/paperledger/VERSION` in the container
 console before and after - the console prompt alone does not tell the
 instances apart.
 
+**Can I book into ezBookkeeping and SparkyBudget at the same time?**
+Yes. Set the booking target to **both** - globally on the Booking
+settings page or per sender in the sender table. Both targets receive
+the same booking (amount, date, category, comment with the document or
+mail reference). The targets are booked independently: if one fails,
+the successful one stays booked. The bridge remembers which targets are
+done and books only the missing ones on the next attempt, so retries
+never create duplicates.
+
+**Can I book one specific sender to a different target?**
+Settings → Booking: load the senders (from Paperless-ngx or the
+mailbox) and use the **Target** column of the sender table. "Like
+default" follows the global booking target; the other options
+(ezBookkeeping, SparkyBudget, both) override it for exactly that
+sender. The selection is stored in the sender rule.
+
+**SparkyBudget has no API token - how does Paperledger authenticate?**
+SparkyBudget has no API system. Paperledger logs in with your regular
+web credentials (username + password), exactly like the browser, and
+reads accounts and sub-categories from the web UI. There is no token
+expiry to manage - unlike ezBookkeeping's tokens (1-365 days).
+
 ## Recommended practice
 
 1. Start with `DRY_RUN=true` and send some invoices through the pipeline

@@ -10,6 +10,30 @@ and this project adheres to
 
 ### Added
 ### Added
+- Firefly III as a booking target (backend): BOOKING_TARGET gains the
+  values 'firefly' and 'all' (ezBookkeeping + SparkyBudget + Firefly in
+  parallel; 'both' stays EBK + Sparky). Expenses are booked via the
+  Firefly REST API v1 with a Personal Access Token - as withdrawals
+  with the account FIREFLY_ACCOUNT_ID as source, the payee as expense
+  account (created by Firefly if missing), the category by name and
+  the usual tag. Works for documents and mail import; per-sender rules
+  support firefly_category / firefly_account_id / target 'firefly' and
+  'all' already. Configuration via .env (see env.example:
+  FIREFLY_URL, FIREFLY_TOKEN, FIREFLY_ACCOUNT_ID,
+  FIREFLY_DEFAULT_CATEGORY) or the headless installer (--env-file) -
+  the settings UI for Firefly follows in the next nightly.
+
+- FAQ: three new entries in the README (EN + DE) - parallel booking
+  into ezBookkeeping and SparkyBudget ("both", partial success is
+  kept, retries never duplicate), the per-sender booking target, and
+  how the SparkyBudget login without API token works.
+
+### Fixed
+- The booking backends are now built from the stored credentials
+  instead of only from the global booking target. Previously a
+  per-sender rule could select a target whose backend was not
+  constructed (e.g. global 'ebk' with a sender rule on 'sparky') -
+  that booking then hit an unconstructed backend.
 - Sparky Budget: account per sender. The sender table on the 'Booking'
   settings page gains an "Account (SparkyBudget)" column (shown whenever
   SparkyBudget is active as a booking target). The selection is stored

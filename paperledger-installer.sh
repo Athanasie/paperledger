@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0i"
+VERSION="0.1.0j"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -1112,13 +1112,14 @@ class Config:
             self.paperless_token = os.environ.get("PAPERLESS_TOKEN", "").strip()
         self.booking_target = (os.environ.get("BOOKING_TARGET")
                                or "ebk").strip().lower()
-        if self.booking_target not in ("ebk", "sparky", "both"):
+        if self.booking_target not in ("ebk", "sparky", "firefly", "both", "all"):
             raise ConfigError(
-                "BOOKING_TARGET muss 'ebk', 'sparky' oder 'both' sein.")
+                "BOOKING_TARGET muss 'ebk', 'sparky', 'firefly', 'both' "
+                "oder 'all' sein.")
         # ezBookkeeping-Zugangsdaten sind nur Pflicht, wenn auch dorthin
         # gebucht wird - im Sparky-Modus bleiben vorhandene Werte erhalten
         # (Umschalten ohne Datenverlust).
-        if self.booking_target in ("ebk", "both"):
+        if self.booking_target in ("ebk", "both", "all"):
             self.ebk_url = self._req("EBK_URL").rstrip("/")
             self.ebk_token = self._req("EBK_TOKEN")
             self.ebk_account_id = self._req("EBK_ACCOUNT_ID")
@@ -1134,7 +1135,7 @@ class Config:
             "SPARKY_ACCOUNT_ID", "").strip()
         self.sparky_account_name = os.environ.get(
             "SPARKY_ACCOUNT_NAME", "").strip()
-        if self.booking_target in ("sparky", "both"):
+        if self.booking_target in ("sparky", "both", "all"):
             for name, value in (("SPARKY_URL", self.sparky_url),
                                 ("SPARKY_USER", self.sparky_user),
                                 ("SPARKY_PASS", self.sparky_pass),
@@ -1142,7 +1143,25 @@ class Config:
                 if not value:
                     raise ConfigError(
                         "Erforderliche Umgebungsvariable %s ist nicht "
-                        "gesetzt (Buchungsziel %s)." % (name, self.booking_target))
+                        "gesetzt (Buchungsziel %s)."
+                        % (name, self.booking_target))
+        # Firefly III: REST-API v1 mit Personal Access Token (PAT).
+        # Nur Pflicht, wenn Firefly ein aktives Buchungsziel ist.
+        self.firefly_url = os.environ.get("FIREFLY_URL", "").strip().rstrip("/")
+        self.firefly_token = os.environ.get("FIREFLY_TOKEN", "").strip()
+        self.firefly_account_id = os.environ.get(
+            "FIREFLY_ACCOUNT_ID", "").strip()
+        self.firefly_account_name = os.environ.get(
+            "FIREFLY_ACCOUNT_NAME", "").strip()
+        if self.booking_target in ("firefly", "all"):
+            for name, value in (("FIREFLY_URL", self.firefly_url),
+                                ("FIREFLY_TOKEN", self.firefly_token),
+                                ("FIREFLY_ACCOUNT_ID", self.firefly_account_id)):
+                if not value:
+                    raise ConfigError(
+                        "Erforderliche Umgebungsvariable %s ist nicht "
+                        "gesetzt (Buchungsziel %s)."
+                        % (name, self.booking_target))
         self.default_category = os.environ.get("EBK_DEFAULT_CATEGORY", "").strip()
         self.tag_name = os.environ.get("EBK_TAG_NAME", "Paperless").strip() or "Paperless"
         self.required_document_type = os.environ.get("REQUIRED_DOCUMENT_TYPE", "").strip()
@@ -1154,6 +1173,10 @@ class Config:
         # die gleiche wie bei ezBookkeeping (Namen muessen dort existieren).
         self.sparky_default_category = os.environ.get(
             "SPARKY_DEFAULT_CATEGORY", "").strip() or self.default_category
+        # Standard-Kategorie fuer Firefly III: eigene Vorgabe, sonst die
+        # gleiche wie bei ezBookkeeping (Namen muessen dort existieren).
+        self.firefly_default_category = os.environ.get(
+            "FIREFLY_DEFAULT_CATEGORY", "").strip() or self.default_category
         if not self.default_category and not self.category_map:
             raise ConfigError("Weder EBK_DEFAULT_CATEGORY noch CATEGORY_MAP konfiguriert.")
         # Betragsschranke: 0 = ausgeschaltet. Groessere Betraege werden
@@ -1202,9 +1225,11 @@ class Config:
             account_id = str(entry.get("account_id", "") or "").strip()
             sparky_category = str(
                 entry.get("sparky_category", "") or "").strip()
+            firefly_category = str(
+                entry.get("firefly_category", "") or "").strip()
             # Regel gilt, wenn ein Ziel versorgt wird: die EBK-Kategorie,
-            # die Sparky-Kategorie oder eine Ziel-Vorgabe ('target').
-            if matches and (category or sparky_category
+            # die Sparky-/Firefly-Kategorie oder eine Ziel-Vorgabe ('target').
+            if matches and (category or sparky_category or firefly_category
                             or str(entry.get("target", "")).strip()):
                 rules.append({
                     "category": category, "match": matches,
@@ -1212,6 +1237,9 @@ class Config:
                     "sparky_category": sparky_category,
                     "sparky_account_id": str(
                         entry.get("sparky_account_id", "") or "").strip(),
+                    "firefly_category": firefly_category,
+                    "firefly_account_id": str(
+                        entry.get("firefly_account_id", "") or "").strip(),
                     "target": str(entry.get("target", "") or "").strip().lower(),
                 })
         return rules
@@ -1235,13 +1263,18 @@ class Config:
 
 def booking_targets(cfg, rule: dict) -> list:
     """Aktive Buchungsziele: die Absender-Regel schlaegt das globale Ziel
-    (BOOKING_TARGET). 'both' bucht parallel in beide Systeme."""
+    (BOOKING_TARGET). 'both' bucht parallel in EBK + Sparky, 'all' in
+    alle drei Ziele."""
     t = str((rule or {}).get("target")
             or getattr(cfg, "booking_target", "ebk") or "ebk").strip().lower()
     if t == "both":
         return ["ebk", "sparky"]
+    if t == "all":
+        return ["ebk", "sparky", "firefly"]
     if t == "sparky":
         return ["sparky"]
+    if t == "firefly":
+        return ["firefly"]
     return ["ebk"]
 
 
@@ -1254,6 +1287,13 @@ def booking_fields(cfg, rule: dict, target: str):
                     or cfg.default_category) or ""
         account = (rule.get("sparky_account_id")
                    or cfg.sparky_account_id) or ""
+        return category, account
+    if target == "firefly":
+        category = (rule.get("firefly_category")
+                    or getattr(cfg, "firefly_default_category", "")
+                    or cfg.default_category) or ""
+        account = (rule.get("firefly_account_id")
+                   or getattr(cfg, "firefly_account_id", "")) or ""
         return category, account
     category = (rule.get("category") or cfg.default_category) or ""
     account = (rule.get("account_id") or cfg.ebk_account_id) or ""
@@ -1798,6 +1838,75 @@ class SparkyBudget:
 # ---------------------------------------------------------------------------
 # Paperless-ngx-Client
 # ---------------------------------------------------------------------------
+
+class FireflyIII:
+    """Minimaler Firefly-III-Client: Ausgaben per REST-API v1 anlegen.
+
+    Auth: Personal Access Token (PAT) als Bearer. Kategorien werden dem
+    Namen nach referenziert ('category_name') - fehlt die Kategorie in
+    Firefly III, wird die Buchung trotzdem angelegt (Firefly legt die
+    Kategorie dann selbst an); der Brueckendienst warnt vorher im Log."""
+
+    def __init__(self, cfg: "Config"):
+        self.cfg = cfg
+        self.base = cfg.firefly_url + "/api/v1"
+        self._categories = None
+        self._auth = {"Authorization": "Bearer %s" % cfg.firefly_token}
+
+    def _get(self, path: str):
+        return http_json("GET", self.base + "/" + path, headers=self._auth)
+
+    def _post(self, path: str, payload: dict):
+        return http_json("POST", self.base + "/" + path,
+                         headers=self._auth, payload=payload)
+
+    def categories(self) -> set:
+        """Kategorienamen (kleingeschrieben), paginiert gelesen."""
+        if self._categories is None:
+            names = set()
+            page = 1
+            while page <= 10:
+                try:
+                    data = self._get(
+                        "categories?page=%d" % page).get("data") or []
+                except Exception:
+                    break
+                if not data:
+                    break
+                for entry in data:
+                    name = str(((entry.get("attributes") or {})
+                                .get("name") or "")).strip()
+                    if name:
+                        names.add(name.lower())
+                page += 1
+            self._categories = names
+        return self._categories
+
+    def add_expense(self, amount_cents: int, when: datetime,
+                    category_name: str, account_id: str,
+                    description: str, payee: str, comment: str,
+                    tag: str = "Paperless") -> str:
+        """Legt eine Ausgabe (withdrawal) an und liefert die Transaktions-
+        ID. Der Absender wird als Gegenkonto (expense account) benannt -
+        Firefly III legt fehlende Gegenkonten selbst an."""
+        tx = {
+            "type": "withdrawal",
+            "date": when.strftime("%Y-%m-%dT%H:%M:%S"),
+            "amount": "%.2f" % (amount_cents / 100.0),
+            "description": description or "Paperledger",
+            "source_id": str(account_id),
+            "destination_name": payee or "Paperledger",
+            "notes": comment,
+            "tags": [tag],
+        }
+        if category_name:
+            tx["category_name"] = category_name
+        result = self._post("transactions", {"transactions": [tx]})
+        data = result.get("data") or [{}]
+        first = data[0] if isinstance(data[0], dict) else {}
+        tx_id = first.get("id")
+        return str(tx_id) if tx_id else ""
+
 
 class Paperless:
     def __init__(self, cfg: Config):
@@ -2367,7 +2476,7 @@ def process_document(cfg: Config, state: State, backends: dict,
                     category_id=category_id, account_id=account_id,
                     tag_ids=[tag_id], comment=comment,
                     picture_ids=picture_ids)
-            else:
+            elif tgt == "sparky":
                 if category_name and category_name.lower() not in \
                         backends["sparky"].subcategories():
                     LOG.warning("Kategorie '%s' existiert (noch) nicht in "
@@ -2380,6 +2489,19 @@ def process_document(cfg: Config, state: State, backends: dict,
                     subcategory=category_name or "",
                     account_id=account_id,
                     account_name=cfg.sparky_account_name)
+            elif tgt == "firefly":
+                if category_name and category_name.lower() not in \
+                        backends["firefly"].categories():
+                    LOG.warning("Kategorie '%s' existiert (noch) nicht in "
+                                "Firefly III - die Buchung wird trotzdem "
+                                "angelegt.", category_name)
+                txids["firefly"] = backends["firefly"].add_expense(
+                    amount_cents=amount_cents, when=when,
+                    category_name=category_name,
+                    account_id=account_id,
+                    description=title or "Paperless #%d" % doc_id,
+                    payee=correspondent or "unbekannter Absender",
+                    comment=comment, tag=cfg.tag_name)
             booked_now.append(tgt)
     except Exception:
         # Teilerfolg sichern: bereits gebuchte Ziele bleiben gebucht -
@@ -2945,7 +3067,7 @@ def process_mail(cfg: Config, state: State, backends, msg,
                     category_id=category_id, account_id=account_id,
                     tag_ids=[tag_id], comment=comment,
                     picture_ids=picture_ids)
-            else:
+            elif tgt == "sparky":
                 if category_name and category_name.lower() not in \
                         backends["sparky"].subcategories():
                     LOG.warning("Kategorie '%s' existiert (noch) nicht in "
@@ -2958,6 +3080,19 @@ def process_mail(cfg: Config, state: State, backends, msg,
                     subcategory=category_name or "",
                     account_id=account_id,
                     account_name=cfg.sparky_account_name)
+            elif tgt == "firefly":
+                if category_name and category_name.lower() not in \
+                        backends["firefly"].categories():
+                    LOG.warning("Kategorie '%s' existiert (noch) nicht in "
+                                "Firefly III - die Mail wird trotzdem "
+                                "gebucht.", category_name)
+                txids["firefly"] = backends["firefly"].add_expense(
+                    amount_cents=amount_cents, when=when,
+                    category_name=category_name,
+                    account_id=account_id,
+                    description=subject or "(ohne Betreff)",
+                    payee=from_addr or subject or "unbekannter Absender",
+                    comment=comment, tag=cfg.tag_name)
             booked_now.append(tgt)
     except Exception:
         if booked_now:
@@ -3090,9 +3225,19 @@ def mail_loop(cfg: Config, state: State, backends) -> None:
 
 def serve(cfg: Config) -> None:
     state = State(cfg.state_db)
+    # Backends nach vorhandenen Zugangsdaten (nicht nur nach dem globalen
+    # Ziel): eine Absender-Regel darf jedes Ziel waehlen, dessen Daten
+    # hinterlegt sind - das Backend muss also da sein.
     backends = {
-        "ebk": EzBookkeeping(cfg) if cfg.booking_target != "sparky" else None,
-        "sparky": SparkyBudget(cfg) if cfg.booking_target != "ebk" else None,
+        "ebk": (EzBookkeeping(cfg)
+                if (cfg.ebk_url and cfg.ebk_token and cfg.ebk_account_id)
+                else None),
+        "sparky": (SparkyBudget(cfg)
+                   if (cfg.sparky_url and cfg.sparky_user and cfg.sparky_pass)
+                   else None),
+        "firefly": (FireflyIII(cfg)
+                    if (cfg.firefly_url and cfg.firefly_token)
+                    else None),
     }
     paperless = Paperless(cfg)
     BridgeHandler.cfg = cfg
@@ -3499,6 +3644,23 @@ def selftest() -> int:
           ["ebk", "sparky"])
     check("Ziele: Absender-Regel ueberschreibt",
           booking_targets(_c1, {"target": "sparky"}), ["sparky"])
+    check("Ziele: firefly",
+          booking_targets(types.SimpleNamespace(booking_target="firefly"), {}),
+          ["firefly"])
+    check("Ziele: all",
+          booking_targets(types.SimpleNamespace(booking_target="all"), {}),
+          ["ebk", "sparky", "firefly"])
+    check("Ziele: Absender-Regel firefly",
+          booking_targets(_c1, {"target": "firefly"}), ["firefly"])
+    _ff = types.SimpleNamespace(default_category="Allgemein",
+                                firefly_default_category="FF-Kat",
+                                firefly_account_id="7")
+    check("Felder: firefly Standard",
+          booking_fields(_ff, {}, "firefly"), ("FF-Kat", "7"))
+    check("Felder: firefly Regel",
+          booking_fields(_ff, {"firefly_category": "Reise",
+                               "firefly_account_id": "9"}, "firefly"),
+          ("Reise", "9"))
     check("Ziele: ebk-Standard",
           booking_targets(types.SimpleNamespace(booking_target="ebk"), {}),
           ["ebk"])
@@ -11025,7 +11187,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0i' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0j' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

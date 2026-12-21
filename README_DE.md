@@ -541,6 +541,30 @@ der Einrichtungsseite prüfen oder `cat /opt/paperledger/VERSION` in der
 Container-Konsole vor und nach dem Update - die Konsole allein
 unterscheidet die Instanzen nicht.
 
+**Kann ich gleichzeitig in ezBookkeeping und SparkyBudget buchen?**
+Ja. Stelle das Buchungsziel auf **beide** - global auf der Einstellungs-
+seite Buchhaltung oder je Absender in der Absender-Tabelle. Beide Ziele
+erhalten dieselbe Buchung (Betrag, Datum, Kategorie, Kommentar mit
+Dokument- bzw. Mail-Referenz). Die Ziele werden unabhängig voneinander
+gebucht: Schlägt eines fehl, bleibt das erfolgreiche gebucht. Die
+Brücke merkt sich, welche Ziele erledigt sind, und bucht beim nächsten
+Versuch nur die fehlenden nach - Wiederholungen erzeugen also nie
+Doppelungen.
+
+**Kann ich einen bestimmten Absender in ein anderes Ziel buchen?**
+Einstellungen → Buchhaltung: Absender laden (aus Paperless-ngx oder
+dem Postfach) und die Spalte **Ziel** der Absender-Tabelle nutzen.
+„Wie Standard" folgt dem globalen Buchungsziel; die anderen Optionen
+(ezBookkeeping, SparkyBudget, beide) überschreiben es genau für diesen
+Absender. Die Auswahl wird in der Absender-Regel gespeichert.
+
+**SparkyBudget hat keinen API-Token - wie authentifiziert Paperledger?**
+SparkyBudget hat kein API-System. Paperledger meldet sich mit den
+normalen Web-Zugangsdaten (Benutzername + Passwort) an, exakt wie der
+Browser, und liest Konten und Unterkategorien aus der Web-Oberfläche.
+Es gibt kein Ablaufdatum zu verwalten - anders als bei den
+ezBookkeeping-Tokens (1–365 Tage).
+
 ## Empfohlene Arbeitsweise
 
 1. Starten Sie zunächst mit `DRY_RUN=true` und schicken Sie einige
