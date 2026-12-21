@@ -12,6 +12,11 @@ und dieses Projekt folgt
 
 ### Hinzugefügt
 ### Hinzugefügt
+- Formulierung: der Absender-Button heisst jetzt "Absender erkennen",
+  und der Hinweis erklaert, dass die Absender aus allen Quellen kommen
+  (Korrespondenten aus Paperless-ngx und Absender bereits
+  verarbeiteter Mails) - der Endpunkt machte genau das schon, das
+  Label behauptete bisher nur Paperless.
 - Die Absender-Tabelle (Kategorie, Konto und Ziel je Absender) ist von
   der Paperless-ngx-Einstellungsseite auf die Seite Buchhaltung
   umgezogen - nach der Ersteinrichtung war sie praktisch versteckt

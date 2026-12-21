@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0q"
+VERSION="0.1.0r"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -7660,15 +7660,15 @@ de: {
   acc_lbl: "Konto f\u00fcr Ausgaben (EBK_ACCOUNT_ID)",
   defcat_lbl: "Standardkategorie f\u00fcr nicht zugeordnete Absender",
   cat_lbl: "Kategorie je Absender (statt CATEGORY_MAP-JSON)",
-  cat_load: "Absender aus Paperless-ngx laden",
-  cat_hint2: "Die Absender werden aus Paperless-ngx geladen; die Kategorie wird anhand des Namens automatisch vorgeschlagen und kann je Absender umgestellt werden. Zusätzlich kann hier je Absender ein abweichendes ezBookkeeping-Konto gewählt werden - Absender ohne Konto-Auswahl werden auf das oben gewhlte Standardkonto gebucht. Je Absender l\u00e4sst sich auch ein abweichendes SparkyBudget-Konto w\u00e4hlen (Spalte 'Konto (SparkyBudget)'). (Bestehende manuelle Regeln aus der gespeicherten Kategorie-Zuordnung werden beim Laden automatisch angewendet.)",
+  cat_load: "Absender erkennen",
+  cat_hint2: "Die Absender werden aus allen Quellen erkannt - Korrespondenten aus Paperless-ngx und Absender bereits verarbeiteter Mails. Die Kategorie wird anhand des Namens automatisch vorgeschlagen und kann je Absender umgestellt werden. Zusätzlich kann hier je Absender ein abweichendes ezBookkeeping-Konto gewählt werden - Absender ohne Konto-Auswahl werden auf das oben gewhlte Standardkonto gebucht. Je Absender l\u00e4sst sich auch ein abweichendes SparkyBudget-Konto w\u00e4hlen (Spalte 'Konto (SparkyBudget)'). (Bestehende manuelle Regeln aus der gespeicherten Kategorie-Zuordnung werden beim Laden automatisch angewendet.)",
   cat_std: "(Standardkategorie)",
   cat_col_corr: "Absender",
   cat_col_cat: "Kategorie",
   acc_col: "Konto",
   acc_std: "(Standardkonto)",
   sum_acct: "Konten je Absender",
-  cat_none: "Keine Absender in Paperless-ngx gefunden.",
+  cat_none: "Keine Absender gefunden (weder Paperless-ngx noch bereits verarbeitete Mails).",
   cat_need: "Zuerst beide Verbindungen testen (Schritt 1), dann die Absender laden.",
   cat_sugg: "Vorschläge",
   cat_all: "Alle Kategorien",
@@ -8015,15 +8015,15 @@ en: {
   acc_lbl: "Account for expenses (EBK_ACCOUNT_ID)",
   defcat_lbl: "Default category for unmatched senders",
   cat_lbl: "Category per correspondent (instead of the CATEGORY_MAP JSON)",
-  cat_load: "Load correspondents from Paperless-ngx",
-  cat_hint2: "The correspondents are loaded from Paperless-ngx; the category is suggested automatically by name and can be changed per correspondent. Additionally a different ezBookkeeping account can be selected per correspondent - correspondents without an account selection are booked to the default account chosen above. A different SparkyBudget account can be selected per correspondent as well (column 'Account (SparkyBudget)'). (Existing manual rules from the stored category map are applied automatically when loading.)",
+  cat_load: "Detect senders",
+  cat_hint2: "The senders are detected from all sources - correspondents from Paperless-ngx and the senders of already processed mails. The category is suggested automatically by name and can be changed per correspondent. Additionally a different ezBookkeeping account can be selected per correspondent - correspondents without an account selection are booked to the default account chosen above. A different SparkyBudget account can be selected per correspondent as well (column 'Account (SparkyBudget)'). (Existing manual rules from the stored category map are applied automatically when loading.)",
   cat_std: "(default category)",
   cat_col_corr: "Correspondent",
   cat_col_cat: "Category",
   acc_col: "Account",
   acc_std: "(default account)",
   sum_acct: "Accounts per correspondent",
-  cat_none: "No correspondents found in Paperless-ngx.",
+  cat_none: "No senders found (neither Paperless-ngx nor processed mails).",
   cat_need: "Test both connections first (step 1), then load the correspondents.",
   cat_sugg: "Suggestions",
   cat_all: "All categories",
@@ -11454,7 +11454,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0q' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0r' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

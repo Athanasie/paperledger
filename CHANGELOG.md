@@ -10,6 +10,11 @@ and this project adheres to
 
 ### Added
 ### Added
+- Wording: the sender button says "Detect senders" now, and the hint
+  explains that senders come from all sources (Paperless-ngx
+  correspondents and the senders of already processed mails) - the
+  endpoint had already been doing exactly that, the label just
+  claimed Paperless only.
 - The sender table (category, account and target per sender) moved from
   the Paperless-ngx settings page to the Booking settings page - after
   the initial setup it was effectively hidden (only visible inside the
