@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0l"
+VERSION="0.1.0m"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -6820,6 +6820,12 @@ def do_log():
         msg = ent.get("MESSAGE")
         if not isinstance(msg, str) or not msg.strip():
             continue
+        # journald-Meta-Rauschen wegfiltern: das Abfragen der transienten
+        # Update-Unit (paperledger-update existiert nur WAEHREND eines
+        # Web-Updates als /run/systemd/transient/...-Datei) loggt journald
+        # selbst als 'Failed to open ...' - das ist kein Dienst-Fehler.
+        if "/run/systemd/transient/" in msg and "Failed to open" in msg:
+            continue
         ts = None
         try:
             raw = float(ent.get("__REALTIME_TIMESTAMP") or 0)
@@ -11261,7 +11267,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0l' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0m' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

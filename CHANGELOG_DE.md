@@ -12,6 +12,7 @@ und dieses Projekt folgt
 
 ### Hinzugefügt
 ### Hinzugefügt
+- Protokoll-Ansicht: journalds eigenes Meta-Rauschen wird gefiltert - das Abfragen der transienten Update-Unit (paperledger-update existiert nur WAEHREND eines Web-Updates) liess journald bei jedem Seitenaufruf 'Failed to open /run/systemd/transient/...' ins Journal schreiben, auf Instanzen ohne jemals gelaufenes Web-Update. Nur kosmetisch, aber verwirrend.
 - UI (WIP, gesperrt): die Einstellungsseite Mail-Import zeigt
   'Direkt-Import (PDF/Foto)' und 'Nextcloud-Import' mit deaktivierten
   Feldern (kommt bald); die Buchungsziel-Liste erhält neben Firefly III

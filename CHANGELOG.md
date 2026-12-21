@@ -10,6 +10,11 @@ and this project adheres to
 
 ### Added
 ### Added
+- Log view: journald's own meta noise is filtered out - querying the
+  transient update unit (paperledger-update exists only WHILE a
+  web-triggered update runs) made journald log 'Failed to open
+  /run/systemd/transient/...' into the journal on every page load on
+  instances that never ran a web update. Cosmetic only, but confusing.
 - UI (WIP, locked): the Mail-Import settings page shows 'Direct import
   (PDF/photo)' and 'Nextcloud import' with disabled fields (coming
   soon); the booking target list gains a locked 'Actual Budget' option

@@ -3022,6 +3022,12 @@ def do_log():
         msg = ent.get("MESSAGE")
         if not isinstance(msg, str) or not msg.strip():
             continue
+        # journald-Meta-Rauschen wegfiltern: das Abfragen der transienten
+        # Update-Unit (paperledger-update existiert nur WAEHREND eines
+        # Web-Updates als /run/systemd/transient/...-Datei) loggt journald
+        # selbst als 'Failed to open ...' - das ist kein Dienst-Fehler.
+        if "/run/systemd/transient/" in msg and "Failed to open" in msg:
+            continue
         ts = None
         try:
             raw = float(ent.get("__REALTIME_TIMESTAMP") or 0)
