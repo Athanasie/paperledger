@@ -12,6 +12,11 @@ und dieses Projekt folgt
 
 ### Hinzugefügt
 ### Hinzugefügt
+- Mail-Buchungen landen nicht mehr auf 00:00 Uhr: enthaelt der
+  Mailtext keine Uhrzeit (wie bei PayPal-Belegen), gilt die
+  Empfangszeit aus dem Date-Kopf der Mail. Eine im Rechnungstext
+  gefundene Uhrzeit schlaegt weiterhin; die Datum-Logik ist
+  unveraendert (Rechnungsdatum zuerst, Maildatum als Fallback).
 - Formulierung: der Absender-Button heisst jetzt "Absender erkennen",
   und der Hinweis erklaert, dass die Absender aus allen Quellen kommen
   (Korrespondenten aus Paperless-ngx und Absender bereits

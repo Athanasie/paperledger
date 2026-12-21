@@ -10,6 +10,11 @@ and this project adheres to
 
 ### Added
 ### Added
+- Mail bookings no longer land on 00:00: when the mail text contains
+  no time (like PayPal receipts), the arrival time from the mail's
+  Date header is used instead. A time found in the invoice text still
+  wins; the date logic is unchanged (invoice date first, mail date as
+  fallback).
 - Wording: the sender button says "Detect senders" now, and the hint
   explains that senders come from all sources (Paperless-ngx
   correspondents and the senders of already processed mails) - the

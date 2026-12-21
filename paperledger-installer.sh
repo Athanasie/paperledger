@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0r"
+VERSION="0.1.0s"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -3164,15 +3164,20 @@ def process_mail(cfg: Config, state: State, backends, msg,
                                   from_addr, subject, text)
     amount_cents = extract_amount_cents(text, strict=cfg.strict_amount)
     invoice_date, invoice_time = extract_invoice_datetime(text)
-    fallback_date = None
+    # Fallback Datum UND Uhrzeit aus dem Date-Kopf der Mail: steht im
+    # Rechnungstext keine Uhrzeit, bucht die Bruecke sonst 00:00 Uhr -
+    # stattdessen gilt die Empfangszeit der Mail.
+    fallback_date, fallback_time = None, None
     try:
         dt = email_utils.parsedate_to_datetime(msg.get("Date"))
         if dt is not None:
-            fallback_date = dt.astimezone(ZoneInfo(cfg.ebk_timezone)).date()
+            local = dt.astimezone(ZoneInfo(cfg.ebk_timezone))
+            fallback_date = local.date()
+            fallback_time = local.time()
     except (TypeError, ValueError):
         fallback_date = None
     use_date = invoice_date or fallback_date
-    use_time = invoice_time
+    use_time = invoice_time or fallback_time
     if amount_cents is None or use_date is None:
         return {"status": "skipped", "subject": subject, "from": from_addr,
                 "reason": "no_amount" if amount_cents is None else "no_date"}
@@ -11454,7 +11459,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0r' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0s' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by
