@@ -12,6 +12,12 @@ und dieses Projekt folgt
 
 ### Hinzugefügt
 ### Hinzugefügt
+- UI: die Buchungsziel-Liste auf der Einstellungsseite Buchhaltung
+  zeigt 'Firefly III' als gesperrte, mit 'Kommt bald (Work in
+  Progress)' markierte Option; ein Hinweis listet die laufenden
+  Features (Firefly III, Actual Budget, Nextcloud, direkter
+  PDF-/Foto-Import). Solange die Integrationen in Arbeit sind,
+  lassen sich die Felder nicht auswählen.
 - Firefly III als Buchungsziel (Backend): BOOKING_TARGET erhält die
   Werte 'firefly' und 'all' (ezBookkeeping + SparkyBudget + Firefly
   parallel; 'both' bleibt EBK + Sparky). Ausgaben werden über die

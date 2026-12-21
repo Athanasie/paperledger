@@ -3586,6 +3586,8 @@ de: {
   tgt_ebk: "ezBookkeeping (API-Token)",
   tgt_sparky: "SparkyBudget (Web-Login)",
   tgt_both: "beide (parallel buchen)",
+  ff_soon: "Kommt bald (Work in Progress) - Felder sind gesperrt.",
+  ff_note: "In Arbeit (Coming soon): Firefly III (Buchungsziel, Backend fertig), Actual Budget, Nextcloud (Import-Quelle), direkter PDF-/Foto-Import. Diese Funktionen werden nach und nach freigeschaltet.",
   tgt_std: "wie Standard",
   tgt_col: "Ziel",
   sp_cat_col: "Kategorie (SparkyBudget)",
@@ -3932,6 +3934,8 @@ en: {
   tgt_ebk: "ezBookkeeping (API token)",
   tgt_sparky: "SparkyBudget (web login)",
   tgt_both: "both (book in parallel)",
+  ff_soon: "Coming soon (work in progress) - fields are locked.",
+  ff_note: "In the works (coming soon): Firefly III (booking target, backend done), Actual Budget, Nextcloud (import source), direct PDF/photo import. These features will be unlocked step by step.",
   tgt_std: "like default",
   tgt_col: "Target",
   sp_cat_col: "Category (SparkyBudget)",
@@ -5362,7 +5366,9 @@ function render(){
      '<div><label>' + t("tgt_lbl") + '</label>' +
      '<div class="check"><input type="radio" name="btargetCfg" id="tgtEbkCfg" value="ebk"' + (bookingTarget() !== "sparky" ? ' checked' : '') + '><label style="margin:0" for="tgtEbkCfg">' + t("tgt_ebk") + '</label></div>' +
      '<div class="check"><input type="radio" name="btargetCfg" id="tgtSparkyCfg" value="sparky"' + (bookingTarget() === "sparky" ? ' checked' : '') + '><label style="margin:0" for="tgtSparkyCfg">' + t("tgt_sparky") + '</label></div>' +
-     '<div class="check"><input type="radio" name="btargetCfg" id="tgtBothCfg" value="both"' + (bookingTarget() === "both" ? ' checked' : '') + '><label style="margin:0" for="tgtBothCfg">' + t("tgt_both") + '</label></div></div>' +
+     '<div class="check"><input type="radio" name="btargetCfg" id="tgtBothCfg" value="both"' + (bookingTarget() === "both" ? ' checked' : '') + '><label style="margin:0" for="tgtBothCfg">' + t("tgt_both") + '</label></div>' +
+     '<div class="check"><input type="radio" name="btargetCfg" id="tgtFireflyCfg" value="firefly" disabled><label style="margin:0;opacity:0.6" for="tgtFireflyCfg">Firefly III — ' + t("ff_soon") + '</label></div></div>' +
+     '<div class="hint">' + t("ff_note") + '</div>' +
      '<div class="hint">' + t("use_tgt_note") + '</div>' +
      (activeEbk() ? '<hr>' + ebkSectionHtml() : '') +
      (activeSparky() ? '<hr>' + sparkySectionHtml() : '') + '<hr>' +

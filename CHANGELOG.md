@@ -10,6 +10,11 @@ and this project adheres to
 
 ### Added
 ### Added
+- UI: the booking target list on the Booking settings page shows
+  'Firefly III' as a locked option marked 'Coming soon (work in
+  progress)'; a hint lists the features in the works (Firefly III,
+  Actual Budget, Nextcloud, direct PDF/photo import). The fields
+  cannot be selected while the integrations are WIP.
 - Firefly III as a booking target (backend): BOOKING_TARGET gains the
   values 'firefly' and 'all' (ezBookkeeping + SparkyBudget + Firefly in
   parallel; 'both' stays EBK + Sparky). Expenses are booked via the
