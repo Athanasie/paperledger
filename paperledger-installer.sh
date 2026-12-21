@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0p"
+VERSION="0.1.0q"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -9377,7 +9377,7 @@ function render(){
      '<div id="ppSaveStatus" class="status"></div>' +
      '<div id="ppCfgRest"' + (ppEnabled() ? "" : ' class="hidden"') + '>' +
      '<hr>' + ppSectionHtml() + '<hr>' + docFieldsHtml() +
-     catSectionHtml() + wtokHtml() +
+     wtokHtml() +
      '<div id="wfCfg">' + wfHtml() + '</div>' +
      '</div>';
     ebkBody.innerHTML =
@@ -9400,6 +9400,7 @@ function render(){
      maxHtml() +
      '<div class="check"><input type="checkbox" id="dry"><label style="margin:0" for="dry">' + t("dry_lbl") + '</label></div>' +
      '<div class="check"><input type="checkbox" id="strict"><label style="margin:0" for="strict">' + t("strict_lbl") + '</label></div>' +
+     '<hr>' + catSectionHtml() +
      '<hr><button id="ebkSave">' + t("sv_save") + '</button>' +
      '<div id="ebkSaveStatus" class="status"></div>';
   } else {
@@ -9639,9 +9640,15 @@ async function loadCorrespondents(){
   }
   out.className = "status"; out.textContent = t("testing");
   try {
+    // ppUrl/ppTok liegen im Paperless-Tab; auf der Buchhaltungs-Seite
+    // greift der Aufruf auf die gespeicherte Konfiguration zurueck.
+    const g = (id, key) => {
+      const el = document.getElementById(id);
+      return el ? el.value.trim() : (((data.state || {}).config || {})[key] || "");
+    };
     const r = await api("/api/correspondents",
-      {url: document.getElementById("ppUrl").value.trim(),
-       token: document.getElementById("ppTok").value.trim()});
+      {url: g("ppUrl", "paperless_url"),
+       token: g("ppTok", "paperless_token")});
     if (!r.ok){ out.className = "status err"; out.textContent = r.error || ""; return; }
     data.correspondents = r.items || [];
     if (!data.correspondents.length){ out.className = "status"; out.textContent = t("cat_none"); return; }
@@ -11447,7 +11454,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0p' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0q' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

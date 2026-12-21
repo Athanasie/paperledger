@@ -12,6 +12,29 @@ und dieses Projekt folgt
 
 ### Hinzugefügt
 ### Hinzugefügt
+- Die Absender-Tabelle (Kategorie, Konto und Ziel je Absender) ist von
+  der Paperless-ngx-Einstellungsseite auf die Seite Buchhaltung
+  umgezogen - nach der Ersteinrichtung war sie praktisch versteckt
+  (nur im Paperless-Tab sichtbar UND nur bei eingeschaltetem
+  Paperless). Absender neu zuordnen geht jetzt dort, wo es hingehoert:
+  Einstellungen -> Buchhaltung, Button "Absender aus Paperless-ngx
+  laden". Der Lade-Aufruf greift auf die gespeicherten
+  Paperless-Zugangsdaten zurueck, wenn die URL-/Token-Felder nicht auf
+  der aktuellen Seite liegen.
+- **Kategorie-Heuristik**: passt keine Absender-Regel, wird die
+  Kategorie jetzt aus dem Kontext erkannt - bekannte Absender
+  (Super- und Diskonter wie Lidl, REWE, Netto, Aldi, Edeka, Penny,
+  Kaufland -> Lebensmittel; Flaschenpost -> Getränke; Drogerien,
+  Tankstellen, Mobilfunk, Kleidungslaeden, Apotheken, Technik,
+  Buchhaendler) und ersatzweise Inhalts-Keywords aus Betreff und Text
+  (Shirt, Jeans, Jacke -> Kleidung; Brot, Milch, Gemuese -> Lebensmittel;
+  Bier, Cola -> Getraenke; Tanken -> Kraftstoff ...). Der Intent wird
+  gegen die tatsaechlichen Kategorienamen des jeweiligen Ziels
+  (ezBookkeeping, SparkyBudget, Firefly III) aufgeloest - ohne Treffer
+  gilt weiterhin die Standardkategorie. Explizite Absender-Regeln
+  schlagen die Heuristik immer; jede Erkennung wird protokolliert;
+  abschaltbar ueber CATEGORY_HINTS=false. Funktioniert fuer Dokumente
+  und Mails, im Probelauf und in der echten Buchung.
 - Behoben: Syntaxfehler auf der Einstellungsseite (seit 0.1.0i) - die
   SparkyBudget-Hinweistexte (DE und EN) enthielten unescapepte
   doppelte Anfuehrungszeichen in doppelten JavaScript-Strings; der

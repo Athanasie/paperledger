@@ -10,6 +10,27 @@ and this project adheres to
 
 ### Added
 ### Added
+- The sender table (category, account and target per sender) moved from
+  the Paperless-ngx settings page to the Booking settings page - after
+  the initial setup it was effectively hidden (only visible inside the
+  Paperless tab AND only with Paperless switched on). Re-assigning
+  senders is now done where it belongs: Settings -> Booking, button
+  "Load correspondents from Paperless-ngx". The load call falls back to
+  the stored Paperless credentials when the URL/token fields are not
+  on the current page.
+- **Category heuristics**: when no sender rule applies, the category is
+  now inferred from the context - known senders (supermarkets and
+  discounters like Lidl, REWE, Netto, Aldi, Edeka, Penny, Kaufland ->
+  groceries; Flaschenpost -> drinks; drugstores, gas stations, telecom
+  providers, clothing shops, pharmacies, tech retailers, bookstores)
+  and, as a fallback, content keywords in the subject and text (shirt,
+  jeans, jacket -> clothing; bread, milk, vegetables -> groceries;
+  beer, cola -> drinks; filling up -> fuel ...). The intent is resolved
+  against the actual category names of the respective target
+  (ezBookkeeping, SparkyBudget, Firefly III) - if nothing matches, the
+  default category is used as before. Explicit sender rules always win;
+  every inference is logged; switch it off with CATEGORY_HINTS=false.
+  Works for documents and mails, in dry runs and real bookings.
 - Fixed: syntax error in the settings page (since 0.1.0i) - the
   SparkyBudget hint texts (DE and EN) contained unescaped double
   quotes inside double-quoted JavaScript strings; the browser aborted
