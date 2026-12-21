@@ -12,6 +12,18 @@ und dieses Projekt folgt
 
 ### Hinzugefügt
 ### Hinzugefügt
+- UI (WIP, gesperrt): die Einstellungsseite Mail-Import zeigt
+  'Direkt-Import (PDF/Foto)' und 'Nextcloud-Import' mit deaktivierten
+  Feldern (kommt bald); die Buchungsziel-Liste erhält neben Firefly III
+  eine gesperrte Option 'Actual Budget'.
+- Direkt-Import (Skelett): die Brücke akzeptiert POST /import/doc
+  (X-Webhook-Token wie beim Webhook, roher Body bis 10 MB, Dateiname via
+  X-Filename) und protokolliert SHA256 und Empfang - die Verarbeitung
+  durch die Buchungs-Pipeline folgt beim Entsperren des Features.
+- Sicherheit: der update-Befehl aktiviert unattended-upgrades im
+  Container (nur OS-Sicherheitsupdates) - zuvor wurde nur der Dienst
+  selbst aktualisiert, das OS blieb auf dem Stand der
+  Container-Erstellung.
 - UI: die Buchungsziel-Liste auf der Einstellungsseite Buchhaltung
   zeigt 'Firefly III' als gesperrte, mit 'Kommt bald (Work in
   Progress)' markierte Option; ein Hinweis listet die laufenden

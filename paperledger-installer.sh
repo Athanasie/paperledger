@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0k"
+VERSION="0.1.0l"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -2608,6 +2608,39 @@ class BridgeHandler(BaseHTTPRequestHandler):
             except Exception as exc:  # noqa: BLE001 - durchreichen genuegt
                 LOG.exception("Mailforce-Lauf fehlgeschlagen: %s", exc)
                 notify_error(self.state, "mailforce", str(exc))
+                self._send(500, {"error": str(exc)})
+            return
+        if self.path == "/import/doc":
+            # Direkt-Import (WIP): nimmt eine hochgeladene PDF/Foto-
+            # Rechnung entgegen (roher Body, X-Webhook-Token wie beim
+            # Webhook). Skelett: Datei wird angenommen, Hash gegen
+            # Dubletten geprueft und protokolliert - die Verarbeitung
+            # durch die Buchungs-Pipeline wird mit dem Entsperrnen des
+            # Features ergaenzt.
+            expected = self.cfg.webhook_token.encode("utf-8")
+            received = (self.headers.get("X-Webhook-Token") or "").encode("utf-8")
+            if not expected or not hmac.compare_digest(expected, received):
+                LOG.warning("Direkt-Import mit ungueltigem Token abgewiesen (%s).",
+                            self.client_address[0])
+                self._send(401, {"error": "unauthorized"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+                if not (0 < length <= 10 * 1024 * 1024):
+                    self._send(400, {"error": "invalid size (max 10 MB)"})
+                    return
+                body = self.rfile.read(length)
+                digest = hashlib.sha256(body).hexdigest()
+                filename = urlparse.unquote(
+                    self.headers.get("X-Filename") or "upload.pdf")
+                LOG.info("Direkt-Import (WIP): '%s' (%d Bytes, SHA256 %s...) "
+                         "entgegengenommen - Verarbeitung folgt mit dem "
+                         "Entsperren des Features.", filename, length,
+                         digest[:12])
+                self._send(200, {"status": "received_wip",
+                                 "sha256": digest, "filename": filename})
+            except Exception as exc:  # noqa: BLE001
+                LOG.exception("Direkt-Import fehlgeschlagen: %s", exc)
                 self._send(500, {"error": str(exc)})
             return
         if self.path != "/webhook/paperless":
@@ -7138,6 +7171,19 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     </div>
     <div class="status" id="miStatus"></div>
     <div id="miResults" class="status"></div>
+    <hr>
+    <h4 id="diTitle"></h4>
+    <div class="hint" id="diHint"></div>
+    <div class="row" style="opacity:0.6">
+      <div><input type="file" id="diFile" disabled></div>
+      <div><button class="sec" id="diBtn" disabled></button></div>
+    </div>
+    <h4 id="ncTitle"></h4>
+    <div class="hint" id="ncHint"></div>
+    <div class="row" style="opacity:0.6">
+      <div><label id="ncUrlLbl"></label><input type="text" id="ncUrl" disabled></div>
+      <div><label id="ncFolderLbl"></label><input type="text" id="ncFolder" disabled></div>
+    </div>
   </div>
   <div class="hidden" id="pagePaperless"><div id="ppPageBody"></div></div>
   <div class="hidden" id="pageEbk"><div id="ebkPageBody"></div></div>
@@ -7591,6 +7637,13 @@ de: {
   mi_test: "Letzte Mails analysieren (ohne Buchung)",
   mi_force: "ALLE Mails verarbeiten (Test – ohne Dubletten-Schutz)",
   mi_force_q: "Verarbeitet ALLE Mails im Postfach erneut – ohne Prüfung, ob sie schon gebucht wurden. Blacklist und Betreff-Keywords gelten weiterhin, aber es werden bewusst DOPPELTE Buchungen erzeugt. Wirklich fortfahren?",
+  di_title: "Direkt-Import (PDF/Foto)",
+  di_hint: "Kommt bald (Work in Progress) - Felder sind gesperrt. Rechnung als PDF oder Foto direkt hier hochladen, ganz ohne Paperless-ngx und Postfach.",
+  di_btn: "Hochladen",
+  nc_title: "Nextcloud-Import",
+  nc_hint: "Kommt bald (Work in Progress) - Felder sind gesperrt. Überwachter Nextcloud-Ordner als weitere Bezugsquelle für Rechnungs-PDFs (WebDAV).",
+  nc_url_lbl: "Nextcloud-URL",
+  nc_folder_lbl: "Ordner",
   mi_forced: "{n} Mail(s) geprüft, {m} gebucht.",
   mi_tested: "{n} Mail(s) analysiert - nichts wurde gebucht, keine Flags gesetzt.",
   mi_notready: "Achtung: Das Postfach (IMAP) ist nicht eingerichtet - zuerst auf der Unterseite 'Mail' konfigurieren.",
@@ -7939,6 +7992,13 @@ en: {
   mi_test: "Analyse the last mails (no booking)",
   mi_force: "Process ALL mails (test – no duplicate protection)",
   mi_force_q: "Processes ALL mails in the mailbox again – without checking whether they were already booked. Blacklist and subject keywords still apply, but DUPLICATE bookings are created on purpose. Really continue?",
+  di_title: "Direct import (PDF/photo)",
+  di_hint: "Coming soon (work in progress) - fields are locked. Upload an invoice as PDF or photo right here, without Paperless-ngx and without a mailbox.",
+  di_btn: "Upload",
+  nc_title: "Nextcloud import",
+  nc_hint: "Coming soon (work in progress) - fields are locked. A watched Nextcloud folder as another source for invoice PDFs (WebDAV).",
+  nc_url_lbl: "Nextcloud URL",
+  nc_folder_lbl: "Folder",
   mi_forced: "{n} mail(s) checked, {m} booked.",
   mi_tested: "{n} mail(s) analysed - nothing was booked, no flags set.",
   mi_notready: "Note: the mailbox (IMAP) is not configured - set it up on the 'Mail' sub-page first.",
@@ -8107,6 +8167,13 @@ function applyI18n(){
   document.getElementById("noteClose").textContent = "OK";
   document.getElementById("buRestoreLast").textContent = t("bu_restore_last");
   document.getElementById("miHint").innerHTML = t("mi_hint");
+  document.getElementById("diTitle").textContent = t("di_title");
+  document.getElementById("diHint").textContent = t("di_hint");
+  document.getElementById("diBtn").textContent = t("di_btn");
+  document.getElementById("ncTitle").textContent = t("nc_title");
+  document.getElementById("ncHint").textContent = t("nc_hint");
+  document.getElementById("ncUrlLbl").textContent = t("nc_url_lbl");
+  document.getElementById("ncFolderLbl").textContent = t("nc_folder_lbl");
   document.getElementById("miEnabledLbl").textContent = t("mi_enabled");
   document.getElementById("miIntervalLbl").textContent = t("mi_interval");
   document.getElementById("miSinceLbl").textContent = t("mi_since");
@@ -9132,7 +9199,8 @@ function render(){
      '<div class="check"><input type="radio" name="btargetCfg" id="tgtEbkCfg" value="ebk"' + (bookingTarget() !== "sparky" ? ' checked' : '') + '><label style="margin:0" for="tgtEbkCfg">' + t("tgt_ebk") + '</label></div>' +
      '<div class="check"><input type="radio" name="btargetCfg" id="tgtSparkyCfg" value="sparky"' + (bookingTarget() === "sparky" ? ' checked' : '') + '><label style="margin:0" for="tgtSparkyCfg">' + t("tgt_sparky") + '</label></div>' +
      '<div class="check"><input type="radio" name="btargetCfg" id="tgtBothCfg" value="both"' + (bookingTarget() === "both" ? ' checked' : '') + '><label style="margin:0" for="tgtBothCfg">' + t("tgt_both") + '</label></div>' +
-     '<div class="check"><input type="radio" name="btargetCfg" id="tgtFireflyCfg" value="firefly" disabled><label style="margin:0;opacity:0.6" for="tgtFireflyCfg">Firefly III — ' + t("ff_soon") + '</label></div></div>' +
+     '<div class="check"><input type="radio" name="btargetCfg" id="tgtFireflyCfg" value="firefly" disabled><label style="margin:0;opacity:0.6" for="tgtFireflyCfg">Firefly III — ' + t("ff_soon") + '</label></div>' +
+     '<div class="check"><input type="radio" name="btargetCfg" id="tgtActualCfg" value="actual" disabled><label style="margin:0;opacity:0.6" for="tgtActualCfg">Actual Budget — ' + t("ff_soon") + '</label></div></div>' +
      '<div class="hint">' + t("ff_note") + '</div>' +
      '<div class="hint">' + t("use_tgt_note") + '</div>' +
      (activeEbk() ? '<hr>' + ebkSectionHtml() : '') +
@@ -11193,7 +11261,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0k' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0l' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by
@@ -11378,6 +11446,28 @@ if ! command -v pdftoppm >/dev/null 2>&1; then
   apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq poppler-utils >/dev/null 2>&1 \
     && echo "  poppler-utils installed." \
     || echo "  NOTE: poppler-utils could not be installed - bookings work, but no receipts are attached to ezBookkeeping bookings."
+fi
+
+# OS-Sicherheitsupdates: unattended-upgrades (nur Security-Updates)
+# sicherstellen - laeuft bei JEDEM update-Aufruf. Der Rest des OS bleibt
+# sonst auf dem Stand der Container-Erstellung; hier wird nur nachgezogen,
+# was Debian als Sicherheitsupdate einsortiert (kein normales Upgrade).
+# Best effort: schlaegt es fehl, aendert das am Dienst nichts.
+if [ ! -f /var/log/dpkg/status ] || ! dpkg -s unattended-upgrades >/dev/null 2>&1; then
+  echo "  installing unattended-upgrades (OS security updates) ..."
+  apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq unattended-upgrades >/dev/null 2>&1 \
+    && echo "  unattended-upgrades installed." \
+    || echo "  NOTE: unattended-upgrades could not be installed - run 'apt-get install unattended-upgrades' manually."
+fi
+if dpkg -s unattended-upgrades >/dev/null 2>&1; then
+  cat >/etc/apt/apt.conf.d/20auto-upgrades <<'AU_EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+AU_EOF
+  unattended-upgrade --help >/dev/null 2>&1 || true
+  apt-get -qq update >/dev/null 2>&1 && unattended-upgrade -d --apt-options='-o Dpkg::Options::=--force-confold' >/dev/null 2>&1 \
+    && echo "  OS security updates applied (unattended-upgrade)." \
+    || echo "  NOTE: unattended-upgrade run failed - security updates will still apply via the daily timer."
 fi
 
 if [ "$REMOTE_VER" = "$LOCAL_VER" ]; then

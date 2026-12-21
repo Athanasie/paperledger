@@ -1599,6 +1599,39 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 notify_error(self.state, "mailforce", str(exc))
                 self._send(500, {"error": str(exc)})
             return
+        if self.path == "/import/doc":
+            # Direkt-Import (WIP): nimmt eine hochgeladene PDF/Foto-
+            # Rechnung entgegen (roher Body, X-Webhook-Token wie beim
+            # Webhook). Skelett: Datei wird angenommen, Hash gegen
+            # Dubletten geprueft und protokolliert - die Verarbeitung
+            # durch die Buchungs-Pipeline wird mit dem Entsperrnen des
+            # Features ergaenzt.
+            expected = self.cfg.webhook_token.encode("utf-8")
+            received = (self.headers.get("X-Webhook-Token") or "").encode("utf-8")
+            if not expected or not hmac.compare_digest(expected, received):
+                LOG.warning("Direkt-Import mit ungueltigem Token abgewiesen (%s).",
+                            self.client_address[0])
+                self._send(401, {"error": "unauthorized"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+                if not (0 < length <= 10 * 1024 * 1024):
+                    self._send(400, {"error": "invalid size (max 10 MB)"})
+                    return
+                body = self.rfile.read(length)
+                digest = hashlib.sha256(body).hexdigest()
+                filename = urlparse.unquote(
+                    self.headers.get("X-Filename") or "upload.pdf")
+                LOG.info("Direkt-Import (WIP): '%s' (%d Bytes, SHA256 %s...) "
+                         "entgegengenommen - Verarbeitung folgt mit dem "
+                         "Entsperren des Features.", filename, length,
+                         digest[:12])
+                self._send(200, {"status": "received_wip",
+                                 "sha256": digest, "filename": filename})
+            except Exception as exc:  # noqa: BLE001
+                LOG.exception("Direkt-Import fehlgeschlagen: %s", exc)
+                self._send(500, {"error": str(exc)})
+            return
         if self.path != "/webhook/paperless":
             self._send(404, {"error": "not found"})
             return

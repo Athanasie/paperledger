@@ -143,6 +143,28 @@ if ! command -v pdftoppm >/dev/null 2>&1; then
     || echo "  NOTE: poppler-utils could not be installed - bookings work, but no receipts are attached to ezBookkeeping bookings."
 fi
 
+# OS-Sicherheitsupdates: unattended-upgrades (nur Security-Updates)
+# sicherstellen - laeuft bei JEDEM update-Aufruf. Der Rest des OS bleibt
+# sonst auf dem Stand der Container-Erstellung; hier wird nur nachgezogen,
+# was Debian als Sicherheitsupdate einsortiert (kein normales Upgrade).
+# Best effort: schlaegt es fehl, aendert das am Dienst nichts.
+if [ ! -f /var/log/dpkg/status ] || ! dpkg -s unattended-upgrades >/dev/null 2>&1; then
+  echo "  installing unattended-upgrades (OS security updates) ..."
+  apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq unattended-upgrades >/dev/null 2>&1 \
+    && echo "  unattended-upgrades installed." \
+    || echo "  NOTE: unattended-upgrades could not be installed - run 'apt-get install unattended-upgrades' manually."
+fi
+if dpkg -s unattended-upgrades >/dev/null 2>&1; then
+  cat >/etc/apt/apt.conf.d/20auto-upgrades <<'AU_EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+AU_EOF
+  unattended-upgrade --help >/dev/null 2>&1 || true
+  apt-get -qq update >/dev/null 2>&1 && unattended-upgrade -d --apt-options='-o Dpkg::Options::=--force-confold' >/dev/null 2>&1 \
+    && echo "  OS security updates applied (unattended-upgrade)." \
+    || echo "  NOTE: unattended-upgrade run failed - security updates will still apply via the daily timer."
+fi
+
 if [ "$REMOTE_VER" = "$LOCAL_VER" ]; then
   echo "Already up to date ($LOCAL_VER, channel $CHANNEL)."
   exit 0

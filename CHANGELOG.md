@@ -10,6 +10,18 @@ and this project adheres to
 
 ### Added
 ### Added
+- UI (WIP, locked): the Mail-Import settings page shows 'Direct import
+  (PDF/photo)' and 'Nextcloud import' with disabled fields (coming
+  soon); the booking target list gains a locked 'Actual Budget' option
+  next to Firefly III.
+- Direct import (skeleton): the bridge accepts POST /import/doc
+  (X-Webhook-Token like the webhook, raw body up to 10 MB, filename via
+  X-Filename) and logs SHA256 and receipt - the processing pipeline
+  follows when the feature is unlocked.
+- Security: the update command enables unattended-upgrades in the
+  container (OS security updates only) - previously only the service
+  itself was updated, the OS stayed at the level of the container
+  creation.
 - UI: the booking target list on the Booking settings page shows
   'Firefly III' as a locked option marked 'Coming soon (work in
   progress)'; a hint lists the features in the works (Firefly III,
