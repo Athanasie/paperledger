@@ -457,6 +457,13 @@ und dieses Projekt folgt
   aktuellen Checkbox-Stand mit, und die Mail entsteht genau aus
   dieser Auswahl; die regelmaessigen (echten) Mails nutzen weiterhin
   die gespeicherte Konfiguration.
+- **Digest-Testbutton: Fallback auf die gespeicherte Konfiguration**:
+  Enthaelt der Test-Request keinen Checkbox-Stand (eine veraltete,
+  nach einem Update noch offene Browser-Seite schickt keine Werte
+  mit), faellt der Test jetzt auf die GESPEICHERTE Baustein-
+  Konfiguration zurueck, statt "(Kein Baustein aktiviert)" zu
+  mailen. Die Checkboxen auf dem Bildschirm haben weiterhin
+  Vorrang, wenn sie mitgesendet werden.
 
 ## [0.1.0] - 2026-12-20
 

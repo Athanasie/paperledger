@@ -432,6 +432,12 @@ and this project adheres to
   request now carries the current checkbox state and the mail is
   built from exactly those selections; the scheduled (real) mails
   continue to use the saved configuration.
+- **Digest test button: fallback to the saved configuration**: if the
+  test request carries no checkbox state (an outdated, still-open
+  browser page after an update sends no flags), the test now falls
+  back to the SAVED section configuration instead of mailing "(no
+  building block activated)". The on-screen checkboxes still win
+  when present.
 
 ## [0.1.0] - 2026-12-20
 

@@ -1428,11 +1428,21 @@ def do_digesttest(payload: dict = None):
     Werte erst nach einem Dienst-Neustart, ungefiltert wuerde der
     Test also immer 'Kein Baustein aktiviert' mailen."""
     payload = payload or {}
+
+    def flag(payload_key: str, env_key: str) -> bool:
+        # Aktuelle Checkbox vom Bildschirm gewinnt; fehlt der Schluessel
+        # (alte, noch offene/gecachte Seite nach einem Update), greift
+        # die GESPEICHERTE Konfiguration (.env) statt 'aus'.
+        if payload_key in payload:
+            return bool(payload.get(payload_key))
+        return (env_read(env_key) or "false").lower() \
+            in ("1", "true", "yes", "on")
+
     flags = {
-        "DIGEST_BOOKINGS": bool(payload.get("bookings")),
-        "DIGEST_STATS": bool(payload.get("stats")),
-        "DIGEST_UPDATES": bool(payload.get("updates")),
-        "DIGEST_LOG": bool(payload.get("log")),
+        "DIGEST_BOOKINGS": flag("bookings", "DIGEST_BOOKINGS"),
+        "DIGEST_STATS": flag("stats", "DIGEST_STATS"),
+        "DIGEST_UPDATES": flag("updates", "DIGEST_UPDATES"),
+        "DIGEST_LOG": flag("log", "DIGEST_LOG"),
     }
     try:
         import paperledger as pl
