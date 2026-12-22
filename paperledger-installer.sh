@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0ak"
+VERSION="0.1.0al"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -7781,6 +7781,17 @@ color:#fff;font:inherit;cursor:pointer;margin-top:10px}
 button.sec{background:var(--tag);color:var(--tx)}
 button.sec.on{border:1px solid var(--acc);color:var(--tx)}
 button.dng{background:var(--err);color:#fff}
+/* Ziel-Mehrfachauswahl in der Absender-Tabelle */
+.msWrap{position:relative}
+button.msBtn{width:100%;text-align:left;background:var(--card);color:var(--tx);
+  border:1px solid var(--line);padding:6px 10px;font-size:13px}
+.msPanel{position:absolute;left:0;top:calc(100% + 4px);z-index:40;min-width:190px;
+  background:var(--card);border:1px solid var(--line);border-radius:8px;
+  padding:6px;box-shadow:0 8px 22px rgba(0,0,0,.45)}
+.msOpt{display:flex;gap:8px;align-items:center;padding:5px 8px;border-radius:6px;
+  cursor:pointer;white-space:nowrap;font-size:13px}
+.msOpt:hover{background:var(--bg)}
+.msOff{color:var(--dim);text-align:center}
 .setnav{margin-bottom:4px;display:flex;gap:8px;flex-wrap:wrap}
 .setnav>div{flex:0 1 auto;min-width:0}
 .setnav button{padding:7px 12px;margin-top:0}
@@ -8223,7 +8234,6 @@ de: {
   tgt_lbl: "Buchungsziel",
   tgt_ebk: "ezBookkeeping (API-Token)",
   tgt_sparky: "SparkyBudget (Web-Login)",
-  tgt_both: "beide (parallel buchen)",
   ff_soon: "Kommt bald (Work in Progress) - Felder sind gesperrt.",
   ff_note: "In Arbeit (Coming soon): Actual Budget, Nextcloud (Import-Quelle), direkter PDF-/Foto-Import. Diese Funktionen werden nach und nach freigeschaltet.",
   ff_tok_lbl: "Personal Access Token (PAT)",
@@ -8231,7 +8241,6 @@ de: {
   ff_acc_lbl: "Konto f\u00fcr Ausgaben (FIREFLY_ACCOUNT_ID)",
   ff_defcat_lbl: "Standard-Kategorie (Firefly III)",
   ff_ok: "Firefly III verbunden: {a} Konten, {c} Kategorien.",
-  tgt_all: "alle drei (parallel buchen)",
   tgt_std: "wie Standard",
   tgt_col: "Ziel",
   sp_cat_col: "Kategorie (SparkyBudget)",
@@ -8631,7 +8640,6 @@ en: {
   tgt_lbl: "Booking target",
   tgt_ebk: "ezBookkeeping (API token)",
   tgt_sparky: "SparkyBudget (web login)",
-  tgt_both: "both (book in parallel)",
   ff_soon: "Coming soon (work in progress) - fields are locked.",
   ff_note: "In the works (coming soon): Actual Budget, Nextcloud (import source), direct PDF/photo import. These features will be unlocked step by step.",
   ff_tok_lbl: "Personal Access Token (PAT)",
@@ -8639,7 +8647,6 @@ en: {
   ff_acc_lbl: "Account for expenses (FIREFLY_ACCOUNT_ID)",
   ff_defcat_lbl: "Default category (Firefly III)",
   ff_ok: "Firefly III connected: {a} accounts, {c} categories.",
-  tgt_all: "all three (book in parallel)",
   tgt_std: "like default",
   tgt_col: "Target",
   sp_cat_col: "Category (SparkyBudget)",
@@ -10675,6 +10682,39 @@ function suggestCat(corrName){
   return suggestRanked(corrName)[0] || "";
 }
 
+// Ziel-Mehrfachauswahl: nur die AKTIVEN Ziele stehen zur Auswahl
+// ('' = wie das globale Buchungsziel). Kombinationen werden als
+// kombinierte Ziel-Werte gespeichert (both / ebk_firefly / ...).
+const TGT_LABELS = {ebk: "ezBookkeeping", sparky: "SparkyBudget",
+                    firefly: "Firefly III"};
+function activeTargetKeys(){
+  const ks = [];
+  if (activeEbk()) ks.push("ebk");
+  if (activeSparky()) ks.push("sparky");
+  if (activeFirefly()) ks.push("firefly");
+  return ks;
+}
+function tgtSetFromValue(v){
+  if (v === "both") return ["ebk", "sparky"];
+  if (v === "all") return ["ebk", "sparky", "firefly"];
+  if (v === "ebk_firefly") return ["ebk", "firefly"];
+  if (v === "sparky_firefly") return ["sparky", "firefly"];
+  if (["ebk", "sparky", "firefly"].includes(v)) return [v];
+  return [];
+}
+function tgtValueFromSet(keys){
+  const has = k => keys.includes(k);
+  const e = has("ebk"), s = has("sparky"), f = has("firefly");
+  if (e && s && f) return "all";
+  if (e && s) return "both";
+  if (e && f) return "ebk_firefly";
+  if (s && f) return "sparky_firefly";
+  if (e) return "ebk";
+  if (s) return "sparky";
+  if (f) return "firefly";
+  return "";
+}
+
 function renderCatRows(){
   const out = document.getElementById("catRows");
   if (!out || !data.correspondents) return;
@@ -10687,7 +10727,7 @@ function renderCatRows(){
   data.ffCatAssign = {};
   data.ffAcctAssign = {};
   data.acctAssign = {};
-  data.tgtAssign = {};
+  data.tgtSets = data.tgtSets || {};
   let html = '<table class="log"><tr><th>' + t("cat_col_corr") + '</th><th>' +
     t("tgt_col") + '</th>' +
     (tgtEbk ? '<th>' + t("cat_col_cat") + '</th><th>' + t("acc_col") + '</th>' : '') +
@@ -10755,21 +10795,44 @@ function renderCatRows(){
       if (fa) ffasel = String(fa.id);
     }
     data.ffAcctAssign[c.name] = ffasel;
-    // Ziel je Absender ('' = wie das globale Buchungsziel)
-    data.tgtAssign[c.name] = (rule && rule.target) || "";
+    // Ziel je Absender: Mehrfachauswahl ueber die AKTIVEN Ziele
+    // ('' = wie das globale Buchungsziel). Gespeicherte Kombis werden
+    // in die Menge zerlegt; nicht mehr aktive Ziele fallen weg.
+    data.tgtSets = data.tgtSets || {};
+    const actives = activeTargetKeys();
+    // Vorhandene (ungefilterte) Auswahl bewahren - der Re-Render nach
+    // einer Checkbox-Aenderung darf sie nicht auf die gespeicherte
+    // Regel zuruecksetzen; nur nicht mehr aktive Ziele fallen weg.
+    let tgtSet = tgtSetFromValue((rule && rule.target) || "")
+      .filter(k => actives.includes(k));
+    if (Object.prototype.hasOwnProperty.call(data.tgtSets, c.name)){
+      tgtSet = (data.tgtSets[c.name] || []).filter(k => actives.includes(k));
+    }
+    data.tgtSets[c.name] = tgtSet;
+    // Effektive Zielauswahl fuer die Felder: leer = Standard = alle aktiven
+    const effSet = tgtSet.length ? tgtSet : actives;
     const opt = (x, selId) =>
       "<option value='" + esc(String(x.id)) + "'" +
       (String(x.id) === String(selId) ? " selected" : "") +
       ">" + esc(x.name) + "</option>";
-    const tgtOpts = [["", t("tgt_std")], ["ebk", "ezBookkeeping"],
-                     ["sparky", "SparkyBudget"], ["both", t("tgt_both")],
-                     ["firefly", "Firefly III"], ["all", t("tgt_all")]]
-      .map(p => "<option value='" + p[0] + "'" +
-        (data.tgtAssign[c.name] === p[0] ? " selected" : "") +
-        ">" + esc(p[1]) + "</option>").join("");
+    const msBtnLabel = tgtSet.length
+      ? tgtSet.map(k => TGT_LABELS[k]).join(" + ")
+      : t("tgt_std");
+    const msChk = key =>
+      '<label class="msOpt"><input type="checkbox" class="tgtChk" data-idx="' + i +
+      '" data-key="' + key + '"' + (tgtSet.includes(key) ? " checked" : "") +
+      '> ' + TGT_LABELS[key] + '</label>';
     html += '<tr><td>' + esc(c.name) + '</td><td>' +
-      '<select class="tgtSel" data-idx="' + i + '">' + tgtOpts + '</select></td>';
+      '<div class="msWrap"><button type="button" class="msBtn" data-idx="' + i +
+      '">' + esc(msBtnLabel) + ' &#9662;</button>' +
+      '<div class="msPanel hidden" data-idx="' + i + '">' +
+      (actives.length ? actives.map(msChk).join("") :
+        '<div class="msOff">' + esc(t("sel_tgt_none")) + '</div>') +
+      '</div></div></td>';
     if (tgtEbk){
+      if (!effSet.includes("ebk")){
+        html += '<td class="msOff">—</td><td class="msOff">—</td>';
+      } else {
       const byId = id => (data.categories || []).find(x => String(x.id) === String(id));
       const sugg = ranked.map(byId).filter(Boolean);
       const suggIds = sugg.map(x => String(x.id));
@@ -10791,8 +10854,12 @@ function renderCatRows(){
         "<option value=''>" + esc(t("acc_std")) + "</option>" +
         (data.accounts || []).map(optAcc).join("") +
         '</select></td>';
+      }
     }
     if (tgtSparky){
+      if (!effSet.includes("sparky")){
+        html += '<td class="msOff">—</td><td class="msOff">—</td>';
+      } else {
       const spSugg = suggestRanked(c.name, data.spCategories)
         .map(id => (data.spCategories || [])
           .find(x => String(x.id) === String(id)))
@@ -10815,8 +10882,12 @@ function renderCatRows(){
           (String(a.id) === String(spasel) ? " selected" : "") +
           ">" + esc(a.name) + "</option>").join("") +
         '</select></td>';
+      }
     }
     if (tgtFirefly){
+      if (!effSet.includes("firefly")){
+        html += '<td class="msOff">—</td><td class="msOff">—</td>';
+      } else {
       const ffSugg = suggestRanked(c.name, data.ffCategories)
         .map(id => (data.ffCategories || [])
           .find(x => String(x.id) === String(id)))
@@ -10839,6 +10910,7 @@ function renderCatRows(){
           (String(a.id) === String(ffasel) ? " selected" : "") +
           ">" + esc(a.name) + "</option>").join("") +
         '</select></td>';
+      }
     }
     html += '</tr>';
   });
@@ -10859,7 +10931,37 @@ function renderCatRows(){
   wire("ffCatSel", data.ffCatAssign);
   wire("ffAccSel", data.ffAcctAssign);
   wire("accSel", data.acctAssign);
-  wire("tgtSel", data.tgtAssign);
+  // Ziel-Mehrfachauswahl: Button oeffnet das Panel, Checkboxen aendern
+  // die Auswahl; die Tabelle wird neu aufgebaut (Felder je Auswahl).
+  out.querySelectorAll("button.msBtn").forEach(btn => {
+    btn.onclick = () => {
+      out.querySelectorAll(".msPanel").forEach(p => {
+        if (p.dataset.idx !== btn.dataset.idx) p.classList.add("hidden");
+      });
+      const panel = out.querySelector('.msPanel[data-idx="' + btn.dataset.idx + '"]');
+      if (panel) panel.classList.toggle("hidden");
+    };
+  });
+  out.querySelectorAll("input.tgtChk").forEach(chk => {
+    chk.onchange = function(){
+      const set = data.tgtSets[data.correspondents[+this.dataset.idx].name];
+      const key = this.dataset.key;
+      if (this.checked){ if (!set.includes(key)) set.push(key); }
+      else { const p = set.indexOf(key); if (p >= 0) set.splice(p, 1); }
+      const idx = this.dataset.idx;
+      renderCatRows();
+      const panel = out.querySelector('.msPanel[data-idx="' + idx + '"]');
+      if (panel) panel.classList.remove("hidden");
+    };
+  });
+  if (!document.msOutHandler){
+    document.msOutHandler = (ev) => {
+      document.querySelectorAll(".msPanel:not(.hidden)").forEach(p => {
+        if (!p.parentElement.contains(ev.target)) p.classList.add("hidden");
+      });
+    };
+    document.addEventListener("click", document.msOutHandler);
+  }
   updateSummary();
 }
 
@@ -10883,7 +10985,10 @@ function buildCatMap(){
       .find(x => String(x.id) === String(spid));
     const ffcat = (data.ffCategories || [])
       .find(x => String(x.id) === String(ffid));
-    const tgt = data.tgtAssign[corr.name] || "";
+    // Ziel je Absender aus der Mehrfachauswahl; entspricht die Auswahl
+    // dem globalen Standard, wird sie als '' (wie Standard) gespeichert.
+    let tgt = tgtValueFromSet((data.tgtSets || {})[corr.name] || []);
+    if (tgt === bookingTarget()) tgt = "";
     if (!cat && !spcat && !ffcat && !tgt) continue;
     const rule = {category: cat ? cat.bare : "", match: [corr.name]};
     const aid = data.acctAssign[corr.name];
@@ -12650,7 +12755,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0ak' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0al' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by
