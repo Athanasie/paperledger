@@ -39,9 +39,10 @@ ezBookkeeping / SparkyBudget (expense, category per correspondent)
 - Python standard library only, no pip dependencies (Python ≥ 3.9)
 - Two sources: the Paperless-ngx webhook and a direct mail import
   (IMAP) — either or both; PDF attachments can go to Paperless-ngx
-  first (OCR + webhook) or be booked straight from the mail text
+  first (OCR + webhook) or be booked straight from the mail text;
+  mails that are ignored stay unread in the mailbox
 - Selectable booking target per instance AND per sender: ezBookkeeping,
-  SparkyBudget or both in parallel
+  SparkyBudget or Firefly III — individually or in parallel
 - Idempotent: every Paperless document and every mail is booked exactly
   once (SQLite)
 - Double safeguard: the document type is checked again on the bridge side
@@ -51,7 +52,9 @@ ezBookkeeping / SparkyBudget (expense, category per correspondent)
 - All automatically created bookings carry a tag (default: "Paperless")
   and a comment referencing the document or mail
 - Setup page with e-mail login, optional 2FA (TOTP), multiple accounts
-  with fine-grained permissions, backups, automatic updates and a reset
+  with fine-grained permissions, backups, automatic updates, a reset
+  and an optional periodic info mail (booked invoices, statistics,
+  updates, warnings from the log)
 
 ## Screenshots
 
@@ -75,35 +78,41 @@ the workflow instructions**
 ![History](docs/img/history.png)
 
 **Settings - general: language, appearance, token expiry warning and the
-reset (signal red)**
+booking behaviour (time zone, per-booking limit, dry-run, strict
+amounts, receipt attachments)**
 ![Settings: general](docs/img/settings-general.png)
 
-**Settings - reset: deletes the whole service configuration; the opt-in
-checkboxes additionally remove mail account, booking history, backups
-or the auto-update timer**
-![Settings: reset](docs/img/settings-reset.png)
+**Settings - services -> selection: pick the sources (Paperless-ngx,
+mail import) and the booking targets (ezBookkeeping, SparkyBudget,
+Firefly III) - several targets simply book in parallel; a freshly
+ticked service shows its sub page immediately**
+![Settings: services](docs/img/settings-booking.png)
 
 **Settings - account: own e-mail/password, 2FA and further accounts
 with their permissions**
 ![Settings: account](docs/img/settings-account.png)
 
-**Settings - mail account: SMTP for sending (password reset mails),
-IMAP for the invoice import, with a send/receive test**
+**Settings - mail account: SMTP for sending (password reset mails and
+the periodic info mail), IMAP for the invoice import, with a
+send/receive test - plus the info mail with frequency and content
+checkboxes**
 ![Settings: mail](docs/img/settings-mail.png)
 
-**Settings - mail import: check interval, blacklist, subject keywords
-and a dry analysis without booking**
+**Settings - services -> mail import: check interval, blacklist,
+subject keywords and a dry analysis without booking**
 ![Settings: mail import](docs/img/settings-mailimport.png)
 
-**Settings - Paperless-ngx: optional, toggleable without losing the
-stored data**
+**Settings - services -> Paperless-ngx: optional, toggleable without
+losing the stored data**
 ![Settings: Paperless-ngx](docs/img/settings-paperless.png)
 
-**Settings - booking: target (ezBookkeeping, SparkyBudget or both),
-accounts, default categories and the per-sender rules**
-![Settings: booking](docs/img/settings-booking.png)
+**Settings - services -> assignment: category, account and booking
+target per sender - recognized from Paperless-ngx correspondents and
+already processed mails**
+![Settings: assignment](docs/img/settings-booking.png)
 
-**Settings - backups: create, restore, rename and delete**
+**Settings - backups: create, restore, rename and delete - and the
+reset (signal red) that wipes the service configuration**
 ![Settings: backups](docs/img/settings-backups.png)
 
 **Settings - updates: channel, one-click update, automatic updates with
@@ -161,7 +170,7 @@ The API token is created manually; the setup page asks for it as `EBK_TOKEN`:
 ### Receipt attachments (ezBookkeeping)
 
 Paperledger can attach the invoice to every ezBookkeeping booking as a
-picture — switch it on under Settings → Booking (`EBK_ATTACHMENTS`):
+picture — switch it on under Settings → General (`EBK_ATTACHMENTS`):
 
 - What gets attached: the pages of the invoice PDF (documents and mail
   attachments, up to 3) or, for text-only mails, a rendering of the mail
@@ -246,6 +255,10 @@ Copy `.env.example` to `.env` and fill in your values:
 | `SPARKY_ACCOUNT_ID` | yes\* | SparkyBudget account (AccountID) expenses are booked to |
 | `SPARKY_ACCOUNT_NAME` | no | Display name of that account (filled automatically) |
 | `SPARKY_DEFAULT_CATEGORY` | no | SparkyBudget sub-category for unmatched senders |
+| `FIREFLY_URL` | yes\* | Base URL of the Firefly III instance |
+| `FIREFLY_TOKEN` | yes\* | Firefly III Personal Access Token (Profile -> OAuth -> Personal Access Tokens) |
+| `FIREFLY_ACCOUNT_ID` | yes\* | Firefly III asset account expenses are booked to |
+| `FIREFLY_DEFAULT_CATEGORY` | no | Firefly III category for unmatched senders |
 | `CATEGORY_MAP` | no | JSON: sender rules with category (and, if needed, account, target and Sparky category); generated by the setup page from the per-correspondent assignment (see below) |
 | `EBK_TAG_NAME` | no | Tag for automatic bookings (default: `Paperless`; created if missing) |
 | `EBK_TIMEZONE` | no | Time zone (default: `Europe/Berlin`) |
@@ -255,9 +268,14 @@ Copy `.env.example` to `.env` and fill in your values:
 | `MAILIMPORT_INTERVAL` | no | Mail check interval in seconds (default `300`, minimum 60) |
 | `MAILIMPORT_MODE` | no | `auto` (default: PDF attachment to Paperless-ngx, otherwise book from the mail text), `text` (mail text only) or `pdf` (only PDF attachments) |
 | `MAILIMPORT_SINCE_DAYS` | no | How many days back the mailbox is scanned (default `7`) |
-| `MAILIMPORT_UNSEEN_ONLY` | no | `true` (default): only unread mails are considered |
+| `MAILIMPORT_UNSEEN_ONLY` | no | `true` (default): only unread mails are considered; ignored mails stay unread and are checked again on the next run |
 | `MAILIMPORT_BLOCKED` | no | Blacklist: comma-separated senders/domains that are never booked (empty = all allowed) |
 | `MAILIMPORT_SUBJECTS` | no | Comma-separated subject keywords; empty = the default terms (Rechnung, Invoice, ...) |
+| `DIGEST_FREQ` | no | Periodic info mail to the `notify_to` address: `never` (default), `daily`, `weekly` or `monthly` |
+| `DIGEST_BOOKINGS` | no | `true`: info mail includes the invoices booked since the last mail |
+| `DIGEST_STATS` | no | `true`: info mail includes booking statistics and the error counter |
+| `DIGEST_UPDATES` | no | `true`: info mail includes version, channel, the last update and the update journal |
+| `DIGEST_LOG` | no | `true`: info mail includes warnings and errors from the log |
 | `STATE_DB` | no | Path of the SQLite idempotency database (default: `state.db`) |
 | `BRIDGE_HOST` / `BRIDGE_PORT` | no | Listen address (default: `0.0.0.0:8080`) |
 | `DRY_RUN` | no | `true`: log only, do not book (for testing) |
@@ -288,11 +306,11 @@ The keywords are matched against correspondent name and document title
 (sub-categories are included); a rule with `"target": "sparky"` books to
 SparkyBudget with its own category instead.
 
-You do not have to write this JSON yourself: on the setup page
-"Load correspondents from Paperless-ngx" lists every correspondent with
-a category dropdown — pre-filled by name similarity — and generates
-exactly this map from the selection (per-sender target and category
-included).
+You do not have to write this JSON yourself: under Settings → Services
+→ Assignment the "Detect senders" button lists every correspondent from
+all sources (Paperless-ngx and already processed mails) with a category
+dropdown — pre-filled by name similarity — and generates exactly this
+map from the selection (per-sender target and category included).
 
 ## Operation
 
@@ -570,9 +588,9 @@ expiry to manage - unlike ezBookkeeping's tokens (1-365 days).
 3. Before closing the month, review the bookings with the tag `Paperless`.
    The comment line contains the Paperless document ID and title, so every
    booking can be matched to its document.
-4. Assign categories to your recurring senders on the setup page (step 2,
-   "Load correspondents from Paperless-ngx") — the `CATEGORY_MAP` is
-   generated from the selection.
+4. Assign categories to your recurring senders under Settings → Services
+   → Assignment ("Detect senders") — the `CATEGORY_MAP` is generated
+   from the selection.
 
 ## Limits and outlook
 

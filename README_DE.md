@@ -41,9 +41,9 @@ ezBookkeeping / SparkyBudget (Ausgangsbuchung mit Tag "Paperless")
 - Zwei Quellen: der Paperless-ngx-Webhook und ein direkter Mail-Import
   (IMAP) — entweder oder beide; PDF-Anhänge können zuerst nach
   Paperless-ngx gehen (OCR + Webhook) oder direkt aus dem Mailtext
-  gebucht werden
+  gebucht werden; ignorierte Mails bleiben ungelesen im Postfach
 - Frei wählbares Buchungsziel je Instanz UND je Absender: ezBookkeeping,
-  SparkyBudget oder beide parallel
+  SparkyBudget oder Firefly III — einzeln oder parallel
 - Idempotent: jedes Paperless-Dokument und jede Mail wird nur genau
   einmal gebucht (SQLite)
 - Doppelte Absicherung: der Dokumenttyp wird serverseitig noch einmal geprüft
@@ -53,7 +53,9 @@ ezBookkeeping / SparkyBudget (Ausgangsbuchung mit Tag "Paperless")
 - Alle automatisch erzeugten Buchungen erhalten ein Tag (Standard: "Paperless")
   und einen Kommentar mit Referenz auf Dokument oder Mail
 - Einrichtungsseite mit E-Mail-Login, optionaler 2FA (TOTP), weiteren
-  Accounts mit feinen Rechten, Backups, Auto-Updates und einem Reset
+  Accounts mit feinen Rechten, Backups, Auto-Updates, einem Reset
+  und einer optionalen periodischen Info-Mail (gebuchte Rechnungen,
+  Statistiken, Updates, Warnungen aus dem Log)
 
 ## Screenshots
 
@@ -77,36 +79,42 @@ Workflow-Anleitung**
 ![Verlauf](docs/img/history.png)
 
 **Einstellungen - Allgemein: Sprache, Erscheinungsbild, Warnfrist für
-den Token und der Reset (Signalfarbe Rot)**
+den Token und das Buchungs-Verhalten (Zeitzone, Betrags-Limit,
+Dry-Run, strenge Beträge, Beleg-Anhänge)**
 ![Einstellungen: Allgemein](docs/img/settings-general.png)
 
-**Einstellungen - Reset: löscht die komplette Dienst-Konfiguration; die
-Opt-In-Häkchen entfernen zusätzlich Mail-Konto, Buchungsverlauf,
-Backups oder den Auto-Update-Timer**
-![Einstellungen: Reset](docs/img/settings-reset.png)
+**Einstellungen - Dienste -> Auswahl: Quellen (Paperless-ngx,
+Mail-Import) und Buchungsziele (ezBookkeeping, SparkyBudget,
+Firefly III) per Häkchen - mehrere Ziele buchen einfach parallel;
+ein frisch angekreuzter Dienst zeigt seine Unterseite sofort**
+![Einstellungen: Dienste](docs/img/settings-booking.png)
 
 **Einstellungen - Account: eigene E-Mail/Passwort, 2FA und weitere
 Accounts mit ihren Rechten**
 ![Einstellungen: Account](docs/img/settings-account.png)
 
-**Einstellungen - Mail-Konto: SMTP zum Senden (Passwort-Reset-Mails),
-IMAP für den Rechnungs-Import, mit Sende-/Empfangstest**
+**Einstellungen - Mail-Konto: SMTP zum Senden (Passwort-Reset-Mails
+und die periodische Info-Mail), IMAP für den Rechnungs-Import, mit
+Sende-/Empfangstest - dazu die Info-Mail mit Häufigkeit und
+Inhalt-Häkchen**
 ![Einstellungen: Mail](docs/img/settings-mail.png)
 
-**Einstellungen - Mail-Import: Prüfintervall, Blacklist,
+**Einstellungen - Dienste -> Mail-Import: Prüfintervall, Blacklist,
 Betreff-Keywords und eine Analyse ohne Buchung**
 ![Einstellungen: Mail-Import](docs/img/settings-mailimport.png)
 
-**Einstellungen - Paperless-ngx: optional, ohne Verlust der
+**Einstellungen - Dienste -> Paperless-ngx: optional, ohne Verlust der
 gespeicherten Daten ein-/ausschaltbar**
 ![Einstellungen: Paperless-ngx](docs/img/settings-paperless.png)
 
-**Einstellungen - Buchhaltung: Ziel (ezBookkeeping, SparkyBudget oder
-beide), Konten, Standardkategorien und die Regeln je Absender**
-![Einstellungen: Buchhaltung](docs/img/settings-booking.png)
+**Einstellungen - Dienste -> Zuordnung: Kategorie, Konto und
+Buchungsziel je Absender - erkannt aus Paperless-ngx-Korrespondenten
+und bereits verarbeiteten Mails**
+![Einstellungen: Zuordnung](docs/img/settings-booking.png)
 
 **Einstellungen - Backups: anlegen, wiederherstellen, umbenennen und
-löschen**
+löschen - und der Reset (Signalfarbe Rot), der die
+Dienst-Konfiguration löscht**
 ![Einstellungen: Backups](docs/img/settings-backups.png)
 
 **Einstellungen - Updates: Kanal, Update-Knopf, Auto-Updates mit
@@ -170,7 +178,7 @@ als `EBK_TOKEN` ab:
 ### Buchungsbelege (ezBookkeeping)
 
 Paperledger kann jede ezBookkeeping-Buchung mit dem Beleg als Bild
-versehen — einschalten unter Einstellungen → Buchhaltung
+versehen — einschalten unter Einstellungen → Allgemein
 (`EBK_ATTACHMENTS`):
 
 - Was angehängt wird: die Seiten der Rechnungs-PDF (Dokumente und
@@ -263,6 +271,10 @@ Kopieren Sie `.env.example` zu `.env` und tragen Sie Ihre Werte ein:
 | `SPARKY_ACCOUNT_ID` | ja\* | SparkyBudget-Konto (AccountID), auf das gebucht wird |
 | `SPARKY_ACCOUNT_NAME` | nein | Anzeigename des Kontos (wird automatisch gefüllt) |
 | `SPARKY_DEFAULT_CATEGORY` | nein | SparkyBudget-Unterkategorie für nicht zugeordnete Absender |
+| `FIREFLY_URL` | ja\* | Basis-URL der Firefly-III-Instanz |
+| `FIREFLY_TOKEN` | ja\* | Firefly-III-Personal-Access-Token (Profile → OAuth → Personal Access Tokens) |
+| `FIREFLY_ACCOUNT_ID` | ja\* | Firefly-III-Konto (Asset), auf das gebucht wird |
+| `FIREFLY_DEFAULT_CATEGORY` | nein | Firefly-III-Kategorie für nicht zugeordnete Absender |
 | `CATEGORY_MAP` | nein | JSON: Absender-Regeln mit Kategorie (und bei Bedarf Konto, Ziel und Sparky-Kategorie); wird von der Einrichtungsseite aus der Absender-Zuordnung erzeugt (siehe unten) |
 | `EBK_TAG_NAME` | nein | Tag für Auto-Buchungen (Standard: `Paperless`; wird bei Bedarf angelegt) |
 | `EBK_TIMEZONE` | nein | Zeitzone (Standard: `Europe/Berlin`) |
@@ -272,9 +284,14 @@ Kopieren Sie `.env.example` zu `.env` und tragen Sie Ihre Werte ein:
 | `MAILIMPORT_INTERVAL` | nein | Prüfintervall in Sekunden (Standard `300`, mindestens 60) |
 | `MAILIMPORT_MODE` | nein | `auto` (Standard: PDF-Anhang nach Paperless-ngx, sonst aus dem Mailtext buchen), `text` (nur Mailtext) oder `pdf` (nur PDF-Anhänge) |
 | `MAILIMPORT_SINCE_DAYS` | nein | Wie viele Tage zurück das Postfach gescannt wird (Standard `7`) |
-| `MAILIMPORT_UNSEEN_ONLY` | nein | `true` (Standard): nur ungelesene Mails berücksichtigen |
+| `MAILIMPORT_UNSEEN_ONLY` | nein | `true` (Standard): nur ungelesene Mails berücksichtigen; ignorierte Mails bleiben ungelesen und werden beim nächsten Prüflauf wieder angesehen |
 | `MAILIMPORT_BLOCKED` | nein | Blacklist: Komma-getrennte Absender/Domains, die nie gebucht werden (leer = alle erlaubt) |
 | `MAILIMPORT_SUBJECTS` | nein | Komma-getrennte Betreff-Keywords; leer = Standardbegriffe (Rechnung, Invoice, ...) |
+| `DIGEST_FREQ` | nein | Periodische Info-Mail an die `notify_to`-Adresse: `never` (Standard), `daily`, `weekly` oder `monthly` |
+| `DIGEST_BOOKINGS` | nein | `true`: Info-Mail enthält die seit der letzten Mail gebuchten Rechnungen |
+| `DIGEST_STATS` | nein | `true`: Info-Mail enthält Buchungs-Statistiken und den Fehler-Zähler |
+| `DIGEST_UPDATES` | nein | `true`: Info-Mail enthält Version, Kanal, das letzte Update und das Update-Journal |
+| `DIGEST_LOG` | nein | `true`: Info-Mail enthält Warnungen und Fehler aus dem Log |
 | `STATE_DB` | nein | Pfad der SQLite-Idempotenz-Datenbank (Standard: `state.db`) |
 | `BRIDGE_HOST` / `BRIDGE_PORT` | nein | Listen-Adresse (Standard: `0.0.0.0:8080`) |
 | `DRY_RUN` | nein | `true`: nur loggen, nicht buchen (zum Testen) |
@@ -577,8 +594,9 @@ Versuch nur die fehlenden nach - Wiederholungen erzeugen also nie
 Doppelungen.
 
 **Kann ich einen bestimmten Absender in ein anderes Ziel buchen?**
-Einstellungen → Buchhaltung: Absender laden (aus Paperless-ngx oder
-dem Postfach) und die Spalte **Ziel** der Absender-Tabelle nutzen.
+Einstellungen → Dienste → Zuordnung: Absender erkennen (Button
+„Absender erkennen“, aus Paperless-ngx oder dem Postfach) und die
+Spalte **Ziel** der Absender-Tabelle nutzen.
 „Wie Standard" folgt dem globalen Buchungsziel; die anderen Optionen
 (ezBookkeeping, SparkyBudget, beide) überschreiben es genau für diesen
 Absender. Die Auswahl wird in der Absender-Regel gespeichert.
