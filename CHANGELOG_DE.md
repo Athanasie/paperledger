@@ -387,6 +387,20 @@ und dieses Projekt folgt
   die gewaehlte Option zu erhalten - "Konto fuer Ausgaben" und
   "Standard-Kategorie" erschienen danach leer. fillSelect bewahrt
   die vorherige Auswahl, solange die Option noch existiert.
+- **Firefly-III-Buchungs-Crash (der echte "NetworkError")**: Aktuelle
+  Firefly-III-Versionen (v6.x) antworten auf POST /api/v1/transactions
+  mit der angelegten Transaktion als OBJEKT im Feld "data" - der Parser
+  erwartete eine Liste, stuerzte mit KeyError: 0 ab und riss den
+  Request-Handler mit (Browser: "NetworkError when attempting to fetch
+  resource"); dieselbe Auswertung stand in der Bruecke und machte JEDE
+  echte Firefly-Buchung unbrauchbar. Beide Parser akzeptieren jetzt
+  beide Formate - live gegen eine Firefly-III-v6.7.20-Testinstanz
+  verifiziert (Testbuchung angelegt und geloescht).
+- **Sicherheitsnetz im Einrichtungsserver**: Unbehandelte Exceptions
+  in einem POST-Endpoint töteten den Handler-Thread und schlossen die
+  Verbindung still - der Browser sah nur "NetworkError", die Ursache
+  war unsichtbar. Jeder POST-Endpoint liefert jetzt stattdessen einen
+  JSON-Fehler mit Traceback (und loggt ihn).
 
 ## [0.1.0] - 2026-12-20
 

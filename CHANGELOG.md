@@ -366,6 +366,19 @@ and this project adheres to
   preserving the chosen value - "Account for expenses" and
   "Default category" appeared empty afterwards. fillSelect keeps the
   previous selection now if the option still exists.
+- **Firefly III booking crash (the real "NetworkError")**: current
+  Firefly III versions (v6.x) answer POST /api/v1/transactions with
+  the created transaction as an OBJECT in "data" - the parser expected
+  a list, crashed with KeyError: 0 and killed the request handler
+  (browser: "NetworkError when attempting to fetch resource"), and the
+  same parsing sat in the bridge, breaking EVERY real Firefly booking.
+  Both parsers accept either shape now, verified live against a
+  Firefly III v6.7.20 test instance (test booking created + deleted).
+- **Setup server safety net**: unhandled exceptions in a POST endpoint
+  killed the handler thread and closed the connection silently - the
+  browser saw only "NetworkError" and the cause was invisible. Every
+  POST endpoint now returns a JSON error with the traceback instead
+  (and logs it), making such failures diagnosable from the UI.
 
 ## [0.1.0] - 2026-12-20
 
