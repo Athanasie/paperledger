@@ -3216,8 +3216,15 @@ def do_test_firefly(result, keep):
         tx["category_name"] = cat
     st, body = call_api("POST", url + "/api/v1/transactions", auth,
                         {"transactions": [tx]})
-    data = (body.get("data") or []) if isinstance(body, dict) else []
-    first = data[0] if data and isinstance(data[0], dict) else {}
+    # Firefly III antwortet je nach Version mit 'data' als Objekt
+    # (die angelegte Transaktion) ODER als Liste - beide akzeptieren.
+    data = body.get("data") if isinstance(body, dict) else None
+    if isinstance(data, dict):
+        first = data
+    elif isinstance(data, list) and data and isinstance(data[0], dict):
+        first = data[0]
+    else:
+        first = {}
     txid = first.get("id")
     if st != 200 or not txid:
         detail = ""

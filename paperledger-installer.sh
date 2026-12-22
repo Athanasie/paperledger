@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0ai"
+VERSION="0.1.0aj"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -2059,8 +2059,16 @@ class FireflyIII:
         if category_name:
             tx["category_name"] = category_name
         result = self._post("transactions", {"transactions": [tx]})
-        data = result.get("data") or [{}]
-        first = data[0] if isinstance(data[0], dict) else {}
+        # Firefly III antwortet auf POST /transactions je nach Version
+        # mit 'data' als Objekt (die angelegte Transaktion) ODER als
+        # Liste - beide Formate akzeptieren.
+        data = result.get("data")
+        if isinstance(data, dict):
+            first = data
+        elif isinstance(data, list) and data and isinstance(data[0], dict):
+            first = data[0]
+        else:
+            first = {}
         tx_id = first.get("id")
         return str(tx_id) if tx_id else ""
 
@@ -7449,8 +7457,15 @@ def do_test_firefly(result, keep):
         tx["category_name"] = cat
     st, body = call_api("POST", url + "/api/v1/transactions", auth,
                         {"transactions": [tx]})
-    data = (body.get("data") or []) if isinstance(body, dict) else []
-    first = data[0] if data and isinstance(data[0], dict) else {}
+    # Firefly III antwortet je nach Version mit 'data' als Objekt
+    # (die angelegte Transaktion) ODER als Liste - beide akzeptieren.
+    data = body.get("data") if isinstance(body, dict) else None
+    if isinstance(data, dict):
+        first = data
+    elif isinstance(data, list) and data and isinstance(data[0], dict):
+        first = data[0]
+    else:
+        first = {}
     txid = first.get("id")
     if st != 200 or not txid:
         detail = ""
@@ -12635,7 +12650,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0ai' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0aj' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by
