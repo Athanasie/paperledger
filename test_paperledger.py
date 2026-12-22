@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BRIDGE_PORT = 18080
@@ -212,6 +213,7 @@ def main():
         _keys = ("BOOKING_TARGET", "EBK_DEFAULT_CATEGORY", "CATEGORY_MAP",
                  "PAPERLESS_ENABLED", "EBK_URL", "EBK_TOKEN", "EBK_ACCOUNT_ID",
                  "FIREFLY_URL", "FIREFLY_TOKEN", "FIREFLY_ACCOUNT_ID",
+                 "SPARKY_URL", "SPARKY_USER", "SPARKY_PASS", "SPARKY_ACCOUNT_ID",
                  "WEBHOOK_TOKEN")
         _saved = {k: os.environ.get(k) for k in _keys}
         try:
@@ -245,6 +247,39 @@ def main():
                 check("Config: ebk mit Absender-Regel startet", True)
             except pl_mod.ConfigError as e:
                 check("Config: ebk mit Absender-Regel startet", False, str(e))
+            # Parallele Kombinationen ohne ezBookkeeping: sparky_firefly
+            # verlangt Sparky- UND Firefly-Zugangsdaten, aber keine
+            # EBK-Kategorie.
+            os.environ.pop("CATEGORY_MAP", None)
+            os.environ.pop("EBK_DEFAULT_CATEGORY", None)
+            os.environ.pop("EBK_URL", None)
+            os.environ.pop("EBK_TOKEN", None)
+            os.environ.pop("EBK_ACCOUNT_ID", None)
+            os.environ["SPARKY_URL"] = "http://127.0.0.1:9"
+            os.environ["SPARKY_USER"] = "u"
+            os.environ["SPARKY_PASS"] = "p"
+            os.environ["SPARKY_ACCOUNT_ID"] = "1"
+            os.environ["BOOKING_TARGET"] = "sparky_firefly"
+            try:
+                pl_mod.Config()
+                check("Config: sparky_firefly ohne EBK startet", True)
+            except pl_mod.ConfigError as e:
+                check("Config: sparky_firefly ohne EBK startet", False, str(e))
+            check("Ziele: sparky_firefly",
+                  pl_mod.booking_targets(
+                      types.SimpleNamespace(booking_target="sparky_firefly"),
+                      {}) == ["sparky", "firefly"])
+            check("Ziele: ebk_firefly",
+                  pl_mod.booking_targets(
+                      types.SimpleNamespace(booking_target="ebk_firefly"),
+                      {}) == ["ebk", "firefly"])
+            os.environ["BOOKING_TARGET"] = "ungueltig"
+            try:
+                pl_mod.Config()
+                check("Config: ungueltiges Ziel abgewiesen", False, "kein Fehler")
+            except pl_mod.ConfigError as e:
+                check("Config: ungueltiges Ziel abgewiesen",
+                      "sparky_firefly" in str(e), str(e))
         finally:
             for _k, _v in _saved.items():
                 if _v is None:

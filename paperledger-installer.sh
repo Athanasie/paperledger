@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0ag"
+VERSION="0.1.0ah"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -1112,14 +1112,15 @@ class Config:
             self.paperless_token = os.environ.get("PAPERLESS_TOKEN", "").strip()
         self.booking_target = (os.environ.get("BOOKING_TARGET")
                                or "ebk").strip().lower()
-        if self.booking_target not in ("ebk", "sparky", "firefly", "both", "all"):
+        if self.booking_target not in ("ebk", "sparky", "firefly", "both",
+                                      "all", "ebk_firefly", "sparky_firefly"):
             raise ConfigError(
-                "BOOKING_TARGET muss 'ebk', 'sparky', 'firefly', 'both' "
-                "oder 'all' sein.")
+                "BOOKING_TARGET muss 'ebk', 'sparky', 'firefly', 'both', "
+                "'all', 'ebk_firefly' oder 'sparky_firefly' sein.")
         # ezBookkeeping-Zugangsdaten sind nur Pflicht, wenn auch dorthin
         # gebucht wird - im Sparky-Modus bleiben vorhandene Werte erhalten
         # (Umschalten ohne Datenverlust).
-        if self.booking_target in ("ebk", "both", "all"):
+        if self.booking_target in ("ebk", "both", "all", "ebk_firefly"):
             self.ebk_url = self._req("EBK_URL").rstrip("/")
             self.ebk_token = self._req("EBK_TOKEN")
             self.ebk_account_id = self._req("EBK_ACCOUNT_ID")
@@ -1135,7 +1136,7 @@ class Config:
             "SPARKY_ACCOUNT_ID", "").strip()
         self.sparky_account_name = os.environ.get(
             "SPARKY_ACCOUNT_NAME", "").strip()
-        if self.booking_target in ("sparky", "both", "all"):
+        if self.booking_target in ("sparky", "both", "all", "sparky_firefly"):
             for name, value in (("SPARKY_URL", self.sparky_url),
                                 ("SPARKY_USER", self.sparky_user),
                                 ("SPARKY_PASS", self.sparky_pass),
@@ -1153,7 +1154,8 @@ class Config:
             "FIREFLY_ACCOUNT_ID", "").strip()
         self.firefly_account_name = os.environ.get(
             "FIREFLY_ACCOUNT_NAME", "").strip()
-        if self.booking_target in ("firefly", "all"):
+        if self.booking_target in ("firefly", "all", "ebk_firefly",
+                                   "sparky_firefly"):
             for name, value in (("FIREFLY_URL", self.firefly_url),
                                 ("FIREFLY_TOKEN", self.firefly_token),
                                 ("FIREFLY_ACCOUNT_ID", self.firefly_account_id)):
@@ -1194,7 +1196,7 @@ class Config:
         # laesst sie weg, Sparky protokolliert nur). Ohne EBK im Ziel
         # darf eine fehlende Kategorie den Start nicht mehr blockieren.
         if not self.default_category and not self.category_map \
-                and self.booking_target in ("ebk", "both", "all"):
+                and self.booking_target in ("ebk", "both", "all", "ebk_firefly"):
             raise ConfigError(
                 "Weder EBK_DEFAULT_CATEGORY noch CATEGORY_MAP konfiguriert "
                 "(Buchungsziel %s)." % self.booking_target)
@@ -1290,6 +1292,10 @@ def booking_targets(cfg, rule: dict) -> list:
         return ["ebk", "sparky"]
     if t == "all":
         return ["ebk", "sparky", "firefly"]
+    if t == "ebk_firefly":
+        return ["ebk", "firefly"]
+    if t == "sparky_firefly":
+        return ["sparky", "firefly"]
     if t == "sparky":
         return ["sparky"]
     if t == "firefly":
@@ -5181,14 +5187,18 @@ def call_api(method, url, headers=None, payload=None, timeout=15, relaxed=False)
     data = json.dumps(payload).encode() if payload is not None else None
     if data:
         h["Content-Type"] = "application/json"
-    r = urllib.request.Request(url, data=data, method=method, headers=h)
-    ctx = None
-    if urllib.parse.urlparse(url).scheme == "https":
-        if relaxed:
-            ctx = ssl._create_unverified_context()
-        else:
-            ctx = get_ctx()
     try:
+        # Der Request-Aufbau liegt MIT im try: eine ungueltige URL
+        # (z. B. leerer EBK_URL) wirft hier ValueError und darf den
+        # Handler nicht abstuerzen lassen (Verbindung ohne Antwort,
+        # im Browser 'NetworkError').
+        r = urllib.request.Request(url, data=data, method=method, headers=h)
+        ctx = None
+        if urllib.parse.urlparse(url).scheme == "https":
+            if relaxed:
+                ctx = ssl._create_unverified_context()
+            else:
+                ctx = get_ctx()
         with urllib.request.urlopen(r, timeout=timeout, context=ctx) as resp:
             body = resp.read().decode("utf-8", "replace") or "{}"
             try:
@@ -7180,22 +7190,23 @@ def do_save(cfg):
     # geschrieben.
     target = str(cfg.get("booking_target")
                  or env_read("BOOKING_TARGET") or "ebk").strip().lower()
-    if target not in ("ebk", "sparky", "firefly", "both", "all"):
+    if target not in ("ebk", "sparky", "firefly", "both", "all",
+                      "ebk_firefly", "sparky_firefly"):
         return {"ok": False,
                 "error": "booking_target must be 'ebk', 'sparky', 'firefly',"
-                         " 'both' or 'all'"}
+                         " 'both', 'all', 'ebk_firefly' or 'sparky_firefly'"}
     cfg["booking_target"] = target
     # Konten je Ziel: 'account_id' = ezBookkeeping, 'sparky_account_id' =
     # SparkyBudget. Der Fallback oben hat beide aus der .env uebernommen,
     # wenn die Seite sie nicht schickt - Umschalten ohne Datenverlust.
     cfg["ebk_account_id"] = cfg.get("account_id", "") or ""
     required = ["webhook_token"]
-    if target in ("ebk", "both", "all"):
+    if target in ("ebk", "both", "all", "ebk_firefly"):
         required = ["ebk_url", "ebk_token", "ebk_account_id"] + required
-    if target in ("sparky", "both", "all"):
+    if target in ("sparky", "both", "all", "sparky_firefly"):
         required = (["sparky_url", "sparky_user", "sparky_pass",
                      "sparky_account_id"] + required)
-    if target in ("firefly", "all"):
+    if target in ("firefly", "all", "ebk_firefly", "sparky_firefly"):
         required = ["firefly_url", "firefly_token",
                     "firefly_account_id"] + required
     if use_pp:
@@ -7229,18 +7240,20 @@ def do_save(cfg):
         return {"ok": False, "error": "max_booking_eur must be a number (0 = off)"}
     if use_pp and cfg["paperless_url"] and not cfg["paperless_url"].startswith("http"):
         cfg["paperless_url"] = "http://" + cfg["paperless_url"]
-    if target in ("ebk", "both", "all") and cfg["ebk_url"] and \
+    if target in ("ebk", "both", "all", "ebk_firefly") and cfg["ebk_url"] and \
             not cfg["ebk_url"].startswith("http"):
         cfg["ebk_url"] = "https://" + cfg["ebk_url"]
     if use_pp:
         cfg["paperless_url"] = cfg["paperless_url"].rstrip("/")
-    if target in ("ebk", "both", "all"):
+    if target in ("ebk", "both", "all", "ebk_firefly"):
         cfg["ebk_url"] = cfg["ebk_url"].rstrip("/")
-    if target in ("sparky", "both", "all") and cfg["sparky_url"]:
+    if target in ("sparky", "both", "all", "sparky_firefly") \
+            and cfg["sparky_url"]:
         if not cfg["sparky_url"].startswith("http"):
             cfg["sparky_url"] = "http://" + cfg["sparky_url"]
         cfg["sparky_url"] = cfg["sparky_url"].rstrip("/")
-    if target in ("firefly", "all") and cfg["firefly_url"]:
+    if target in ("firefly", "all", "ebk_firefly", "sparky_firefly") \
+            and cfg["firefly_url"]:
         if not cfg["firefly_url"].startswith("http"):
             cfg["firefly_url"] = "http://" + cfg["firefly_url"]
         cfg["firefly_url"] = cfg["firefly_url"].rstrip("/")
@@ -7254,17 +7267,19 @@ def do_save(cfg):
         if more:
             notes.extend(more)
         cfg["paperless_url"] = fixed_url
-    if target in ("ebk", "both", "all"):
+    if target in ("ebk", "both", "all", "ebk_firefly"):
         fixed_url, more = resolve_tls(cfg["ebk_url"])
         if more:
             notes.extend(more)
         cfg["ebk_url"] = fixed_url
-    if target in ("sparky", "both", "all") and cfg["sparky_url"]:
+    if target in ("sparky", "both", "all", "sparky_firefly") \
+            and cfg["sparky_url"]:
         fixed_url, more = resolve_tls(cfg["sparky_url"])
         if more:
             notes.extend(more)
         cfg["sparky_url"] = fixed_url
-    if target in ("firefly", "all") and cfg["firefly_url"]:
+    if target in ("firefly", "all", "ebk_firefly", "sparky_firefly") \
+            and cfg["firefly_url"]:
         fixed_url, more = resolve_tls(cfg["firefly_url"])
         if more:
             notes.extend(more)
@@ -7384,6 +7399,16 @@ def do_test(keep):
         if not result.get("error"):
             result = do_test_sparky(result, keep)
         return result
+    if target == "ebk_firefly":
+        result = do_test_ebk(result, keep)
+        if not result.get("error"):
+            result = do_test_firefly(result, keep)
+        return result
+    if target == "sparky_firefly":
+        result = do_test_sparky(result, keep)
+        if not result.get("error"):
+            result = do_test_firefly(result, keep)
+        return result
     if target == "all":
         # Parallele Ziele: alle drei testen; beim ersten Fehler stoppen
         # (die Meldung nennt das betroffene Ziel).
@@ -7448,6 +7473,11 @@ def do_test_ebk(result, keep):
     acc = env_read("EBK_ACCOUNT_ID")
     def_cat = env_read("EBK_DEFAULT_CATEGORY")
     tz = env_read("EBK_TIMEZONE") or "Europe/Berlin"
+    if not ebk_url:
+        # Klarer Fehler statt Absturz: ohne EBK_URL wuerde der
+        # Kategorien-Abruf eine ungueltige URL bauen.
+        result["error"] = "ezBookkeeping is not configured (EBK_URL)"
+        return result
     auth = {"Authorization": "Bearer " + ebk_tok, "X-Timezone-Name": tz}
     cat_id = None
     st, body = call_api("GET", ebk_url + "/api/v1/transaction/categories/list.json", auth)
@@ -8204,6 +8234,7 @@ de: {
   err_paperless_http: "Paperless konnte nicht gelesen werden (HTTP {s})",
   err_firefly_nocfg: "Firefly III ist nicht konfiguriert (FIREFLY_URL/FIREFLY_TOKEN)",
   err_firefly_noacc: "Kein Ausgaben-Konto konfiguriert (FIREFLY_ACCOUNT_ID)",
+  err_ebk_nocfg: "ezBookkeeping ist nicht konfiguriert (EBK_URL)",
   sp_acc_lbl: "Konto f\u00fcr Ausgaben (SPARKY_ACCOUNT_ID)",
   sp_defcat_lbl: "Standard-Unterkategorie (SparkyBudget)",
   sparky: "SparkyBudget",
@@ -8611,6 +8642,7 @@ en: {
   err_paperless_http: "Paperless read failed (HTTP {s})",
   err_firefly_nocfg: "Firefly III is not configured (FIREFLY_URL/FIREFLY_TOKEN)",
   err_firefly_noacc: "No expense account configured (FIREFLY_ACCOUNT_ID)",
+  err_ebk_nocfg: "ezBookkeeping is not configured (EBK_URL)",
   sp_acc_lbl: "Account for expenses (SPARKY_ACCOUNT_ID)",
   sp_defcat_lbl: "Default sub-category (SparkyBudget)",
   sparky: "SparkyBudget",
@@ -8920,7 +8952,8 @@ function locErr(s){
     "SparkyBudget is not configured (SPARKY_URL)": t("err_sparky_nocfg"),
     "No booking account configured (SPARKY_ACCOUNT_ID)": t("err_sparky_noacc"),
     "Firefly III is not configured (FIREFLY_URL/FIREFLY_TOKEN)": t("err_firefly_nocfg"),
-    "No expense account configured (FIREFLY_ACCOUNT_ID)": t("err_firefly_noacc")
+    "No expense account configured (FIREFLY_ACCOUNT_ID)": t("err_firefly_noacc"),
+    "ezBookkeeping is not configured (EBK_URL)": t("err_ebk_nocfg")
   };
   if (exact[s]) return exact[s];
   let r = s;
@@ -10008,6 +10041,8 @@ function bookingTarget(){
     const ff = on("tgtFireflyChk") || on("wTgtFireflyChk");
     if (ebk && sp && ff) return "all";
     if (ebk && sp) return "both";
+    if (ebk && ff) return "ebk_firefly";
+    if (sp && ff) return "sparky_firefly";
     if (ff && !ebk && !sp) return "firefly";
     if (sp && !ebk) return "sparky";
     if (ebk) return "ebk";
@@ -10017,9 +10052,9 @@ function bookingTarget(){
   return (((data.state || {}).config || {}).booking_target) || "ebk";
 }
 
-function activeEbk(){ return ["ebk", "both", "all"].includes(bookingTarget()); }
-function activeSparky(){ return ["sparky", "both", "all"].includes(bookingTarget()); }
-function activeFirefly(){ return ["firefly", "all"].includes(bookingTarget()); }
+function activeEbk(){ return ["ebk", "both", "all", "ebk_firefly"].includes(bookingTarget()); }
+function activeSparky(){ return ["sparky", "both", "all", "sparky_firefly"].includes(bookingTarget()); }
+function activeFirefly(){ return ["firefly", "all", "ebk_firefly", "sparky_firefly"].includes(bookingTarget()); }
 
 function sparkySectionHtml(){
   return '<h3>' + t("sparky") + '</h3>' +
@@ -10427,8 +10462,14 @@ function renderExpiry(){
 function fillSelect(id, items, noneLabel){
   const s = document.getElementById(id);
   if (!s) return;
+  // Aktuelle Auswahl bewahren: Der Verbindungstest fuellt die Liste
+  // neu (ggf. identisch) - eine vorher gewaehlte Option bleibt
+  // ausgewaehlt, solange sie noch existiert.
+  const prev = s.value;
   s.innerHTML = (noneLabel ? "<option value=''>" + noneLabel + "</option>" : "") +
     items.map(i => "<option value='" + esc(i.id) + "'>" + esc(i.name) + "</option>").join("");
+  if (prev && [...s.options].some(o => String(o.value) === String(prev)))
+    s.value = prev;
 }
 
 async function scanNet(outId, ppField, ebkField){
@@ -10943,6 +10984,8 @@ function updateSummary(){
     tgt === "firefly" ? "Firefly III:   " + (c.firefly_url || "") :
     tgt === "both" ? "ezBookkeeping: " + (c.ebk_url || "") + " + SparkyBudget: " + (c.sparky_url || "") :
     tgt === "all" ? "ezBookkeeping: " + (c.ebk_url || "") + " + SparkyBudget: " + (c.sparky_url || "") + " + Firefly III: " + (c.firefly_url || "") :
+    tgt === "ebk_firefly" ? "ezBookkeeping: " + (c.ebk_url || "") + " + Firefly III: " + (c.firefly_url || "") :
+    tgt === "sparky_firefly" ? "SparkyBudget: " + (c.sparky_url || "") + " + Firefly III: " + (c.firefly_url || "") :
     tgt === "ebk" ? "ezBookkeeping: " + (c.ebk_url || "") :
     "(" + t("sel_tgt_none") + ")";
   sumEl.textContent =
@@ -12571,7 +12614,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0ag' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0ah' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

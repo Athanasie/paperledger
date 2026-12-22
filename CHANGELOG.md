@@ -347,6 +347,25 @@ and this project adheres to
   - the label was set via textContent, which does not decode HTML
   entities. The label (and the wizard step title plus the related
   hint) now use a plain "&".
+- **Crash in the connection test (browser: "NetworkError")**: an
+  unconfigured ezBookkeeping crashed the test handler - the HTTP
+  request object was built OUTSIDE the try block of the API helper,
+  so an empty EBK_URL raised an unhandled ValueError, the handler
+  thread died and the browser saw a broken connection. The request
+  construction is inside the try now and the test reports
+  "ezBookkeeping is not configured (EBK_URL)" instead.
+- **Parallel targets without ezBookkeeping**: the checkbox
+  combinations SparkyBudget + Firefly III and ezBookkeeping + Firefly
+  III had no BOOKING_TARGET value - the UI silently saved "sparky"
+  or "ebk", dropping all Firefly bookings. New values: ebk_firefly
+  and sparky_firefly (bridge validation, per-sender target resolution,
+  connection test routing, save validation and UI mapping all
+  understand them).
+- **Dropdowns no longer lose their selection**: re-running a
+  connection test refilled the account/category dropdowns without
+  preserving the chosen value - "Account for expenses" and
+  "Default category" appeared empty afterwards. fillSelect keeps the
+  previous selection now if the option still exists.
 
 ## [0.1.0] - 2026-12-20
 

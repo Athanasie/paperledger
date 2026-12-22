@@ -101,14 +101,15 @@ class Config:
             self.paperless_token = os.environ.get("PAPERLESS_TOKEN", "").strip()
         self.booking_target = (os.environ.get("BOOKING_TARGET")
                                or "ebk").strip().lower()
-        if self.booking_target not in ("ebk", "sparky", "firefly", "both", "all"):
+        if self.booking_target not in ("ebk", "sparky", "firefly", "both",
+                                      "all", "ebk_firefly", "sparky_firefly"):
             raise ConfigError(
-                "BOOKING_TARGET muss 'ebk', 'sparky', 'firefly', 'both' "
-                "oder 'all' sein.")
+                "BOOKING_TARGET muss 'ebk', 'sparky', 'firefly', 'both', "
+                "'all', 'ebk_firefly' oder 'sparky_firefly' sein.")
         # ezBookkeeping-Zugangsdaten sind nur Pflicht, wenn auch dorthin
         # gebucht wird - im Sparky-Modus bleiben vorhandene Werte erhalten
         # (Umschalten ohne Datenverlust).
-        if self.booking_target in ("ebk", "both", "all"):
+        if self.booking_target in ("ebk", "both", "all", "ebk_firefly"):
             self.ebk_url = self._req("EBK_URL").rstrip("/")
             self.ebk_token = self._req("EBK_TOKEN")
             self.ebk_account_id = self._req("EBK_ACCOUNT_ID")
@@ -124,7 +125,7 @@ class Config:
             "SPARKY_ACCOUNT_ID", "").strip()
         self.sparky_account_name = os.environ.get(
             "SPARKY_ACCOUNT_NAME", "").strip()
-        if self.booking_target in ("sparky", "both", "all"):
+        if self.booking_target in ("sparky", "both", "all", "sparky_firefly"):
             for name, value in (("SPARKY_URL", self.sparky_url),
                                 ("SPARKY_USER", self.sparky_user),
                                 ("SPARKY_PASS", self.sparky_pass),
@@ -142,7 +143,8 @@ class Config:
             "FIREFLY_ACCOUNT_ID", "").strip()
         self.firefly_account_name = os.environ.get(
             "FIREFLY_ACCOUNT_NAME", "").strip()
-        if self.booking_target in ("firefly", "all"):
+        if self.booking_target in ("firefly", "all", "ebk_firefly",
+                                   "sparky_firefly"):
             for name, value in (("FIREFLY_URL", self.firefly_url),
                                 ("FIREFLY_TOKEN", self.firefly_token),
                                 ("FIREFLY_ACCOUNT_ID", self.firefly_account_id)):
@@ -183,7 +185,7 @@ class Config:
         # laesst sie weg, Sparky protokolliert nur). Ohne EBK im Ziel
         # darf eine fehlende Kategorie den Start nicht mehr blockieren.
         if not self.default_category and not self.category_map \
-                and self.booking_target in ("ebk", "both", "all"):
+                and self.booking_target in ("ebk", "both", "all", "ebk_firefly"):
             raise ConfigError(
                 "Weder EBK_DEFAULT_CATEGORY noch CATEGORY_MAP konfiguriert "
                 "(Buchungsziel %s)." % self.booking_target)
@@ -279,6 +281,10 @@ def booking_targets(cfg, rule: dict) -> list:
         return ["ebk", "sparky"]
     if t == "all":
         return ["ebk", "sparky", "firefly"]
+    if t == "ebk_firefly":
+        return ["ebk", "firefly"]
+    if t == "sparky_firefly":
+        return ["sparky", "firefly"]
     if t == "sparky":
         return ["sparky"]
     if t == "firefly":

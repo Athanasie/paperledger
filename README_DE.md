@@ -258,7 +258,7 @@ Kopieren Sie `.env.example` zu `.env` und tragen Sie Ihre Werte ein:
 | Variable | Pflicht | Bedeutung |
 | --- | --- | --- |
 | `WEBHOOK_TOKEN` | ja | Geheimnis für den Webhook (Header `X-Webhook-Token`) |
-| `BOOKING_TARGET` | nein | `ebk` (Standard), `sparky`, `firefly`, `both` (EBK + Sparky) oder `all` (alle drei): wohin gebucht wird — auch je Absender wählbar |
+| `BOOKING_TARGET` | nein | `ebk` (Standard), `sparky`, `firefly`, `both` (EBK + Sparky), `ebk_firefly` (EBK + Firefly), `sparky_firefly` (Sparky + Firefly) oder `all` (alle drei): wohin gebucht wird — auch je Absender wählbar |
 | `PAPERLESS_ENABLED` | nein | `false`: reiner Mail-Import ohne Paperless-ngx (der Webhook bleibt inaktiv) |
 | `PAPERLESS_URL` | ja\*\* | Basis-URL der Paperless-ngx-Instanz |
 | `PAPERLESS_TOKEN` | ja\*\* | Paperless-API-Token |
