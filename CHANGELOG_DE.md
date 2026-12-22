@@ -431,6 +431,13 @@ und dieses Projekt folgt
   Mehrfachauswahl je Absender. Alte Kombinations-Werte migrieren
   automatisch: in den aktiven Satz zerlegt, Hauptziel ist der erste
   Eintrag (ebk vor sparky vor firefly).
+- **Filter in der Zuordnung**: Ueber der Absender-Tabelle sitzen zwei
+  Filter - ein Textfeld fuer Absender (Gross-/Kleinschreibung egal)
+  und ein Mehrfachauswahl-Dropdown ueber die aktiven Ziele (OR-Logik:
+  ein Absender erscheint, wenn IRGENDEIN gewaehltes Ziel Teil seiner
+  effektiven Auswahl ist). Filter blenden nur Zeilen ein/aus -
+  ungespeicherte Zuordnungen bleiben unberuehrt; beide Filter
+  kombinieren sich mit UND.
 
 ## [0.1.0] - 2026-12-20
 

@@ -408,6 +408,12 @@ and this project adheres to
   booking remains a per-sender multi-select. Old combination values
   migrate automatically: split into the active set, the primary is
   the first entry (ebk before sparky before firefly).
+- **Assignment filters**: above the sender table sit two filters - a
+  text input for senders (case-insensitive substring) and a
+  multi-select dropdown over the active targets (OR logic: a sender
+  shows if ANY selected target is part of its effective set). Filters
+  only show/hide the existing rows, so unsaved assignments stay
+  untouched; both filters combine with AND.
 
 ## [0.1.0] - 2026-12-20
 
