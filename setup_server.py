@@ -3570,7 +3570,10 @@ button.dng{background:var(--err);color:#fff}
 /* Ziel-Mehrfachauswahl in der Absender-Tabelle */
 .msWrap{position:relative}
 button.msBtn{width:100%;text-align:left;background:var(--card);color:var(--tx);
-  border:1px solid var(--line);padding:6px 10px;font-size:13px}
+  border:1px solid var(--line);padding:0 10px;font-size:13px;
+  height:34px;box-sizing:border-box}
+.fltRow td{border:0;padding:0 6px 10px 0}
+.fltRow input[type=text]{height:34px;box-sizing:border-box;padding:0 10px}
 .msPanel{position:absolute;left:0;top:calc(100% + 4px);z-index:40;min-width:190px;
   background:var(--card);border:1px solid var(--line);border-radius:8px;
   padding:6px;box-shadow:0 8px 22px rgba(0,0,0,.45)}
@@ -5933,27 +5936,8 @@ function ebkSectionHtml(){
 }
 
 function catSectionHtml(){
-  // Filter ueber der Absender-Tabelle: Textfilter fuer Absender und
-  // Mehrfachauswahl fuer Ziele (OR-Logik). Die Filter blenden Zeilen
-  // nur ein/aus - ungespeicherte Zuordnungen bleiben dabei unberuehrt.
-  const act = (typeof activeSetRaw === "function") ? activeSetRaw() : [];
-  const fBtn = (data.tgtFilterKeys || []).length
-    ? (data.tgtFilterKeys || []).map(k => TGT_LABELS[k]).join(" + ")
-    : t("filter_all");
-  const fChk = k =>
-    '<label class="msOpt"><input type="checkbox" class="tgtFilterChk" data-key="' + k + '"' +
-    ((data.tgtFilterKeys || []).includes(k) ? " checked" : "") + '> ' + TGT_LABELS[k] + '</label>';
   return '<label>' + t("cat_lbl") + '</label>' +
    '<button class="sec" id="catLoad">' + t("cat_load") + '</button>' +
-   '<div class="row" style="margin-top:12px"><div style="flex:2">' +
-   '<label>' + t("filter_senders_lbl") + '</label>' +
-   '<input type="text" id="senderFilter" value="' + esc(data.senderFilter || "") + '"></div>' +
-   '<div style="flex:1"><label>' + t("filter_tgt_lbl") + '</label>' +
-   '<div class="msWrap"><button type="button" class="msBtn" id="tgtFilterBtn">' + esc(fBtn) + ' &#9662;</button>' +
-   '<div class="msPanel hidden" id="tgtFilterPanel">' +
-   (act.length ? act.map(fChk).join("") :
-     '<div class="msOff">' + esc(t("sel_tgt_none")) + '</div>') +
-   '</div></div></div></div>' +
    '<div id="catRows" class="status"></div>' +
    '<div class="hint">' + t("cat_hint2") + '</div>';
 }
@@ -6224,7 +6208,6 @@ function render(){
     if (document.getElementById("spTest")) document.getElementById("spTest").onclick = testSparky;
     if (document.getElementById("ffTest")) document.getElementById("ffTest").onclick = testFirefly;
     if (document.getElementById("catLoad")) document.getElementById("catLoad").onclick = loadCorrespondents;
-    wireSenderFilter();
     if (document.getElementById("wgen")) document.getElementById("wgen").onclick = genTok;
     if (document.getElementById("ctest")) document.getElementById("ctest").onclick = ctest;
     if (document.getElementById("reveal")) document.getElementById("reveal").onclick = reveal;
@@ -6578,7 +6561,27 @@ function renderCatRows(){
   data.ffAcctAssign = {};
   data.acctAssign = {};
   data.tgtSets = data.tgtSets || {};
-  let html = '<table class="log"><tr><th style="min-width:120px">' + t("cat_col_corr") + '</th><th style="min-width:130px">' +
+  // Filter-Zeile: direkt ueber den zugehoerigen Spalten (gleiche
+  // Tabelle => gleiche Spaltenbreiten). Absender-Textfeld ueber der
+  // Absender-Spalte, Ziel-Mehrfachauswahl ueber der Ziel-Spalte.
+  const actives0 = activeTargetKeys();
+  const fBtnLabel = (data.tgtFilterKeys || []).length
+    ? (data.tgtFilterKeys || []).map(k => TGT_LABELS[k]).join(" + ")
+    : t("filter_all");
+  const fChk = k =>
+    '<label class="msOpt"><input type="checkbox" class="tgtFilterChk" data-key="' + k + '"' +
+    ((data.tgtFilterKeys || []).includes(k) ? " checked" : "") + '> ' + TGT_LABELS[k] + '</label>';
+  let html = '<table class="log">' +
+    '<tr class="fltRow"><td>' +
+    '<input type="text" id="senderFilter" placeholder="' + esc(t("filter_senders_lbl")) +
+    '" value="' + esc(data.senderFilter || "") + '"></td><td>' +
+    '<div class="msWrap"><button type="button" class="msBtn" id="tgtFilterBtn">' +
+    esc(fBtnLabel) + ' &#9662;</button>' +
+    '<div class="msPanel hidden" id="tgtFilterPanel">' +
+    (actives0.length ? actives0.map(fChk).join("") :
+      '<div class="msOff">' + esc(t("sel_tgt_none")) + '</div>') +
+    '</div></div></td><td></td></tr>' +
+    '<tr><th style="min-width:120px">' + t("cat_col_corr") + '</th><th style="min-width:130px">' +
     t("tgt_col") + '</th><th>' + t("cat_acc_lbl") + '</th></tr>';
   data.correspondents.forEach((c, i) => {
     // Gespeicherte Regel (sofern vorhanden) wiederherstellen
@@ -6808,6 +6811,7 @@ function renderCatRows(){
     };
     document.addEventListener("click", document.msOutHandler);
   }
+  wireSenderFilter();
   applySenderFilter();
   updateSummary();
 }
