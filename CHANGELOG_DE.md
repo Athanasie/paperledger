@@ -122,6 +122,24 @@ und dieses Projekt folgt
   und wie der SparkyBudget-Login ohne API-Token funktioniert.
 
 ### Behoben
+- **Absturz-Schleife nach schneller Einrichtung**: Die Bruecke
+  verweigerte den Start mit "Weder EBK_DEFAULT_CATEGORY noch
+  CATEGORY_MAP konfiguriert" - selbst dann, wenn ezBookkeeping
+  gar nicht Teil des Buchungsziels war. Die Kategorie-Pflicht gilt
+  jetzt nur, wenn ezBookkeeping ein aktives Ziel ist (ebk/both/all);
+  SparkyBudget und Firefly III starten auch ohne. Der
+  Einrichtungsserver lehnt eine Speicherung ab, die diesen kaputten
+  Zustand fuer ein ezBookkeeping-Ziel erzeugen wuerde - mit Hinweis
+  auf die Kategorie-Auswahl.
+- **Endlose Update-Rollbacks bei bereits kaputter Konfiguration**:
+  War die Bruecke schon VOR dem Update krank (z. B.
+  Konfigurationsfehler), schlug der Healthcheck auch nach einem
+  erfolgreichen Update fehl und jede neue Version wurde ewig
+  zurueckgerollt. Das Update merkt sich den Zustand vorher: Ein
+  Fehler, der schon bestand, wird klar protokolliert ("nicht durch
+  die neue Version verursacht") und das Update bleibt installiert
+  statt zurueckgerollt zu werden.
+### Behoben
 - Der Update-Kanal ueberlebt jetzt einen Reset: Der Kanal-Wechsel auf
   der Einrichtungsseite funktioniert auch ohne abgeschlossene
   Konfiguration (nach "Zuruecksetzen auf Werkseinstellungen" blieb die

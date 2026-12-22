@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0w"
+VERSION="0.1.0x"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -1182,8 +1182,15 @@ class Config:
         # gleiche wie bei ezBookkeeping (Namen muessen dort existieren).
         self.firefly_default_category = os.environ.get(
             "FIREFLY_DEFAULT_CATEGORY", "").strip() or self.default_category
-        if not self.default_category and not self.category_map:
-            raise ConfigError("Weder EBK_DEFAULT_CATEGORY noch CATEGORY_MAP konfiguriert.")
+        # Kategorie-Pflicht nur, wenn ezBookkeeping ein aktives Ziel ist:
+        # Sparky und Firefly buchen notfalls ohne Kategorie (Firefly
+        # laesst sie weg, Sparky protokolliert nur). Ohne EBK im Ziel
+        # darf eine fehlende Kategorie den Start nicht mehr blockieren.
+        if not self.default_category and not self.category_map \
+                and self.booking_target in ("ebk", "both", "all"):
+            raise ConfigError(
+                "Weder EBK_DEFAULT_CATEGORY noch CATEGORY_MAP konfiguriert "
+                "(Buchungsziel %s)." % self.booking_target)
         # Betragsschranke: 0 = ausgeschaltet. Groessere Betraege werden
         # bewusst NICHT gebucht, sondern nur protokolliert.
         try:
@@ -6884,6 +6891,22 @@ def do_save(cfg):
         json.loads(cfg.get("category_map") or "[]")
     except json.JSONDecodeError as e:
         return {"ok": False, "error": "CATEGORY_MAP is not valid JSON: %s" % e}
+    # ezBookkeeping benoetigt je Buchung eine Kategorie: entweder eine
+    # Absender-Regel (CATEGORY_MAP) oder einen Standard. Die Bruecke
+    # verweigert sonst den Start (Restart-Schleife) - genau wie hier.
+    # Sparky/Firefly kommen ohne Kategorie aus, dort gilt die Pruefung
+    # nicht.
+    if target in ("ebk", "both", "all"):
+        try:
+            has_rules = bool(json.loads(cfg.get("category_map") or "[]"))
+        except json.JSONDecodeError:
+            has_rules = False
+        if not str(cfg.get("default_category") or "").strip() and not has_rules:
+            return {"ok": False,
+                    "error": "ezBookkeeping needs a default category or at"
+                             " least one sender rule - pick a category on"
+                             " the booking page (Settings -> Services ->"
+                             " ezBookkeeping)"}
     try:
         float(str(cfg.get("max_booking_eur") or "0").strip().replace(",", "."))
     except ValueError:
@@ -11933,7 +11956,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0w' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0x' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by
@@ -12211,6 +12234,26 @@ systemctl daemon-reload 2>/dev/null || true
 # Setup-Server neu starten und im Healthcheck gegen Port 8081 pruefen.
 UNCONFIGURED=0
 [ -f "$ENV_FILE" ] || UNCONFIGURED=1
+# Gesundheit der Bruecke VOR dem Update festhalten: War sie schon
+# vorher krank (z. B. Konfigurationsfehler, Restart-Schleife), wuerde
+# der Healthcheck auch nach einem erfolgreichen Update fehlschlagen
+# und jede neue Version endlos zurueckrollen. In dem Fall behalten wir
+# die neue Version und protokollieren deutlich.
+HC_BEFORE_OK=1
+if [ "$UNCONFIGURED" = "0" ]; then
+  if ! HC_URL="http://127.0.0.1:8080/healthz" python3 - <<'HCPYEOF'
+import os, sys, urllib.request
+try:
+    with urllib.request.urlopen(os.environ["HC_URL"], timeout=10) as r:
+        r.read()
+    sys.exit(0)
+except Exception:
+    sys.exit(1)
+HCPYEOF
+  then
+    HC_BEFORE_OK=0
+  fi
+fi
 if [ "$UNCONFIGURED" = "1" ]; then
   echo "  no .env yet (first-run after install or reset) - skipping the bridge service."
   systemctl restart paperledger-setup 2>/dev/null || true
@@ -12226,7 +12269,8 @@ if [ "$UNCONFIGURED" = "1" ]; then
 else
   HC_URL="http://127.0.0.1:8080/healthz"
 fi
-if HC_URL="$HC_URL" python3 - <<'HCPYEOF'
+HC_OK=1
+if ! HC_URL="$HC_URL" python3 - <<'HCPYEOF'
 import os, sys, urllib.request
 try:
     with urllib.request.urlopen(os.environ["HC_URL"], timeout=10) as r:
@@ -12236,6 +12280,14 @@ except Exception:
     sys.exit(1)
 HCPYEOF
 then
+  HC_OK=0
+fi
+if [ "$HC_OK" = "0" ] && [ "$HC_BEFORE_OK" = "0" ]; then
+  echo "NOTE: the bridge was already unhealthy BEFORE the update - the failure is not caused by the new version."
+  echo "      Keeping the new version; check the configuration with 'journalctl -u paperledger' (e.g. a missing booking category)."
+  HC_OK=1
+fi
+if [ "$HC_OK" = "1" ]; then
   if [ -n "$NEW_UPDATE" ]; then
     install -m 0755 "$NEW_UPDATE" /usr/local/bin/update 2>/dev/null \
       && echo "  update command refreshed."

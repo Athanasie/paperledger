@@ -171,8 +171,15 @@ class Config:
         # gleiche wie bei ezBookkeeping (Namen muessen dort existieren).
         self.firefly_default_category = os.environ.get(
             "FIREFLY_DEFAULT_CATEGORY", "").strip() or self.default_category
-        if not self.default_category and not self.category_map:
-            raise ConfigError("Weder EBK_DEFAULT_CATEGORY noch CATEGORY_MAP konfiguriert.")
+        # Kategorie-Pflicht nur, wenn ezBookkeeping ein aktives Ziel ist:
+        # Sparky und Firefly buchen notfalls ohne Kategorie (Firefly
+        # laesst sie weg, Sparky protokolliert nur). Ohne EBK im Ziel
+        # darf eine fehlende Kategorie den Start nicht mehr blockieren.
+        if not self.default_category and not self.category_map \
+                and self.booking_target in ("ebk", "both", "all"):
+            raise ConfigError(
+                "Weder EBK_DEFAULT_CATEGORY noch CATEGORY_MAP konfiguriert "
+                "(Buchungsziel %s)." % self.booking_target)
         # Betragsschranke: 0 = ausgeschaltet. Groessere Betraege werden
         # bewusst NICHT gebucht, sondern nur protokolliert.
         try:

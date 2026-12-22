@@ -234,6 +234,26 @@ systemctl daemon-reload 2>/dev/null || true
 # Setup-Server neu starten und im Healthcheck gegen Port 8081 pruefen.
 UNCONFIGURED=0
 [ -f "$ENV_FILE" ] || UNCONFIGURED=1
+# Gesundheit der Bruecke VOR dem Update festhalten: War sie schon
+# vorher krank (z. B. Konfigurationsfehler, Restart-Schleife), wuerde
+# der Healthcheck auch nach einem erfolgreichen Update fehlschlagen
+# und jede neue Version endlos zurueckrollen. In dem Fall behalten wir
+# die neue Version und protokollieren deutlich.
+HC_BEFORE_OK=1
+if [ "$UNCONFIGURED" = "0" ]; then
+  if ! HC_URL="http://127.0.0.1:8080/healthz" python3 - <<'HCPYEOF'
+import os, sys, urllib.request
+try:
+    with urllib.request.urlopen(os.environ["HC_URL"], timeout=10) as r:
+        r.read()
+    sys.exit(0)
+except Exception:
+    sys.exit(1)
+HCPYEOF
+  then
+    HC_BEFORE_OK=0
+  fi
+fi
 if [ "$UNCONFIGURED" = "1" ]; then
   echo "  no .env yet (first-run after install or reset) - skipping the bridge service."
   systemctl restart paperledger-setup 2>/dev/null || true
@@ -249,7 +269,8 @@ if [ "$UNCONFIGURED" = "1" ]; then
 else
   HC_URL="http://127.0.0.1:8080/healthz"
 fi
-if HC_URL="$HC_URL" python3 - <<'HCPYEOF'
+HC_OK=1
+if ! HC_URL="$HC_URL" python3 - <<'HCPYEOF'
 import os, sys, urllib.request
 try:
     with urllib.request.urlopen(os.environ["HC_URL"], timeout=10) as r:
@@ -259,6 +280,14 @@ except Exception:
     sys.exit(1)
 HCPYEOF
 then
+  HC_OK=0
+fi
+if [ "$HC_OK" = "0" ] && [ "$HC_BEFORE_OK" = "0" ]; then
+  echo "NOTE: the bridge was already unhealthy BEFORE the update - the failure is not caused by the new version."
+  echo "      Keeping the new version; check the configuration with 'journalctl -u paperledger' (e.g. a missing booking category)."
+  HC_OK=1
+fi
+if [ "$HC_OK" = "1" ]; then
   if [ -n "$NEW_UPDATE" ]; then
     install -m 0755 "$NEW_UPDATE" /usr/local/bin/update 2>/dev/null \
       && echo "  update command refreshed."

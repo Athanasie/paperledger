@@ -116,6 +116,22 @@ and this project adheres to
   how the SparkyBudget login without API token works.
 
 ### Fixed
+- **Crash loop after a quick setup**: the bridge refused to start with
+  "neither EBK_DEFAULT_CATEGORY nor CATEGORY_MAP configured" - even
+  when ezBookkeeping was not part of the booking target at all. The
+  category requirement now only applies when ezBookkeeping is an
+  active target (ebk/both/all); SparkyBudget and Firefly III start
+  without it. The setup server rejects a save that would create this
+  broken state for an ezBookkeeping target, with a message pointing
+  to the category picker.
+- **Updates rolling back forever on a pre-existing failure**: if the
+  bridge was already unhealthy before the update (e.g. a config
+  error), the post-update health check failed and every new version
+  was rolled back endlessly. The update now records the health state
+  beforehand: a failure that already existed is logged clearly
+  ("not caused by the new version") and the update is kept instead of
+  rolling back.
+### Fixed
 - Update channel survives a reset: switching the channel on the setup
   page now also works without a completed configuration (after
   "Reset to factory settings" the selection silently kept "main").

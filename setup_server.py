@@ -2901,6 +2901,22 @@ def do_save(cfg):
         json.loads(cfg.get("category_map") or "[]")
     except json.JSONDecodeError as e:
         return {"ok": False, "error": "CATEGORY_MAP is not valid JSON: %s" % e}
+    # ezBookkeeping benoetigt je Buchung eine Kategorie: entweder eine
+    # Absender-Regel (CATEGORY_MAP) oder einen Standard. Die Bruecke
+    # verweigert sonst den Start (Restart-Schleife) - genau wie hier.
+    # Sparky/Firefly kommen ohne Kategorie aus, dort gilt die Pruefung
+    # nicht.
+    if target in ("ebk", "both", "all"):
+        try:
+            has_rules = bool(json.loads(cfg.get("category_map") or "[]"))
+        except json.JSONDecodeError:
+            has_rules = False
+        if not str(cfg.get("default_category") or "").strip() and not has_rules:
+            return {"ok": False,
+                    "error": "ezBookkeeping needs a default category or at"
+                             " least one sender rule - pick a category on"
+                             " the booking page (Settings -> Services ->"
+                             " ezBookkeeping)"}
     try:
         float(str(cfg.get("max_booking_eur") or "0").strip().replace(",", "."))
     except ValueError:
