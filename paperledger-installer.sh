@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0aj"
+VERSION="0.1.0ak"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -7570,11 +7570,11 @@ def do_log():
     """
     out = {"ok": False, "items": [], "dry_run": None}
     out["dry_run"] = (env_read("DRY_RUN") or "true").lower() != "false"
-    if (env_read("BOOKING_TARGET") or "ebk").strip().lower() == "sparky":
-        if not env_read("SPARKY_URL"):
-            out["error"] = "not configured yet"
-            return out
-    elif not env_read("EBK_URL"):
+    # Aktivitaets-Log: ist IRGENDEIN Buchungsziel konfiguriert, reicht
+    # das (firefly-only-Anlagen haetten sonst kein Log - der alte Check
+    # verlangte pauschal EBK_URL).
+    if not (env_read("EBK_URL") or env_read("SPARKY_URL")
+            or env_read("FIREFLY_URL")):
         out["error"] = "not configured yet"
         return out
     try:
@@ -12650,7 +12650,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0aj' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0ak' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by
