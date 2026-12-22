@@ -480,6 +480,15 @@ und dieses Projekt folgt
   attribute 'remember_sender'" ab - die Analyse laeuft bewusst ohne
   state.db und bleibt damit echt read-only; die Absender-Datenbank
   fuellen nur echte Import-Laefe.
+- **ezBookkeeping-Tags zeigten '# <ID>' statt des Namens**: Der Tag-ID
+  aus der Anlege-Antwort liess sich beim Buchen vom Backend nicht
+  aufloesen (die Weboberflaeche zeigt dann die rohe ID). Die Bruecke
+  verifiziert den ID nach dem Anlegen gegen die Tag-LISTE - dieselbe
+  autoritative Quelle, aus der die Weboberflaeche liest - und nutzt
+  diesen ID; Abweichungen werden protokolliert. Das Tag-Listen-Parsing
+  versteht ausserdem verschachtelte Formen (Tag-Gruppen). Bestehende
+  Buchungen behalten ihre kaputten Tag-Verweise; neue Buchungen
+  erhalten korrekte.
 
 ## [0.1.0] - 2026-12-20
 

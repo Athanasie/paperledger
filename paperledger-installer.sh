@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0au"
+VERSION="0.1.0av"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -1773,30 +1773,67 @@ class EzBookkeeping:
 
     def tags(self) -> dict:
         if self._tags is None:
-            result = self._get("transaction/tags/list.json").get("result") or []
-            self._tags = {
-                str(t.get("name", "")).strip().lower(): str(t.get("id"))
-                for t in result or []
-                if t.get("name")
-            }
+            data = self._get("transaction/tags/list.json")
+            result = data.get("result") if isinstance(data, dict) else None
+            flat = {}
+
+            def walk(items):
+                for item in items or []:
+                    if not isinstance(item, dict):
+                        continue
+                    name = str(item.get("name", "")).strip()
+                    if name and item.get("id") is not None:
+                        # Erster Eintrag gewinnt - echte Tags vor
+                        # gleichnamigen Gruppen-Objekten.
+                        flat.setdefault(name.lower(), str(item.get("id")))
+                    # Verschachtelung: Tag-Gruppen enthalten ihre Tags
+                    for key in ("tags", "subTags", "children"):
+                        walk(item.get(key))
+
+            if isinstance(result, list):
+                walk(result)
+            elif isinstance(result, dict):
+                walk([result])
+                for value in result.values():
+                    walk(value if isinstance(value, list) else [value])
+            self._tags = flat
         return self._tags
 
     def ensure_tag(self, name: str) -> str:
-        """Liefert die Tag-ID; legt das Tag an, falls es nicht existiert."""
+        """Liefert die Tag-ID; legt das Tag an, falls es nicht existiert.
+        Nach dem Anlegen wird die ID ueber die Tag-LISTE verifiziert:
+        Die Anlege-Antwort mancher ezBookkeeping-Versionen liefert einen
+        Wert, den das Backend bei transactions/add.json nicht auf ein
+        Tag aufloesen kann - die Web-Oberflaeche zeigt dann '# <ID>'
+        statt des Namens. Die Liste ist dieselbe Quelle, aus der die UI
+        die Tags liest; ihr ID ist verbindlich."""
         tag_id = self.tags().get(name.lower())
         if tag_id:
             return tag_id
         result = self._post("transaction/tags/add.json", {"name": name})
-        tag_id = None
+        resp_id = None
         if isinstance(result, dict):
             inner = result.get("result")
             if isinstance(inner, dict):
-                tag_id = inner.get("id")
-        if not tag_id:
-            raise RuntimeError("Tag '%s' konnte nicht erzeugt werden: %s" % (name, result))
+                resp_id = inner.get("id")
         self._tags = None  # Cache neu laden
-        LOG.info("Tag '%s' in ezBookkeeping angelegt (ID %s).", name, tag_id)
-        return str(tag_id)
+        list_id = self.tags().get(name.lower())
+        if list_id:
+            LOG.info("Tag '%s' in ezBookkeeping angelegt (ID %s).", name,
+                     list_id)
+            if resp_id is not None and str(resp_id) != str(list_id):
+                LOG.warning("Tag '%s': ID der Anlege-Antwort (%s) weicht "
+                            "von der Tag-Liste ab (%s) - es gilt der ID "
+                            "aus der Liste.", name, resp_id, list_id)
+            return str(list_id)
+        if resp_id:
+            LOG.info("Tag '%s' in ezBookkeeping angelegt (ID %s, nicht in "
+                     "der Liste verifizierbar).", name, resp_id)
+            LOG.warning("Tag '%s' nach dem Anlegen nicht in der Tag-Liste "
+                        "gefunden - nutze den ID aus der Anlege-Antwort "
+                        "(%s).", name, resp_id)
+            return str(resp_id)
+        raise RuntimeError("Tag '%s' konnte nicht erzeugt werden: %s" % (name, result))
 
     def add_expense(self, amount_cents: int, when: datetime, category_id: str,
                     account_id: str, tag_ids, comment: str,
@@ -13058,7 +13095,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0au' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0av' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

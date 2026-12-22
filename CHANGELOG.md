@@ -453,6 +453,14 @@ and this project adheres to
   attribute 'remember_sender'" - the analysis deliberately runs
   without the state database and stays truly read-only; the sender
   database is only filled by real import runs.
+- **ezBookkeeping tags showed "# <ID>" instead of the name**: the tag
+  ID from the create response could not be resolved by the backend
+  when booking (the web UI then displays the raw ID). After creating
+  a tag, the bridge now verifies the ID against the tag LIST - the
+  same authoritative source the web UI reads - and uses that ID;
+  deviations are logged. The tag list parsing also understands
+  nested shapes (tag groups). Existing bookings keep their broken
+  tag references; new bookings get correct ones.
 
 ## [0.1.0] - 2026-12-20
 

@@ -41,6 +41,14 @@ DOC = {
 
 received_add_payloads = []
 
+# Dynamischer Tag-Bestand des Mock-EBK: die Liste ist die autoritative
+# Quelle (genau wie im echten ezBookkeeping die UI daraus liest).
+MOCK_TAGS = {
+    "501": {"id": "501", "name": "paperledger"},
+    "502": {"id": "502", "name": "paperless"},
+    "503": {"id": "503", "name": "mail"},
+}
+
 
 class MockHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
@@ -74,9 +82,7 @@ class MockHandler(BaseHTTPRequestHandler):
                     {"id": "200", "name": "Sonstiges", "subCategories": []},
                 ], "success": True})
             elif self.path == "/api/v1/transaction/tags/list.json":
-                self._send({"result": [{"id": "501", "name": "paperledger"},
-                                       {"id": "502", "name": "paperless"},
-                                       {"id": "503", "name": "mail"}],
+                self._send({"result": list(MOCK_TAGS.values()),
                             "success": True})
             else:
                 self._send({"error": "not found"}, 404)
@@ -90,6 +96,18 @@ class MockHandler(BaseHTTPRequestHandler):
             payload = json.loads(raw)
             received_add_payloads.append(payload)
             self._send({"result": {"id": "9001"}, "success": True})
+        elif self.server.role == "ebk" and \
+                self.path == "/api/v1/transaction/tags/add.json":
+            # Simuliert das echte ezBookkeeping-Verhalten, das den Bug
+            # ausgeloest hat: Die Anlege-Antwort liefert einen ANDEREN
+            # (unbrauchbaren) ID als die Tag-Liste - die Bruecke muss
+            # den ID aus der Liste verwenden.
+            payload = json.loads(raw)
+            real_id = str(500 + len(MOCK_TAGS) + 1)
+            MOCK_TAGS[real_id] = {"id": real_id,
+                                  "name": payload.get("name", "")}
+            self._send({"result": {"id": real_id + "0"},
+                        "success": True})
         else:
             self._send({"error": "not found"}, 404)
 
@@ -406,6 +424,20 @@ def main():
                 os.unlink(_db2)
             except OSError:
                 pass
+
+        # 9. ensure_tag: Nach dem Anlegen zaehlt der ID aus der Tag-LISTE,
+        #    nicht der (bewusst vergiftete) ID aus der Anlege-Antwort -
+        #    sonst zeigt ezBookkeeping '# <ID>' statt des Tag-Namens.
+        _ebk = pl_mod.EzBookkeeping(types.SimpleNamespace(
+            ebk_url="http://127.0.0.1:%d" % EBK_PORT, ebk_token="tok",
+            ebk_timezone="Europe/Berlin"))
+        _tid = _ebk.ensure_tag("neuertest")
+        check("ensure_tag: ID aus der Liste statt der Anlege-Antwort",
+              _tid == "504", _tid)
+        _tid2 = _ebk.ensure_tag("neuertest")
+        check("ensure_tag: zweiter Aufruf ohne Neuanlage",
+              _tid2 == "504" and len(MOCK_TAGS) == 4,
+              str((_tid2, sorted(MOCK_TAGS))))
     finally:
         bridge.terminate()
         try:
