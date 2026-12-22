@@ -8,7 +8,7 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.1.0/),
 und dieses Projekt folgt
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.1] - 2026-12-23
 
 ### Hinzugefügt
 - **Firefly III ist live in der UI**: die Buchungsziel-Liste erhaelt
@@ -1514,7 +1514,8 @@ und dieses Projekt folgt
   hell/dunkel/System.
 - README (EN/DE), `env.example`, LICENSE, NOTICE, Alpha-Disclaimer.
 
-[Unreleased]: https://github.com/Athanasie/paperledger/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Athanasie/paperledger/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/Athanasie/paperledger/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Athanasie/paperledger/compare/v0.0.9...v0.1.0
 [0.0.9]: https://github.com/Athanasie/paperledger/compare/v0.0.8...v0.0.9
 [0.0.8]: https://github.com/Athanasie/paperledger/compare/v0.0.7...v0.0.8
