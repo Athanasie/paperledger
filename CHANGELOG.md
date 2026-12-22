@@ -325,6 +325,13 @@ and this project adheres to
   checked, via the Firefly III delete endpoint), 'all' tests ezBookkeeping,
   SparkyBudget and Firefly III one after the other and stops at the
   first failure naming the affected target.
+- **Paperless connection test after a page reload**: the token field
+  shows a placeholder after saving ("stored - leave empty to keep"),
+  and the connection test sent the empty field - so a simple reload
+  (F5) turned a working setup into "Token rejected (HTTP 401)". The
+  server-side check now falls back to the stored .env values when the
+  request comes without URL/token, like the ezBookkeeping, SparkyBudget,
+  Firefly III and correspondents checks already did.
 
 ## [0.1.0] - 2026-12-20
 

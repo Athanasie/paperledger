@@ -345,6 +345,14 @@ und dieses Projekt folgt
   Loesch-Endpunkt wieder entfernt), 'all' testet ezBookkeeping,
   SparkyBudget und Firefly III nacheinander und stoppt beim ersten
   Fehler mit Nennung des betroffenen Ziels.
+- **Paperless-Verbindungstest nach Seiten-Reload**: Das Token-Feld
+  zeigt nach dem Speichern nur einen Platzhalter ("gespeichert - leer
+  lassen zum Beibehalten"), und der Verbindungstest schickte das leere
+  Feld - ein simpler Reload (F5) machte aus einer funktionierenden
+  Einrichtung "Token rejected (HTTP 401)". Der serverseitige Check
+  faellt jetzt bei fehlender URL/Token im Request auf die gespeicherten
+  .env-Werte zurueck, wie es die Checks fuer ezBookkeeping,
+  SparkyBudget, Firefly III und die Absender bereits taten.
 
 ## [0.1.0] - 2026-12-20
 

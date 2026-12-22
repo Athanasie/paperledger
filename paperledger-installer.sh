@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0ad"
+VERSION="0.1.0ae"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -6710,6 +6710,13 @@ def do_scan(subnet):
 
 
 def do_check_paperless(url, token):
+    # Leere URL/Token (Seiten-Reload): gespeicherte Werte aus der .env
+    # verwenden - das Token-Feld zeigt nach dem Speichern nur einen
+    # Platzhalter, der Verbindungstest muss trotzdem funktionieren.
+    if not url:
+        url = env_read("PAPERLESS_URL")
+    if not token:
+        token = env_read("PAPERLESS_TOKEN")
     if not url:
         return {"ok": False, "error": "URL is required"}
     if not url.startswith("http"):
@@ -12543,7 +12550,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0ad' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0ae' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

@@ -2483,6 +2483,13 @@ def do_scan(subnet):
 
 
 def do_check_paperless(url, token):
+    # Leere URL/Token (Seiten-Reload): gespeicherte Werte aus der .env
+    # verwenden - das Token-Feld zeigt nach dem Speichern nur einen
+    # Platzhalter, der Verbindungstest muss trotzdem funktionieren.
+    if not url:
+        url = env_read("PAPERLESS_URL")
+    if not token:
+        token = env_read("PAPERLESS_TOKEN")
     if not url:
         return {"ok": False, "error": "URL is required"}
     if not url.startswith("http"):
