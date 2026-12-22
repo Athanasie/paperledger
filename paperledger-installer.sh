@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0am"
+VERSION="0.1.0an"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -6464,6 +6464,7 @@ def env_write(cfg):
         "",
         "# --- booking target ---",
         "BOOKING_TARGET=%s" % (cfg.get("booking_target") or "ebk"),
+        "ACTIVE_TARGETS=%s" % (cfg.get("active_targets") or ""),
         "",
         "# --- SparkyBudget (alternative booking target) ---",
         "SPARKY_URL=%s" % (cfg.get("sparky_url") or ""),
@@ -7196,25 +7197,55 @@ def do_save(cfg):
     # jeweils ANDEREN Ziels bleiben unangetastet (Umschalten ohne
     # Datenverlust) - sie werden aus der .env uebernommen bzw. leer
     # geschrieben.
+    # Buchungsmodell: 'active_targets' = angehakte Ziele (Komma-Liste),
+    # 'booking_target' = HAUPTZIEL - das Standard-Ziel fuer Absender ohne
+    # eigene Zuordnung. Alte Clients schicken nur booking_target:
+    # Kombinations-Werte werden dann in die Ziel-Menge zerlegt, das
+    # Hauptziel ist das erste davon (ebk vor sparky vor firefly).
     target = str(cfg.get("booking_target")
                  or env_read("BOOKING_TARGET") or "ebk").strip().lower()
-    if target not in ("ebk", "sparky", "firefly", "both", "all",
-                      "ebk_firefly", "sparky_firefly"):
+    combo_sets = {"ebk": ["ebk"], "sparky": ["sparky"],
+                  "firefly": ["firefly"],
+                  "both": ["ebk", "sparky"],
+                  "all": ["ebk", "sparky", "firefly"],
+                  "ebk_firefly": ["ebk", "firefly"],
+                  "sparky_firefly": ["sparky", "firefly"]}
+    if target not in combo_sets:
         return {"ok": False,
                 "error": "booking_target must be 'ebk', 'sparky', 'firefly',"
                          " 'both', 'all', 'ebk_firefly' or 'sparky_firefly'"}
-    cfg["booking_target"] = target
+    active = [s.strip().lower() for s in
+              str(cfg.get("active_targets") or "").split(",") if s.strip()]
+    active = [s for s in active if s in ("ebk", "sparky", "firefly")]
+    if not active:
+        active = list(combo_sets[target])
+    # Hauptziel: einzelner Ziel-Wert innerhalb der aktiven Menge
+    primary = target if target in active else ""
+    if not primary:
+        for cand in ("ebk", "sparky", "firefly"):
+            if cand in active:
+                primary = cand
+                break
+    if len(active) == 1:
+        primary = active[0]
+    if not primary:
+        return {"ok": False,
+                "error": "booking_target must be one of the active targets"}
+    cfg["booking_target"] = primary
+    cfg["active_targets"] = ",".join(active)
     # Konten je Ziel: 'account_id' = ezBookkeeping, 'sparky_account_id' =
     # SparkyBudget. Der Fallback oben hat beide aus der .env uebernommen,
     # wenn die Seite sie nicht schickt - Umschalten ohne Datenverlust.
     cfg["ebk_account_id"] = cfg.get("account_id", "") or ""
     required = ["webhook_token"]
-    if target in ("ebk", "both", "all", "ebk_firefly"):
+    # Zugangsdaten: JEDES aktive Ziel muss konfiguriert sein (es ist
+    # in der Zuordnung auswaehlbar) - nicht nur das Hauptziel.
+    if "ebk" in active:
         required = ["ebk_url", "ebk_token", "ebk_account_id"] + required
-    if target in ("sparky", "both", "all", "sparky_firefly"):
+    if "sparky" in active:
         required = (["sparky_url", "sparky_user", "sparky_pass",
                      "sparky_account_id"] + required)
-    if target in ("firefly", "all", "ebk_firefly", "sparky_firefly"):
+    if "firefly" in active:
         required = ["firefly_url", "firefly_token",
                     "firefly_account_id"] + required
     if use_pp:
@@ -7231,7 +7262,7 @@ def do_save(cfg):
     # verweigert sonst den Start (Restart-Schleife) - genau wie hier.
     # Sparky/Firefly kommen ohne Kategorie aus, dort gilt die Pruefung
     # nicht.
-    if target in ("ebk", "both", "all"):
+    if "ebk" in active:
         try:
             has_rules = bool(json.loads(cfg.get("category_map") or "[]"))
         except json.JSONDecodeError:
@@ -7248,20 +7279,18 @@ def do_save(cfg):
         return {"ok": False, "error": "max_booking_eur must be a number (0 = off)"}
     if use_pp and cfg["paperless_url"] and not cfg["paperless_url"].startswith("http"):
         cfg["paperless_url"] = "http://" + cfg["paperless_url"]
-    if target in ("ebk", "both", "all", "ebk_firefly") and cfg["ebk_url"] and \
+    if "ebk" in active and cfg["ebk_url"] and \
             not cfg["ebk_url"].startswith("http"):
         cfg["ebk_url"] = "https://" + cfg["ebk_url"]
     if use_pp:
         cfg["paperless_url"] = cfg["paperless_url"].rstrip("/")
-    if target in ("ebk", "both", "all", "ebk_firefly"):
+    if "ebk" in active:
         cfg["ebk_url"] = cfg["ebk_url"].rstrip("/")
-    if target in ("sparky", "both", "all", "sparky_firefly") \
-            and cfg["sparky_url"]:
+    if "sparky" in active and cfg["sparky_url"]:
         if not cfg["sparky_url"].startswith("http"):
             cfg["sparky_url"] = "http://" + cfg["sparky_url"]
         cfg["sparky_url"] = cfg["sparky_url"].rstrip("/")
-    if target in ("firefly", "all", "ebk_firefly", "sparky_firefly") \
-            and cfg["firefly_url"]:
+    if "firefly" in active and cfg["firefly_url"]:
         if not cfg["firefly_url"].startswith("http"):
             cfg["firefly_url"] = "http://" + cfg["firefly_url"]
         cfg["firefly_url"] = cfg["firefly_url"].rstrip("/")
@@ -7275,19 +7304,17 @@ def do_save(cfg):
         if more:
             notes.extend(more)
         cfg["paperless_url"] = fixed_url
-    if target in ("ebk", "both", "all", "ebk_firefly"):
+    if "ebk" in active:
         fixed_url, more = resolve_tls(cfg["ebk_url"])
         if more:
             notes.extend(more)
         cfg["ebk_url"] = fixed_url
-    if target in ("sparky", "both", "all", "sparky_firefly") \
-            and cfg["sparky_url"]:
+    if "sparky" in active and cfg["sparky_url"]:
         fixed_url, more = resolve_tls(cfg["sparky_url"])
         if more:
             notes.extend(more)
         cfg["sparky_url"] = fixed_url
-    if target in ("firefly", "all", "ebk_firefly", "sparky_firefly") \
-            and cfg["firefly_url"]:
+    if "firefly" in active and cfg["firefly_url"]:
         fixed_url, more = resolve_tls(cfg["firefly_url"])
         if more:
             notes.extend(more)
@@ -8249,6 +8276,8 @@ de: {
   tgt_std: "Standard",
   tgt_col: "Ziel",
   cat_acc_lbl: "Kategorie & Konto je Ziel",
+  prim_lbl: "Hauptziel (Standard-Ziel für Absender ohne eigene Zuordnung)",
+  err_prim_active: "Das Hauptziel muss eines der aktiven Ziele sein.",
   err_no_subcat: "Keine Ausgabe-Unterkategorie in ezBookkeeping gefunden. Buchungen benötigen eine Unterkategorie (z. B. 'Ausgaben > Verschiedenes' unter einer Hauptkategorie) - lege zuerst eine in ezBookkeeping an.",
   err_sparky_nocfg: "SparkyBudget ist nicht konfiguriert (SPARKY_URL)",
   err_sparky_login: "SparkyBudget-Login fehlgeschlagen: {d}",
@@ -8650,6 +8679,8 @@ en: {
   tgt_std: "Standard",
   tgt_col: "Target",
   cat_acc_lbl: "Category & account per target",
+  prim_lbl: "Primary target (default for senders without their own assignment)",
+  err_prim_active: "The primary target must be one of the active targets.",
   err_no_subcat: "No expense sub-category found in ezBookkeeping. Bookings require a sub-category (e.g. 'Ausgaben > Verschiedenes' below a primary category) - create one in ezBookkeeping first.",
   err_sparky_nocfg: "SparkyBudget is not configured (SPARKY_URL)",
   err_sparky_login: "SparkyBudget login failed: {d}",
@@ -8970,7 +9001,8 @@ function locErr(s){
     "No booking account configured (SPARKY_ACCOUNT_ID)": t("err_sparky_noacc"),
     "Firefly III is not configured (FIREFLY_URL/FIREFLY_TOKEN)": t("err_firefly_nocfg"),
     "No expense account configured (FIREFLY_ACCOUNT_ID)": t("err_firefly_noacc"),
-    "ezBookkeeping is not configured (EBK_URL)": t("err_ebk_nocfg")
+    "ezBookkeeping is not configured (EBK_URL)": t("err_ebk_nocfg"),
+    "booking_target must be one of the active targets": t("err_prim_active")
   };
   if (exact[s]) return exact[s];
   let r = s;
@@ -10044,34 +10076,69 @@ function ppSectionHtml(){
 }
 
 function bookingTarget(){
-  // Auswahl-Seite/Assistent: Das Ziel ergibt sich aus den Checkboxen
-  // (mehrere angekreuzt = parallel buchen). Ohne Checkboxen im DOM gilt
-  // der letzte gewaehlte Wert bzw. die gespeicherte Konfiguration.
+  // HAUPTZIEL: das Standard-Ziel fuer Absender ohne eigene Zuordnung.
+  // Auf der Auswahl-Seite steht es im Radio "Hauptziel"; sonst gilt der
+  // gespeicherte Wert bzw. das erste aktive Ziel.
+  return primaryTarget();
+}
+
+// Hauptziel-Auswahl (Auswahl-Tab): Radio ueber die aktiven Ziele,
+// sichtbar erst ab zwei aktiven Zielen. Der gewaehlte Wert ist das
+// Standard-Ziel fuer Absender ohne eigene Zuordnung.
+function renderPrimarySel(){
+  const box = document.getElementById("primarySel");
+  if (!box) return;
+  const act = activeSetRaw();
+  if (act.length < 2){ box.innerHTML = ""; return; }
+  const prim = primaryTarget();
+  box.innerHTML = '<div class="hint" style="margin-top:10px"><b>' + t("prim_lbl") + '</b></div>' +
+    act.map(k =>
+      '<div class="check"><input type="radio" name="tgtPrimary" value="' + k + '"' +
+      (k === prim ? " checked" : "") +
+      '><label style="margin:0" for="prim-' + k + '">' + TGT_LABELS[k] + '</label></div>'
+    ).join("");
+}
+
+// Aktive Ziele: die angehakten Checkboxen (Auswahl/Assistent) - ohne
+// Checkboxen im DOM der gespeicherte Satz (active_targets, alter
+// Fallback: aus booking_target abgeleitet).
+function activeSetRaw(){
   const e = document.getElementById("tgtEbkChk") || document.getElementById("wTgtEbk");
   if (e){
     const on = (id) => {
       const el = document.getElementById(id);
       return el ? el.checked : false;
     };
-    const ebk = on("tgtEbkChk") || on("wTgtEbk");
-    const sp = on("tgtSparkyChk") || on("wTgtSparkyChk");
-    const ff = on("tgtFireflyChk") || on("wTgtFireflyChk");
-    if (ebk && sp && ff) return "all";
-    if (ebk && sp) return "both";
-    if (ebk && ff) return "ebk_firefly";
-    if (sp && ff) return "sparky_firefly";
-    if (ff && !ebk && !sp) return "firefly";
-    if (sp && !ebk) return "sparky";
-    if (ebk) return "ebk";
-    return "";
+    const ks = [];
+    if (on("tgtEbkChk") || on("wTgtEbk")) ks.push("ebk");
+    if (on("tgtSparkyChk") || on("wTgtSparkyChk")) ks.push("sparky");
+    if (on("tgtFireflyChk") || on("wTgtFireflyChk")) ks.push("firefly");
+    return ks;
   }
-  if (data.target) return data.target;
-  return (((data.state || {}).config || {}).booking_target) || "ebk";
+  const cfgSt = ((data.state || {}).config) || {};
+  const at = String(cfgSt.active_targets || "").trim();
+  if (at){
+    return at.split(",").map(s => s.trim()).filter(s => TGT_LABELS[s]);
+  }
+  return tgtSetFromValue(cfgSt.booking_target || "ebk");
 }
 
-function activeEbk(){ return ["ebk", "both", "all", "ebk_firefly"].includes(bookingTarget()); }
-function activeSparky(){ return ["sparky", "both", "all", "sparky_firefly"].includes(bookingTarget()); }
-function activeFirefly(){ return ["firefly", "all", "ebk_firefly", "sparky_firefly"].includes(bookingTarget()); }
+function primaryTarget(){
+  const act = activeSetRaw();
+  if (!act.length) return "";
+  const pr = document.querySelector('input[name="tgtPrimary"]:checked');
+  if (pr && act.includes(pr.value)) return pr.value;
+  const cfgSt = ((data.state || {}).config) || {};
+  const bt = String(cfgSt.booking_target || "").trim();
+  if (act.includes(bt)) return bt;
+  const derived = tgtSetFromValue(bt);
+  if (derived.length === 1 && act.includes(derived[0])) return derived[0];
+  return act[0];
+}
+
+function activeEbk(){ return activeSetRaw().includes("ebk"); }
+function activeSparky(){ return activeSetRaw().includes("sparky"); }
+function activeFirefly(){ return activeSetRaw().includes("firefly"); }
 
 function sparkySectionHtml(){
   return '<h3>' + t("sparky") + '</h3>' +
@@ -10279,6 +10346,7 @@ function render(){
      '<div class="check"><input type="checkbox" id="tgtEbkChk"' + (activeEbk() ? " checked" : "") + '><label style="margin:0" for="tgtEbkChk">' + t("tgt_ebk") + '</label></div>' +
      '<div class="check"><input type="checkbox" id="tgtSparkyChk"' + (activeSparky() ? " checked" : "") + '><label style="margin:0" for="tgtSparkyChk">' + t("tgt_sparky") + '</label></div>' +
      '<div class="check"><input type="checkbox" id="tgtFireflyChk"' + (activeFirefly() ? " checked" : "") + '><label style="margin:0" for="tgtFireflyChk">Firefly III (API-Token)</label></div>' +
+     '<div id="primarySel"></div>' +
      '<div class="hint">' + t("ff_note") + '</div>' +
      '<div class="hint">' + t("sel_save_hint") + '</div>' +
      '<hr><button id="selSave">' + t("sv_save") + '</button>' +
@@ -10312,6 +10380,7 @@ function render(){
      catSectionHtml() +
      '<hr><button id="mapSave">' + t("sv_save") + '</button>' +
      '<div id="mapSaveStatus" class="status"></div>';
+    renderPrimarySel();
   } else if (!svcPerm && perm("mailimport")){
     // Nur das Mail-Import-Recht: die Auswahl zeigt den Aktiv-Schalter,
     // der sofort gespeichert wird (kein /api/save ohne Dienste-Recht).
@@ -10361,6 +10430,7 @@ function render(){
         const el = document.getElementById(id);
         if (el) el.onchange = function(){
           data.target = bookingTarget();
+          renderPrimarySel();
           updNavVis();
         };
       });
@@ -10801,8 +10871,11 @@ function renderCatRows(){
       tgtSet = (data.tgtSets[c.name] || []).filter(k => actives.includes(k));
     }
     data.tgtSets[c.name] = tgtSet;
-    // Effektive Zielauswahl fuer die Felder: leer = Standard = alle aktiven
-    const effSet = tgtSet.length ? tgtSet : actives;
+    // Effektive Zielauswahl fuer die Felder: leer = Standard = HAUPTZIEL
+    // (nicht mehr alle aktiven Ziele - das Standard-Ziel ist im
+    // Auswahl-Tab als Hauptziel gewaehlt).
+    const prim = primaryTarget();
+    const effSet = tgtSet.length ? tgtSet : (prim ? [prim] : actives);
     const opt = (x, selId) =>
       "<option value='" + esc(String(x.id)) + "'" +
       (String(x.id) === String(selId) ? " selected" : "") +
@@ -11018,7 +11091,8 @@ function cfg(){
   const c = {
     category_map: buildCatMap(),
     update_channel: val("selChan", v => v) || "main",
-    booking_target: bookingTarget()
+    booking_target: bookingTarget(),
+    active_targets: activeSetRaw().join(",")
   };
   const set = (k, v) => { if (v !== undefined) c[k] = v; };
   const upEl = el("usePp") || el("usePpCfg");
@@ -12028,6 +12102,7 @@ class Handler(BaseHTTPRequestHandler):
                     "account_id": env_read("EBK_ACCOUNT_ID"),
                     "sparky_account_id": env_read("SPARKY_ACCOUNT_ID"),
                     "booking_target": env_read("BOOKING_TARGET") or "ebk",
+                    "active_targets": env_read("ACTIVE_TARGETS") or "",
                     "sparky_url": env_read("SPARKY_URL") or "",
                     "sparky_user": env_read("SPARKY_USER") or "",
                     "sparky_account_name": env_read("SPARKY_ACCOUNT_NAME") or "",
@@ -12743,7 +12818,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0am' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0an' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by
