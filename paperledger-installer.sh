@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0z"
+VERSION="0.1.0aa"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -1163,7 +1163,14 @@ class Config:
                         "gesetzt (Buchungsziel %s)."
                         % (name, self.booking_target))
         self.default_category = os.environ.get("EBK_DEFAULT_CATEGORY", "").strip()
-        self.tag_name = os.environ.get("EBK_TAG_NAME", "Paperless").strip() or "Paperless"
+        # Basis-Tag aller Buchungen: 'paperledger'. Der fruehere Standard
+        # 'Paperless' (altes Ein-Tag-Schema) wird als Altlast migriert -
+        # jede Buchung erhaelt zusaetzlich noch den Quellen-Tag
+        # ('paperless' oder 'mail').
+        self.tag_name = (os.environ.get("EBK_TAG_NAME", "").strip()
+                         or "paperledger")
+        if self.tag_name.lower() == "paperless":
+            self.tag_name = "paperledger"
         self.required_document_type = os.environ.get("REQUIRED_DOCUMENT_TYPE", "").strip()
         self.state_db = os.environ.get("STATE_DB", "state.db")
         self.dry_run = os.environ.get("DRY_RUN", "").strip().lower() in ("1", "true", "yes", "on")
@@ -2029,7 +2036,7 @@ class FireflyIII:
     def add_expense(self, amount_cents: int, when: datetime,
                     category_name: str, account_id: str,
                     description: str, payee: str, comment: str,
-                    tag: str = "Paperless") -> str:
+                    tags=None) -> str:
         """Legt eine Ausgabe (withdrawal) an und liefert die Transaktions-
         ID. Der Absender wird als Gegenkonto (expense account) benannt -
         Firefly III legt fehlende Gegenkonten selbst an."""
@@ -2041,7 +2048,7 @@ class FireflyIII:
             "source_id": str(account_id),
             "destination_name": payee or "Paperledger",
             "notes": comment,
-            "tags": [tag],
+            "tags": [t for t in (tags or ["paperledger"]) if t],
         }
         if category_name:
             tx["category_name"] = category_name
@@ -2627,10 +2634,11 @@ def process_document(cfg: Config, state: State, backends: dict,
                             category_name,
                             ", ".join(sorted(categories)) or "-"))
                 tag_id = backends["ebk"].ensure_tag(cfg.tag_name)
+                src_tag_id = backends["ebk"].ensure_tag("paperless")
                 txids["ebk"] = backends["ebk"].add_expense(
                     amount_cents=amount_cents, when=when,
                     category_id=category_id, account_id=account_id,
-                    tag_ids=[tag_id], comment=comment,
+                    tag_ids=[tag_id, src_tag_id], comment=comment,
                     picture_ids=picture_ids)
             elif tgt == "sparky":
                 if category_name and category_name.lower() not in \
@@ -2657,7 +2665,8 @@ def process_document(cfg: Config, state: State, backends: dict,
                     account_id=account_id,
                     description=title or "Paperless #%d" % doc_id,
                     payee=correspondent or "unbekannter Absender",
-                    comment=comment, tag=cfg.tag_name)
+                    comment=comment,
+                    tags=[cfg.tag_name, "paperless"])
             booked_now.append(tgt)
     except Exception:
         # Teilerfolg sichern: bereits gebuchte Ziele bleiben gebucht -
@@ -3481,10 +3490,11 @@ def process_mail(cfg: Config, state: State, backends, msg,
                         "Kategorie '%s' existiert nicht in ezBookkeeping."
                         % category_name, http_status=500)
                 tag_id = backends["ebk"].ensure_tag(cfg.tag_name)
+                src_tag_id = backends["ebk"].ensure_tag("mail")
                 txids["ebk"] = backends["ebk"].add_expense(
                     amount_cents=amount_cents, when=when,
                     category_id=category_id, account_id=account_id,
-                    tag_ids=[tag_id], comment=comment,
+                    tag_ids=[tag_id, src_tag_id], comment=comment,
                     picture_ids=picture_ids)
             elif tgt == "sparky":
                 if category_name and category_name.lower() not in \
@@ -3511,7 +3521,8 @@ def process_mail(cfg: Config, state: State, backends, msg,
                     account_id=account_id,
                     description=subject or "(ohne Betreff)",
                     payee=from_addr or subject or "unbekannter Absender",
-                    comment=comment, tag=cfg.tag_name)
+                    comment=comment,
+                    tags=[cfg.tag_name, "mail"])
             booked_now.append(tgt)
     except Exception:
         if booked_now:
@@ -5368,6 +5379,17 @@ def current_channel():
     return ch if ch in ("main", "nightly") else "main"
 
 
+def tag_name_read():
+    """Basis-Tag fuer Buchungen: 'paperledger'. Der fruehere Standard
+    'Paperless' (altes Ein-Tag-Schema) wird als Altlast migriert -
+    jede Buchung erhaelt zusaetzlich den Quellen-Tag ('paperless'
+    oder 'mail'); die Bruecke migriert identisch."""
+    name = (env_read("EBK_TAG_NAME") or "").strip() or "paperledger"
+    if name.lower() == "paperless":
+        name = "paperledger"
+    return name
+
+
 def env_update(key, value):
     """Setzt einen einzelnen Schluessel in der .env (anhaengen oder ersetzen)."""
     try:
@@ -5851,7 +5873,7 @@ def _mailimport_cfg():
     cfg.default_category = (env_read("EBK_DEFAULT_CATEGORY") or "").strip()
     cfg.sparky_default_category = (env_read("SPARKY_DEFAULT_CATEGORY")
                                    or cfg.default_category or "").strip()
-    cfg.tag_name = (env_read("EBK_TAG_NAME") or "Paperless").strip() or "Paperless"
+    cfg.tag_name = tag_name_read()
     cfg.category_map = pl.Config._parse_category_map(env_read("CATEGORY_MAP") or "[]")
     cfg.dry_run = True
     try:
@@ -7240,7 +7262,7 @@ def do_save(cfg):
         if more:
             notes.extend(more)
         cfg["firefly_url"] = fixed_url
-    cfg.setdefault("tag_name", "Paperless")
+    cfg.setdefault("tag_name", tag_name_read())
     cfg.setdefault("default_category", "")
     cfg.setdefault("sparky_default_category",
                    env_read("SPARKY_DEFAULT_CATEGORY") or "")
@@ -8004,9 +8026,9 @@ const PAGE_CHANNEL = "__PL_CHANNEL__";
 const I18N = {
 de: {
   alpha: "BETA-SOFTWARE (v__PL_VERSION__) - IN TESTPHASE.",
-  alpha_text: "Dieses Projekt befindet sich in der Beta-Phase: die Kernfunktionen stehen, Fehler sind dennoch m\u00f6glich. Die Br\u00fccke kann falsche, fehlende oder doppelte Buchungen erzeugen - pr\u00fcfe die Buchungen mit dem Tag 'Paperless', bevor du den Monat abschlie\u00dft.",
+  alpha_text: "Dieses Projekt befindet sich in der Beta-Phase: die Kernfunktionen stehen, Fehler sind dennoch m\u00f6glich. Die Br\u00fccke kann falsche, fehlende oder doppelte Buchungen erzeugen - pr\u00fcfe die Buchungen mit dem Tag 'paperledger', bevor du den Monat abschlie\u00dft.",
   nightly_alpha: "NIGHTLY-BUILD (v__PL_VERSION__) - WENIGER GETESTET.",
-  nightly_alpha_text: "Dies ist ein automatischer Test-Build aus dem Nightly-Kanal: weniger getestet als die Main-Version. Die Br\u00fccke kann falsche, fehlende oder doppelte Buchungen erzeugen - pr\u00fcfe die Buchungen mit dem Tag 'Paperless', bevor du den Monat abschlie\u00dft.",
+  nightly_alpha_text: "Dies ist ein automatischer Test-Build aus dem Nightly-Kanal: weniger getestet als die Main-Version. Die Br\u00fccke kann falsche, fehlende oder doppelte Buchungen erzeugen - pr\u00fcfe die Buchungen mit dem Tag 'paperledger', bevor du den Monat abschlie\u00dft.",
   subtitle: "Einrichtung (Paperless-ngx &#8594; ezBookkeeping)",
   rst_btn: "Zurücksetzen",
   rst_title: "Einrichtung zurücksetzen",
@@ -8038,7 +8060,7 @@ de: {
   au_monthly: "Monatlich (jeweils am 1.)",
   au_time: "Uhrzeit (HH:MM)",
   au_nightly_lbl: "Auto-Updates auch im Nightly-Kanal",
-  au_nightly_hint: "Achtung: Nightly-Builds sind weniger getestet. Mit diesem Schalter installiert der Timer automatisch neue Nightly-Versionen - pr\u00fcfe danach deine Buchungen (Tag 'Paperless'). Ohne den Schalter passiert auf dem Nightly-Kanal nichts.",
+  au_nightly_hint: "Achtung: Nightly-Builds sind weniger getestet. Mit diesem Schalter installiert der Timer automatisch neue Nightly-Versionen - pr\u00fcfe danach deine Buchungen (Tag 'paperledger'). Ohne den Schalter passiert auf dem Nightly-Kanal nichts.",
   au_saved: "Gespeichert - der systemd-Timer wurde angepasst.",
   au_timer_fail: "Hinweis: der Timer konnte im Container nicht neu geschrieben werden - beim n\u00e4chsten 'update'-Lauf wird er nachinstalliert.",
   au_next: "Geplanter n\u00e4chster Lauf: {t}.",
@@ -8060,7 +8082,7 @@ de: {
   upd_text: "Aktualisiert auf Version {r} (Kanal: {c}). Ablauf: Dateien laden, Syntax pr\u00fcfen, Backup anlegen, Dienste neu starten, Health-Check - bei einem Fehler wird automatisch zur\u00fcckgerollt. W\u00e4hrend des Neustarts verliert diese Seite kurz die Verbindung, das Update l\u00e4uft im Container weiter.",
   upd_chg: "Changelog (neue Abschnitte):",
   upd_nochg: "(Changelog nicht erreichbar)",
-  upd_night: "Ich verstehe: Nightly-Builds sind weniger getestet. Ich pr\u00fcfe danach meine Buchungen (Tag 'Paperless').",
+  upd_night: "Ich verstehe: Nightly-Builds sind weniger getestet. Ich pr\u00fcfe danach meine Buchungen (Tag 'paperledger').",
   upd_start: "Update starten",
   upd_close: "Schlie\u00dfen",
   upd_started: "Update gestartet - Protokoll:",
@@ -8148,7 +8170,7 @@ de: {
   bu_rename_title: "Umbenennen",
   bu_delete_title: "L\u00f6schen",
   note_title: "Update durchgef\u00fchrt",
-  note_text: "Version {f} wurde am {d} auf {t} aktualisiert (Kanal {c}). \u00dcberpr\u00fcfe im Zweifel deine Buchungen (Tag 'Paperless').",
+  note_text: "Version {f} wurde am {d} auf {t} aktualisiert (Kanal {c}). \u00dcberpr\u00fcfe im Zweifel deine Buchungen (Tag 'paperledger').",
   note_chg: "Changelog (seit der letzten Version):",
   scan_btn: "Netzwerk durchsuchen (optional)",
   scanning: "Durchsuche das lokale /24-Netzwerk ...",
@@ -8189,6 +8211,7 @@ de: {
   cat_sugg: "Vorschläge",
   cat_all: "Alle Kategorien",
   tag_lbl: "Tag f\u00fcr automatische Buchungen",
+  tag_hint: "Basis-Tag aller Buchungen. Jede Buchung erh\u00e4lt zus\u00e4tzlich automatisch den Quellen-Tag: paperless oder mail.",
   reqtype_lbl: "Erforderlicher Dokumenttyp (optional)",
   tz_lbl: "Zeitzone",
   wtok_lbl: "Webhook-Token",
@@ -8373,7 +8396,7 @@ de: {
   about_btn: "Info",
   about_close: "Schließen",
   about_title: "Über Paperledger",
-  about_body: "<b>Version:</b> {version} (Kanal: {channel})<br><b>Code &amp; Dokumentation:</b> <a href='https://github.com/Athanasie/paperledger' target='_blank'>github.com/Athanasie/paperledger</a><br><b>Community &amp; Support:</b> <a href='https://discord.gg/xyuwy6znat' target='_blank'>discord.gg/xyuwy6znat</a><hr><b>Datenschutz:</b> Alle Daten bleiben im Container. Es gibt keine Verbindung zu Entwicklern oder Dritten - die einzige Kommunikation läuft zwischen deinen eigenen Diensten (Paperless-ngx, Buchhaltung, Mailserver). Kein Tracking, keine Fehlerberichte nach außen.<br><br><b>Status:</b> Beta-Software. Die Kernfunktionen stehen, aber es können falsche, fehlende oder doppelte Buchungen entstehen - prüfe die Buchungen mit dem Tag 'Paperless', bevor du den Monat abschließt. Keine Garantie; Details in der LICENSE-Datei.<br><br><b>Lizenzen und Danksagung:</b><ul><li>Paperledger (paperledger.py, Installer, Tests, Dokumentation): MIT-Lizenz, Copyright (c) 2026 Athanasie - vollständiger Text in der LICENSE-Datei im Repository</li><li>Python-Standardbibliothek: PSF-Lizenz, Python Software Foundation</li><li>poppler-utils (PDF-Verarbeitung im Container): GPL-2.0, The Poppler Developers</li><li>ezBookkeeping, SparkyBudget, Paperless-ngx, Firefly III, Nextcloud sind eigenständige Projekte ihrer jeweiligen Inhaber; Paperledger ist nicht mit ihnen verbunden</li><li>Der gesamte Code und die gesamte Dokumentation dieses Projekts wurden vollständig von einem KI-Assistenten erstellt (Mistral AI, Agent 'Mistral Vibe'); Details in der NOTICE-Datei im Repository</li></ul>",
+  about_body: "<b>Version:</b> {version} (Kanal: {channel})<br><b>Code &amp; Dokumentation:</b> <a href='https://github.com/Athanasie/paperledger' target='_blank'>github.com/Athanasie/paperledger</a><br><b>Community &amp; Support:</b> <a href='https://discord.gg/xyuwy6znat' target='_blank'>discord.gg/xyuwy6znat</a><hr><b>Datenschutz:</b> Alle Daten bleiben im Container. Es gibt keine Verbindung zu Entwicklern oder Dritten - die einzige Kommunikation läuft zwischen deinen eigenen Diensten (Paperless-ngx, Buchhaltung, Mailserver). Kein Tracking, keine Fehlerberichte nach außen.<br><br><b>Status:</b> Beta-Software. Die Kernfunktionen stehen, aber es können falsche, fehlende oder doppelte Buchungen entstehen - prüfe die Buchungen mit dem Tag 'paperledger', bevor du den Monat abschließt. Keine Garantie; Details in der LICENSE-Datei.<br><br><b>Lizenzen und Danksagung:</b><ul><li>Paperledger (paperledger.py, Installer, Tests, Dokumentation): MIT-Lizenz, Copyright (c) 2026 Athanasie - vollständiger Text in der LICENSE-Datei im Repository</li><li>Python-Standardbibliothek: PSF-Lizenz, Python Software Foundation</li><li>poppler-utils (PDF-Verarbeitung im Container): GPL-2.0, The Poppler Developers</li><li>ezBookkeeping, SparkyBudget, Paperless-ngx, Firefly III, Nextcloud sind eigenständige Projekte ihrer jeweiligen Inhaber; Paperledger ist nicht mit ihnen verbunden</li><li>Der gesamte Code und die gesamte Dokumentation dieses Projekts wurden vollständig von einem KI-Assistenten erstellt (Mistral AI, Agent 'Mistral Vibe'); Details in der NOTICE-Datei im Repository</li></ul>",
   mi_forced: "{n} Mail(s) geprüft, {m} gebucht.",
   mi_tested: "{n} Mail(s) analysiert - nichts wurde gebucht, keine Flags gesetzt.",
   mi_notready: "Achtung: Das Postfach (IMAP) ist nicht eingerichtet - zuerst auf der Unterseite 'Mail' konfigurieren.",
@@ -8395,9 +8418,9 @@ de: {
 },
 en: {
   alpha: "BETA SOFTWARE (v__PL_VERSION__) - IN ACTIVE TESTING.",
-  alpha_text: "This project is in beta: the core features work, but bugs are still possible. The bridge may create wrong, missing or duplicate bookings - review the bookings with the tag 'Paperless' before closing the month.",
+  alpha_text: "This project is in beta: the core features work, but bugs are still possible. The bridge may create wrong, missing or duplicate bookings - review the bookings with the tag 'paperledger' before closing the month.",
   nightly_alpha: "NIGHTLY BUILD (v__PL_VERSION__) - LESS TESTED.",
-  nightly_alpha_text: "This is an automatic test build from the nightly channel - less tested than the Main release. The bridge may create wrong, missing or duplicate bookings - review the bookings with the tag 'Paperless' before closing the month.",
+  nightly_alpha_text: "This is an automatic test build from the nightly channel - less tested than the Main release. The bridge may create wrong, missing or duplicate bookings - review the bookings with the tag 'paperledger' before closing the month.",
   subtitle: "setup (Paperless-ngx &#8594; ezBookkeeping)",
   rst_btn: "Reset",
   rst_title: "Reset the setup",
@@ -8429,7 +8452,7 @@ en: {
   au_monthly: "Monthly (on the 1st)",
   au_time: "Time (HH:MM)",
   au_nightly_lbl: "Auto-updates on the nightly channel too",
-  au_nightly_hint: "Warning: nightly builds are less tested. With this switch the timer installs new nightly versions automatically - review your bookings afterwards (tag 'Paperless'). Without the switch nothing happens on the nightly channel.",
+  au_nightly_hint: "Warning: nightly builds are less tested. With this switch the timer installs new nightly versions automatically - review your bookings afterwards (tag 'paperledger'). Without the switch nothing happens on the nightly channel.",
   au_saved: "Saved - the systemd timer was adjusted.",
   au_timer_fail: "Note: the timer could not be rewritten in the container - the next 'update' run installs it.",
   au_next: "Scheduled next run: {t}.",
@@ -8451,7 +8474,7 @@ en: {
   upd_text: "Updates to version {r} (channel: {c}). Procedure: download the files, syntax check, create a backup, restart the services, health check - on failure it rolls back automatically. This page briefly loses the connection during the restart; the update keeps running in the container.",
   upd_chg: "Changelog (new sections):",
   upd_nochg: "(Changelog unavailable)",
-  upd_night: "I understand: nightly builds are less tested. I will review my bookings afterwards (tag 'Paperless').",
+  upd_night: "I understand: nightly builds are less tested. I will review my bookings afterwards (tag 'paperledger').",
   upd_start: "Start update",
   upd_close: "Close",
   upd_started: "Update started - log:",
@@ -8539,7 +8562,7 @@ en: {
   bu_rename_title: "Rename",
   bu_delete_title: "Delete",
   note_title: "Update completed",
-  note_text: "Version {f} was updated to {t} on {d} (channel {c}). If in doubt, review your bookings (tag 'Paperless').",
+  note_text: "Version {f} was updated to {t} on {d} (channel {c}). If in doubt, review your bookings (tag 'paperledger').",
   note_chg: "Changelog (since the last version):",
   scan_btn: "Scan network (optional)",
   scanning: "Scanning the local /24 network ...",
@@ -8580,6 +8603,7 @@ en: {
   cat_sugg: "Suggestions",
   cat_all: "All categories",
   tag_lbl: "Tag for automatic bookings",
+  tag_hint: "Base tag for every booking. Each booking additionally gets the automatic source tag: paperless or mail.",
   reqtype_lbl: "Required document type (optional)",
   tz_lbl: "Timezone",
   wtok_lbl: "Webhook token",
@@ -8764,7 +8788,7 @@ en: {
   about_btn: "Info",
   about_close: "Close",
   about_title: "About Paperledger",
-  about_body: "<b>Version:</b> {version} (channel: {channel})<br><b>Code &amp; documentation:</b> <a href='https://github.com/Athanasie/paperledger' target='_blank'>github.com/Athanasie/paperledger</a><br><b>Community &amp; support:</b> <a href='https://discord.gg/xyuwy6znat' target='_blank'>discord.gg/xyuwy6znat</a><hr><b>Privacy:</b> All data stays in the container. There is no connection to developers or third parties - the only communication runs between your own services (Paperless-ngx, bookkeeping, mail server). No tracking, no outbound error reports.<br><br><b>Status:</b> Beta software. The core features work, but wrong, missing or duplicate bookings can occur - review the bookings with the tag 'Paperless' before closing the month. No warranty; see the LICENSE file.<br><br><b>Licenses and credits:</b><ul><li>Paperledger (paperledger.py, installer, tests, documentation): MIT license, Copyright (c) 2026 Athanasie - full text in the LICENSE file in the repository</li><li>Python standard library: PSF license, Python Software Foundation</li><li>poppler-utils (PDF processing in the container): GPL-2.0, The Poppler Developers</li><li>ezBookkeeping, SparkyBudget, Paperless-ngx, Firefly III, Nextcloud are independent projects of their respective owners; Paperledger is not affiliated with them</li><li>All code and documentation in this project were written entirely by an AI assistant (Mistral AI, agent 'Mistral Vibe'); details in the NOTICE file in the repository</li></ul>",
+  about_body: "<b>Version:</b> {version} (channel: {channel})<br><b>Code &amp; documentation:</b> <a href='https://github.com/Athanasie/paperledger' target='_blank'>github.com/Athanasie/paperledger</a><br><b>Community &amp; support:</b> <a href='https://discord.gg/xyuwy6znat' target='_blank'>discord.gg/xyuwy6znat</a><hr><b>Privacy:</b> All data stays in the container. There is no connection to developers or third parties - the only communication runs between your own services (Paperless-ngx, bookkeeping, mail server). No tracking, no outbound error reports.<br><br><b>Status:</b> Beta software. The core features work, but wrong, missing or duplicate bookings can occur - review the bookings with the tag 'paperledger' before closing the month. No warranty; see the LICENSE file.<br><br><b>Licenses and credits:</b><ul><li>Paperledger (paperledger.py, installer, tests, documentation): MIT license, Copyright (c) 2026 Athanasie - full text in the LICENSE file in the repository</li><li>Python standard library: PSF license, Python Software Foundation</li><li>poppler-utils (PDF processing in the container): GPL-2.0, The Poppler Developers</li><li>ezBookkeeping, SparkyBudget, Paperless-ngx, Firefly III, Nextcloud are independent projects of their respective owners; Paperledger is not affiliated with them</li><li>All code and documentation in this project were written entirely by an AI assistant (Mistral AI, agent 'Mistral Vibe'); details in the NOTICE file in the repository</li></ul>",
   mi_forced: "{n} mail(s) checked, {m} booked.",
   mi_tested: "{n} mail(s) analysed - nothing was booked, no flags set.",
   mi_notready: "Note: the mailbox (IMAP) is not configured - set it up on the 'Mail' sub-page first.",
@@ -9905,8 +9929,9 @@ function catSectionHtml(){
 }
 
 function docFieldsHtml(){
-  return '<div class="row"><div><label>' + t("tag_lbl") + '</label><input type="text" id="tag" value="Paperless"></div>' +
-   '<div><label>' + t("reqtype_lbl") + '</label><input type="text" id="reqtype" placeholder="Rechnung"></div></div>';
+  return '<div class="row"><div><label>' + t("tag_lbl") + '</label><input type="text" id="tag" value="paperledger"></div>' +
+   '<div><label>' + t("reqtype_lbl") + '</label><input type="text" id="reqtype" placeholder="Rechnung"></div></div>' +
+   '<div class="hint">' + t("tag_hint") + '</div>';
 }
 
 function wtokHtml(){
@@ -10672,7 +10697,7 @@ function cfg(){
   if (el("defcat"))
     c.default_category = ((data.categories || []).find(x =>
       String(x.id) === String(el("defcat").value)) || {}).bare || "";
-  set("tag_name", val("tag", v => v.trim() || "Paperless"));
+  set("tag_name", val("tag", v => v.trim() || "paperledger"));
   set("required_document_type", val("reqtype", v => v.trim()));
   // Buchungs-Verhalten: im Assistenten die Wizard-Felder (tz/dry/...),
   // im Betrieb die Allgemein-Seite (genTz/genDry/...). setAny nimmt das
@@ -11208,7 +11233,7 @@ function prefillForm(){
     setChk("ebkAtt", c.ebk_attachments);
     setChk("genAtt", c.ebk_attachments);
   }
-  setVal("tag", c.tag_name || "Paperless");
+  setVal("tag", c.tag_name || "paperledger");
   setVal("reqtype", c.required_document_type || "");
   setVal("tz", c.timezone || "Europe/Berlin");
   setVal("genTz", c.timezone || "Europe/Berlin");
@@ -11654,7 +11679,7 @@ class Handler(BaseHTTPRequestHandler):
                     "firefly_default_category": env_read("FIREFLY_DEFAULT_CATEGORY") or "",
                     "default_category": env_read("EBK_DEFAULT_CATEGORY"),
                     "category_map": env_read("CATEGORY_MAP") or "[]",
-                    "tag_name": env_read("EBK_TAG_NAME") or "Paperless",
+                    "tag_name": tag_name_read(),
                     "required_document_type": env_read("REQUIRED_DOCUMENT_TYPE") or "",
                     "timezone": env_read("EBK_TIMEZONE") or "Europe/Berlin",
                     "amount_strict": (env_read("AMOUNT_STRICT") or "true").lower() != "false",
@@ -12338,7 +12363,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0z' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0aa' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

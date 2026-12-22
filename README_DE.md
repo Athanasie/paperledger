@@ -32,7 +32,7 @@ Brückendienst (dieses Skript)
    |  4. Buchung über die ezBookkeeping-REST-API und/oder SparkyBudget
    |     anlegen — je Instanz und je Absender
       v
-ezBookkeeping / SparkyBudget (Ausgangsbuchung mit Tag "Paperless")
+ezBookkeeping / SparkyBudget (Ausgangsbuchung mit Tag "paperledger")
 ```
 
 ## Eigenschaften
@@ -50,8 +50,9 @@ ezBookkeeping / SparkyBudget (Ausgangsbuchung mit Tag "Paperless")
 - Konservativ: wird kein Betrag gefunden, wird nicht gebucht, sondern
   geloggt; ein optionaler Betrags-Limit (`MAX_BOOKING_EUR`) lehnt
   unplausible Beträge ab
-- Alle automatisch erzeugten Buchungen erhalten ein Tag (Standard: "Paperless")
-  und einen Kommentar mit Referenz auf Dokument oder Mail
+- Alle automatisch erzeugten Buchungen erhalten zwei Tags — den Basis-Tag
+  (Standard: "paperledger") und den Quellen-Tag ("paperless" oder "mail") —
+  sowie einen Kommentar mit Referenz auf Dokument oder Mail
 - Einrichtungsseite mit E-Mail-Login, optionaler 2FA (TOTP), weiteren
   Accounts mit feinen Rechten, Backups, Auto-Updates, einem Reset
   und einer optionalen periodischen Info-Mail (gebuchte Rechnungen,
@@ -276,7 +277,7 @@ Kopieren Sie `.env.example` zu `.env` und tragen Sie Ihre Werte ein:
 | `FIREFLY_ACCOUNT_ID` | ja\* | Firefly-III-Konto (Asset), auf das gebucht wird |
 | `FIREFLY_DEFAULT_CATEGORY` | nein | Firefly-III-Kategorie für nicht zugeordnete Absender |
 | `CATEGORY_MAP` | nein | JSON: Absender-Regeln mit Kategorie (und bei Bedarf Konto, Ziel und Sparky-Kategorie); wird von der Einrichtungsseite aus der Absender-Zuordnung erzeugt (siehe unten) |
-| `EBK_TAG_NAME` | nein | Tag für Auto-Buchungen (Standard: `Paperless`; wird bei Bedarf angelegt) |
+| `EBK_TAG_NAME` | nein | Basis-Tag für Auto-Buchungen (Standard: `paperledger`; wird bei Bedarf angelegt); jede Buchung erhält zusätzlich den Quellen-Tag `paperless` oder `mail`; der alte Standard "Paperless" wird automatisch migriert |
 | `EBK_TIMEZONE` | nein | Zeitzone (Standard: `Europe/Berlin`) |
 | `REQUIRED_DOCUMENT_TYPE` | nein | Zusätzliche Prüfung des Dokumenttyps aufseiten der Brücke |
 | `MAX_BOOKING_EUR` | nein | Obergrenze je Buchung (Standard `0` = aus); größere Beträge werden nur geloggt |
@@ -616,7 +617,8 @@ ezBookkeeping-Tokens (1–365 Tage).
 2. Lassen Sie den Standard `AMOUNT_STRICT=true` aktiviert. Rechnungen ohne
    erkannten Betrag landen dann bewusst nicht in der Buchhaltung, sondern
    nur im Log.
-3. Prüfen Sie vor dem Monatsabschluss die Buchungen mit dem Tag `Paperless`.
+3. Prüfen Sie vor dem Monatsabschluss die Buchungen mit dem Tag `paperledger`
+   (und dem Quellen-Tag `paperless`/`mail`).
    Die Kommentarzeile enthält die Paperless-Dokument-ID und den Titel, sodass
    jede Buchung dem Beleg eindeutig zugeordnet werden kann.
 4. Ordnen Sie Ihren wiederkehrenden Rechnungsstellern auf der

@@ -73,7 +73,9 @@ class MockHandler(BaseHTTPRequestHandler):
                     {"id": "200", "name": "Sonstiges", "subCategories": []},
                 ], "success": True})
             elif self.path == "/api/v1/transaction/tags/list.json":
-                self._send({"result": [{"id": "501", "name": "Paperless"}],
+                self._send({"result": [{"id": "501", "name": "paperledger"},
+                                       {"id": "502", "name": "paperless"},
+                                       {"id": "503", "name": "mail"}],
                             "success": True})
             else:
                 self._send({"error": "not found"}, 404)
@@ -193,7 +195,8 @@ def main():
             check("Payload: Betrag in Cent", p.get("sourceAmount") == 14387, str(p))
             check("Payload: Kategorie-ID 101", p.get("categoryId") == "101", str(p))
             check("Payload: Konto-ID", p.get("sourceAccountId") == "acc-1", str(p))
-            check("Payload: Tag-ID 501", p.get("tagIds") == ["501"], str(p))
+            check("Payload: Tag-IDs paperledger + paperless",
+                  p.get("tagIds") == ["501", "502"], str(p))
             check("Payload: Kommentar enthaelt Paperless-Referenz",
                   "Paperless #1" in p.get("comment", ""), str(p))
 
@@ -202,6 +205,52 @@ def main():
         check("Zweiter Webhook -> duplicate", status == 200 and body.get("status") == "duplicate",
               str((status, body)))
         check("Keine zweite Buchung gesendet", len(received_add_payloads) == 1)
+
+        # 5. Konfiguration: Kategorie-Pflicht nur, wenn ezBookkeeping
+        #    ein aktives Ziel ist (firefly/sparky starten ohne)
+        import paperledger as pl_mod
+        _keys = ("BOOKING_TARGET", "EBK_DEFAULT_CATEGORY", "CATEGORY_MAP",
+                 "PAPERLESS_ENABLED", "EBK_URL", "EBK_TOKEN", "EBK_ACCOUNT_ID",
+                 "FIREFLY_URL", "FIREFLY_TOKEN", "FIREFLY_ACCOUNT_ID",
+                 "WEBHOOK_TOKEN")
+        _saved = {k: os.environ.get(k) for k in _keys}
+        try:
+            os.environ["PAPERLESS_ENABLED"] = "false"
+            os.environ["WEBHOOK_TOKEN"] = "test-wtok"
+            os.environ.pop("EBK_DEFAULT_CATEGORY", None)
+            os.environ.pop("CATEGORY_MAP", None)
+            os.environ["FIREFLY_URL"] = "http://127.0.0.1:9"
+            os.environ["FIREFLY_TOKEN"] = "fftok"
+            os.environ["FIREFLY_ACCOUNT_ID"] = "1"
+            os.environ["BOOKING_TARGET"] = "firefly"
+            try:
+                pl_mod.Config()
+                check("Config: firefly ohne EBK-Kategorie startet", True)
+            except pl_mod.ConfigError as e:
+                check("Config: firefly ohne EBK-Kategorie startet", False, str(e))
+            os.environ["BOOKING_TARGET"] = "ebk"
+            os.environ["EBK_URL"] = "http://127.0.0.1:9"
+            os.environ["EBK_TOKEN"] = "tok"
+            os.environ["EBK_ACCOUNT_ID"] = "1"
+            try:
+                pl_mod.Config()
+                check("Config: ebk ohne Kategorie abgewiesen", False, "kein Fehler")
+            except pl_mod.ConfigError as e:
+                check("Config: ebk ohne Kategorie abgewiesen",
+                      "CATEGORY_MAP" in str(e), str(e))
+            os.environ["CATEGORY_MAP"] = json.dumps(
+                [{"category": "Strom", "match": ["Stadtwerke"]}])
+            try:
+                pl_mod.Config()
+                check("Config: ebk mit Absender-Regel startet", True)
+            except pl_mod.ConfigError as e:
+                check("Config: ebk mit Absender-Regel startet", False, str(e))
+        finally:
+            for _k, _v in _saved.items():
+                if _v is None:
+                    os.environ.pop(_k, None)
+                else:
+                    os.environ[_k] = _v
     finally:
         bridge.terminate()
         try:

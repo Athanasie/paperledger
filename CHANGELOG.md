@@ -115,6 +115,15 @@ and this project adheres to
   kept, retries never duplicate), the per-sender booking target, and
   how the SparkyBudget login without API token works.
 
+### Changed
+- **Two tags per booking**: every booking now carries the base tag
+  `paperledger` (default of `EBK_TAG_NAME`) plus a source tag -
+  `paperless` for webhook documents or `mail` for mail imports.
+  Previously every booking got the single tag "Paperless", regardless
+  of its source. The old default is migrated automatically (a stored
+  `Paperless` becomes `paperledger`); existing bookings keep their
+  old tags. Firefly III bookings receive both tags as well;
+  SparkyBudget has no tags.
 ### Added
 - **Info mail (report)**: under Settings -> Mail you can now have
   Paperledger send a periodic info mail to the "error mail to"

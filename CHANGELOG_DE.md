@@ -121,6 +121,16 @@ und dieses Projekt folgt
   Wiederholungen erzeugen nie Doppelungen), das Buchungsziel je Absender
   und wie der SparkyBudget-Login ohne API-Token funktioniert.
 
+### Geändert
+- **Zwei Tags je Buchung**: Jede Buchung trägt jetzt den Basis-Tag
+  `paperledger` (Standard von `EBK_TAG_NAME`) plus einen Quellen-Tag -
+  `paperless` für Webhook-Dokumente oder `mail` für Mail-Buchungen.
+  Zuvor bekam jede Buchung pauschal das einzelne Tag "Paperless",
+  egal aus welcher Quelle sie stammte. Der alte Standard wird
+  automatisch migriert (ein gespeichertes `Paperless` wird zu
+  `paperledger`); bestehende Buchungen behalten ihre alten Tags.
+  Auch Firefly-III-Buchungen erhalten beide Tags; SparkyBudget hat
+  keine Tags.
 ### Hinzugefügt
 - **Info-Mail (Protokoll)**: Unter Einstellungen -> Mail kann
   Paperledger jetzt periodisch eine Info-Mail an die Adresse aus

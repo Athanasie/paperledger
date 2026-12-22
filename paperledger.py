@@ -152,7 +152,14 @@ class Config:
                         "gesetzt (Buchungsziel %s)."
                         % (name, self.booking_target))
         self.default_category = os.environ.get("EBK_DEFAULT_CATEGORY", "").strip()
-        self.tag_name = os.environ.get("EBK_TAG_NAME", "Paperless").strip() or "Paperless"
+        # Basis-Tag aller Buchungen: 'paperledger'. Der fruehere Standard
+        # 'Paperless' (altes Ein-Tag-Schema) wird als Altlast migriert -
+        # jede Buchung erhaelt zusaetzlich noch den Quellen-Tag
+        # ('paperless' oder 'mail').
+        self.tag_name = (os.environ.get("EBK_TAG_NAME", "").strip()
+                         or "paperledger")
+        if self.tag_name.lower() == "paperless":
+            self.tag_name = "paperledger"
         self.required_document_type = os.environ.get("REQUIRED_DOCUMENT_TYPE", "").strip()
         self.state_db = os.environ.get("STATE_DB", "state.db")
         self.dry_run = os.environ.get("DRY_RUN", "").strip().lower() in ("1", "true", "yes", "on")
@@ -1018,7 +1025,7 @@ class FireflyIII:
     def add_expense(self, amount_cents: int, when: datetime,
                     category_name: str, account_id: str,
                     description: str, payee: str, comment: str,
-                    tag: str = "Paperless") -> str:
+                    tags=None) -> str:
         """Legt eine Ausgabe (withdrawal) an und liefert die Transaktions-
         ID. Der Absender wird als Gegenkonto (expense account) benannt -
         Firefly III legt fehlende Gegenkonten selbst an."""
@@ -1030,7 +1037,7 @@ class FireflyIII:
             "source_id": str(account_id),
             "destination_name": payee or "Paperledger",
             "notes": comment,
-            "tags": [tag],
+            "tags": [t for t in (tags or ["paperledger"]) if t],
         }
         if category_name:
             tx["category_name"] = category_name
@@ -1616,10 +1623,11 @@ def process_document(cfg: Config, state: State, backends: dict,
                             category_name,
                             ", ".join(sorted(categories)) or "-"))
                 tag_id = backends["ebk"].ensure_tag(cfg.tag_name)
+                src_tag_id = backends["ebk"].ensure_tag("paperless")
                 txids["ebk"] = backends["ebk"].add_expense(
                     amount_cents=amount_cents, when=when,
                     category_id=category_id, account_id=account_id,
-                    tag_ids=[tag_id], comment=comment,
+                    tag_ids=[tag_id, src_tag_id], comment=comment,
                     picture_ids=picture_ids)
             elif tgt == "sparky":
                 if category_name and category_name.lower() not in \
@@ -1646,7 +1654,8 @@ def process_document(cfg: Config, state: State, backends: dict,
                     account_id=account_id,
                     description=title or "Paperless #%d" % doc_id,
                     payee=correspondent or "unbekannter Absender",
-                    comment=comment, tag=cfg.tag_name)
+                    comment=comment,
+                    tags=[cfg.tag_name, "paperless"])
             booked_now.append(tgt)
     except Exception:
         # Teilerfolg sichern: bereits gebuchte Ziele bleiben gebucht -
@@ -2470,10 +2479,11 @@ def process_mail(cfg: Config, state: State, backends, msg,
                         "Kategorie '%s' existiert nicht in ezBookkeeping."
                         % category_name, http_status=500)
                 tag_id = backends["ebk"].ensure_tag(cfg.tag_name)
+                src_tag_id = backends["ebk"].ensure_tag("mail")
                 txids["ebk"] = backends["ebk"].add_expense(
                     amount_cents=amount_cents, when=when,
                     category_id=category_id, account_id=account_id,
-                    tag_ids=[tag_id], comment=comment,
+                    tag_ids=[tag_id, src_tag_id], comment=comment,
                     picture_ids=picture_ids)
             elif tgt == "sparky":
                 if category_name and category_name.lower() not in \
@@ -2500,7 +2510,8 @@ def process_mail(cfg: Config, state: State, backends, msg,
                     account_id=account_id,
                     description=subject or "(ohne Betreff)",
                     payee=from_addr or subject or "unbekannter Absender",
-                    comment=comment, tag=cfg.tag_name)
+                    comment=comment,
+                    tags=[cfg.tag_name, "mail"])
             booked_now.append(tgt)
     except Exception:
         if booked_now:
