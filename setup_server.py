@@ -4066,7 +4066,7 @@ de: {
   tz_lbl: "Zeitzone",
   wtok_lbl: "Webhook-Token",
   wgen: "Webhook-Token erzeugen",
-  dry_lbl: "Mit DRY_RUN=true starten (nur loggen, nicht buchen)",
+  dry_lbl: "Demo-Modus (DRY_RUN=true): nur loggen, keine echten Buchungen",
   strict_lbl: "AMOUNT_STRICT (nur an Schl\u00fcsselw\u00f6rter gebundene Betr\u00e4ge)",
   max_lbl: "Maximalbetrag pro Buchung (EUR, 0 = aus)",
   max_hint: "Buchungen über diesem Betrag werden NICHT gebucht, sondern nur protokolliert - als Rückhalter gegen falsch erkannte Beträge.",
@@ -4083,6 +4083,8 @@ de: {
   del_test_lbl: "0,01-EUR-Testbuchung danach wieder l\u00f6schen",
   ctest_btn: "Verbindungstest ausf\u00fchren (Paperless-Lesezugriff + 0,01-EUR-Testbuchung)",
   ctest_run: "Verbindungstest l\u00e4uft ...",
+  ctest_timeout: "Verbindungstest abgebrochen: keine Antwort vom Einrichtungsserver (Timeout nach 120 s). Bitte pr\u00fcfen, ob die Ziele erreichbar sind, und das Log kontrollieren.",
+  ctest_err: "Verbindungstest fehlgeschlagen:",
   ct_pp: "Paperless-Lesezugriff", ct_ok: "OK", ct_fail: "FEHLGESCHLAGEN",
   ct_book: "Testbuchung", ct_created: "erstellt (ID {i})", ct_del: "wieder gel\u00f6scht", ct_nodel: "NICHT gel\u00f6scht (bitte manuell entfernen)",
   cat_used: "Testbuchung nutzt Kategorie '{c}' (Standardkategorie nicht gesetzt oder keine Unterkategorie - erste verf\u00fcgbare Unterkategorie verwendet).",
@@ -4108,7 +4110,7 @@ de: {
   log_export: "Exportieren (anonymisiert)",
   log_export_hint: "L\u00e4dt das Protokoll als Textdatei herunter - IP-Adressen, Domains und E-Mail-Adressen werden automatisch anonymisiert ([IP-n], [Host-n], [E-Mail-n]).",
   log_none: "Noch keine Eintr\u00e4ge - der Dienst hat bisher keine Vorg\u00e4nge protokolliert.",
-  log_dry: "Achtung: Der Dienst l\u00e4uft im Dry-Run - es werden keine Buchungen erzeugt.",
+  log_dry: "Achtung: Der Dienst l\u00e4uft im Demo-Modus (DRY_RUN) - es werden keine Buchungen erzeugt.",
   log_cols: ["Zeit", "Vorgang"],
   mail_section: "Mail",
   set_back: "Schlie\u00dfen",
@@ -4214,7 +4216,7 @@ de: {
   perm_log: "Protokoll",
   perm_mailimport: "Mail-Import",
   mi_nav: "Mail-Import",
-  mi_hint: "Der Brückendienst prüft das Postfach im Intervall auf neue Rechnungsmails und bucht Betrag und Datum aus dem <b>Mailtext</b> direkt ins Buchungsziel (Kategorie und Konto je Absender, Dry-Run gilt auch hier). PDF-Anhänge werden je nach Modus nach Paperless-ngx hochgeladen. <b>Blacklist</b> und <b>Betreff-Keywords</b> schraenken ein, was verarbeitet wird - Keywords greifen immer, mit Standard-Begriffen als Voreinstellung.",
+  mi_hint: "Der Brückendienst prüft das Postfach im Intervall auf neue Rechnungsmails und bucht Betrag und Datum aus dem <b>Mailtext</b> direkt ins Buchungsziel (Kategorie und Konto je Absender, der Demo-Modus gilt auch hier). PDF-Anhänge werden je nach Modus nach Paperless-ngx hochgeladen. <b>Blacklist</b> und <b>Betreff-Keywords</b> schraenken ein, was verarbeitet wird - Keywords greifen immer, mit Standard-Begriffen als Voreinstellung.",
   mi_enabled: "Mail-Import aktivieren",
   mi_interval: "Prüf-Intervall in Sekunden (min. 60)",
   mi_mode: "Verarbeitung von PDF-Anhängen",
@@ -4471,7 +4473,7 @@ en: {
   tz_lbl: "Timezone",
   wtok_lbl: "Webhook token",
   wgen: "Generate webhook token",
-  dry_lbl: "Start with DRY_RUN=true (log only, no bookings)",
+  dry_lbl: "Demo mode (DRY_RUN=true): log only, no real bookings",
   strict_lbl: "AMOUNT_STRICT (only keyword-bound amounts)",
   max_lbl: "Maximum per booking (EUR, 0 = off)",
   max_hint: "Bookings above this amount are NOT booked, only logged - a safety net against wrongly detected amounts.",
@@ -4488,6 +4490,8 @@ en: {
   del_test_lbl: "Delete the 0.01 EUR test booking afterwards",
   ctest_btn: "Run connection test (Paperless read access + 0.01 EUR test booking)",
   ctest_run: "Running connection test ...",
+  ctest_timeout: "Connection test aborted: no response from the setup server (timeout after 120 s). Check that the targets are reachable and inspect the log.",
+  ctest_err: "Connection test failed:",
   ct_pp: "Paperless read", ct_ok: "OK", ct_fail: "FAILED",
   ct_book: "Test booking", ct_created: "created (ID {i})", ct_del: "deleted again", ct_nodel: "NOT deleted (please remove manually)",
   cat_used: "Test booking uses category '{c}' (default category not set or not a sub-category - first available sub-category was used).",
@@ -4513,7 +4517,7 @@ en: {
   log_export: "Export (anonymized)",
   log_export_hint: "Downloads the activity log as a text file - IP addresses, domains and e-mail addresses are anonymized automatically ([IP-n], [Host-n], [E-Mail-n]).",
   log_none: "No entries yet - the service has not logged any activity so far.",
-  log_dry: "Note: the service runs in dry-run mode - no bookings are created.",
+  log_dry: "Note: the service runs in demo mode (DRY_RUN) - no bookings are created.",
   log_cols: ["Time", "Event"],
   mail_section: "Mail",
   set_back: "Close",
@@ -4619,7 +4623,7 @@ en: {
   perm_log: "Log",
   perm_mailimport: "Mail import",
   mi_nav: "Mail import",
-  mi_hint: "The bridge service checks the mailbox at the interval for new invoice mails and books amount and date from the <b>mail text</b> directly into the booking target (category and account per correspondent; dry-run applies here too). Depending on the mode, PDF attachments are uploaded to Paperless-ngx. <b>Blacklist</b> and <b>subject keywords</b> restrict what gets processed - keywords always apply, with default terms preselected.",
+  mi_hint: "The bridge service checks the mailbox at the interval for new invoice mails and books amount and date from the <b>mail text</b> directly into the booking target (category and account per correspondent; demo mode applies here too). Depending on the mode, PDF attachments are uploaded to Paperless-ngx. <b>Blacklist</b> and <b>subject keywords</b> restrict what gets processed - keywords always apply, with default terms preselected.",
   mi_enabled: "Enable the mail import",
   mi_interval: "Check interval in seconds (min. 60)",
   mi_mode: "How to handle PDF attachments",
@@ -6718,7 +6722,7 @@ function updateSummary(){
     "Paperless:     " + (c.paperless_url || "") + "\n" +
     tgtLine + "\n" +
     "Account ID:    " + (c.account_id || "") + "\n" +
-    "Dry-Run:       " + (c.dry_run ? "yes" : "no") + "\n" +
+    "Demo-Modus:    " + (c.dry_run ? "ja" : "nein") + "\n" +
     "Token bis:     " + (c.ebk_token_expiry ? c.ebk_token_expiry + " (" + (document.getElementById("tokExp").value || "?") + "d)" : "-") + "\n" +
     "Webhook token: " + (c.webhook_token ? "(set)" :
       ((data.state || {}).configured ? "(kept)" : "(missing)")) + "\n" +
@@ -6785,7 +6789,24 @@ async function ctest(){
   if (!st) return;
   const delEl = document.getElementById("delTest");
   st.textContent = t("ctest_run");
-  const r = await api("/api/test", {keep: !(delEl || {}).checked});
+  let r = null;
+  try {
+    // Schutz gegen haengende Tests: Der Verbindungstest soll maximal
+    // 120 s laufen - danach gibt es eine klare Fehlermeldung statt
+    // einem endlos laufenden "Verbindungstest laeuft ...".
+    r = await Promise.race([
+      api("/api/test", {keep: !(delEl || {}).checked}),
+      new Promise((_, rej) =>
+        setTimeout(() => rej(new Error("__timeout__")), 120000))
+    ]);
+  } catch (e) {
+    if (String(e.message) === "not logged in") throw e;
+    st.className = "status err";
+    st.textContent = String(e.message) === "__timeout__"
+      ? t("ctest_timeout")
+      : t("ctest_err") + " " + String(e.message || e);
+    return;
+  }
   let extra = "";
   if (r.category_used) extra = " " + tf("cat_used", {c: r.category_used});
   if (r.error){ st.className = "status err"; st.textContent = r.error + extra; return; }

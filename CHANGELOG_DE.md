@@ -353,6 +353,16 @@ und dieses Projekt folgt
   faellt jetzt bei fehlender URL/Token im Request auf die gespeicherten
   .env-Werte zurueck, wie es die Checks fuer ezBookkeeping,
   SparkyBudget, Firefly III und die Absender bereits taten.
+- **Verbindungstest kann nicht mehr still haengen**: Der Test bricht
+  nach 120 s ohne Antwort mit klarer Meldung ab, Netzwerk-/JS-Fehler
+  erscheinen ebenfalls in der Statuszeile - vorher blieb der Stand
+  endlos bei "Verbindungstest laeuft ...".
+- **"Dry-Run" heisst jetzt "Demo-Modus"**: Der Anzeigename des Modus
+  ist ueberall in UI und READMEs "Demo-Modus"; der Haken unter
+  Einstellungen -> Allgemein -> Buchungs-Verhalten liest sich jetzt
+  "Demo-Modus (DRY_RUN=true): nur loggen, keine echten Buchungen" -
+  damit ist auch klar, dass er sich AUSSERHALB des Assistenten
+  ein- und ausschalten laesst. Die .env-Variable bleibt DRY_RUN.
 
 ## [0.1.0] - 2026-12-20
 

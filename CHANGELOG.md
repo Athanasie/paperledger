@@ -332,6 +332,16 @@ and this project adheres to
   server-side check now falls back to the stored .env values when the
   request comes without URL/token, like the ezBookkeeping, SparkyBudget,
   Firefly III and correspondents checks already did.
+- **Connection test can no longer hang silently**: the test now aborts
+  with a clear message after 120 seconds without a response, and
+  network/JS errors are shown in the status line as well - previously
+  the status stayed at "Running connection test ..." forever.
+- **"Dry-run" renamed to "demo mode"**: the mode's display name is
+  "Demo-Modus" (German) / "demo mode" (English) everywhere in the UI
+  and READMEs; the checkbox under Settings -> General -> booking
+  behaviour now reads "Demo mode (DRY_RUN=true): log only, no real
+  bookings" - making it clear it can also be switched off OUTSIDE the
+  first-run wizard. The .env variable stays DRY_RUN.
 
 ## [0.1.0] - 2026-12-20
 

@@ -81,7 +81,7 @@ Workflow-Anleitung**
 
 **Einstellungen - Allgemein: Sprache, Erscheinungsbild, Warnfrist für
 den Token und das Buchungs-Verhalten (Zeitzone, Betrags-Limit,
-Dry-Run, strenge Beträge, Beleg-Anhänge)**
+Demo-Modus (DRY_RUN), strenge Beträge, Beleg-Anhänge)**
 ![Einstellungen: Allgemein](docs/img/settings-general.png)
 
 **Einstellungen - Dienste -> Auswahl: Quellen (Paperless-ngx,
@@ -391,7 +391,7 @@ alles vollständig automatisch:
     Buchungsverlauf, Backups und Auto-Update-Timer)
   - Protokoll: das eigene Journal des Brückendienstes (journalctl) —
     empfangene Webhooks, verarbeitete oder übersprungene Dokumente,
-    Buchungen bzw. Dry-Run-Notizen und Fehler; es werden keine Daten aus
+    Buchungen bzw. Demo-Modus-Notizen und Fehler; es werden keine Daten aus
     Paperless-ngx oder ezBookkeeping gelesen
   - Schritt-für-Schritt-Anleitung für den Paperless-ngx-Workflow
 - Alternative ohne Oberfläche: `--env-file .env` spielt eine bestehende

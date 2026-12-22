@@ -79,7 +79,7 @@ the workflow instructions**
 ![History](docs/img/history.png)
 
 **Settings - general: language, appearance, token expiry warning and the
-booking behaviour (time zone, per-booking limit, dry-run, strict
+booking behaviour (time zone, per-booking limit, demo mode, strict
 amounts, receipt attachments)**
 ![Settings: general](docs/img/settings-general.png)
 
@@ -368,7 +368,7 @@ small unprivileged Debian 12 LXC and installs everything:
     first-run setup (accounts stay; opt-ins for mail account, booking
     history, backups and the auto-update timer)
   - activity log: the bridge service's own journal (journalctl) — webhooks
-    received, documents processed or skipped, bookings/dry-run notes and
+    received, documents processed or skipped, bookings/demo-mode notes and
     errors; nothing is read from Paperless-ngx or ezBookkeeping
   - step-by-step instructions for the Paperless-ngx workflow
 - headless alternative: `--env-file .env` deploys an existing .env and
