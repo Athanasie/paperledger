@@ -121,6 +121,24 @@ und dieses Projekt folgt
   Wiederholungen erzeugen nie Doppelungen), das Buchungsziel je Absender
   und wie der SparkyBudget-Login ohne API-Token funktioniert.
 
+### Hinzugefügt
+- **Info-Mail (Protokoll)**: Unter Einstellungen -> Mail kann
+  Paperledger jetzt periodisch eine Info-Mail an die Adresse aus
+  "Fehler-Mail an" senden - niemals / täglich / wöchentlich /
+  monatlich. Vier Checkboxen wählen den Inhalt aus: Protokoll der
+  seit der letzten Mail gebuchten Rechnungen, Statistiken,
+  durchgeführte und ausstehende Updates (Version, Kanal, letztes
+  Update, Update-Journal) sowie wichtige Log-Einträge (Warnungen
+  und Fehler). Ein Nightly-Testbutton versendet die Mail sofort,
+  ohne den Zeitplan zu beeinflussen.
+### Behoben
+- **Ignorierte Mails bleiben ungelesen**: Der Mail-Import rief Mails
+  per RFC822-IMAP-Fetch ab, den die meisten Server implizit als
+  gelesen markieren - am Ende war jede Mail im Posteingang gelesen,
+  auch keine-Rechnung-Mails, die korrekt verworfen wurden. Der
+  Import liest jetzt per BODY.PEEK; nur wirklich gebuchte oder
+  hochgeladene Mails werden markiert, ignorierte und übersprungene
+  behalten ihren ungelesenen Zustand.
 ### Behoben
 - **Absturz-Schleife nach schneller Einrichtung**: Die Bruecke
   verweigerte den Start mit "Weder EBK_DEFAULT_CATEGORY noch

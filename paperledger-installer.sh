@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0y"
+VERSION="0.1.0z"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -2474,6 +2474,16 @@ class State:
                 "SELECT value FROM counters WHERE name = ?", (name,)).fetchone()
         return int(row[0]) if row and row[0] is not None else 0
 
+    def counter_set(self, name: str, value: int) -> None:
+        """Zaehler auf einen festen Wert setzen (z. B. Zeitstempel der
+        zuletzt versendeten Info-Mail)."""
+        with self.lock:
+            self.conn.execute(
+                "INSERT INTO counters VALUES (?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET value = ?",
+                (name, value, value))
+            self.conn.commit()
+
 
 # ---------------------------------------------------------------------------
 # Verarbeitungslogik
@@ -3088,6 +3098,213 @@ def notify_error(state, context: str, exc_text: str) -> None:
         LOG.warning("Fehler-Mail konnte nicht gesendet werden: %s", exc)
 
 
+# ---------------------------------------------------------------------------
+# Info-Mail (Protokoll): gebuchte Rechnungen, Statistik, Updates, Log
+# ---------------------------------------------------------------------------
+
+def _digest_flag(name: str, default: str = "false") -> bool:
+    return (os.environ.get(name) or default).strip().lower() \
+        in ("1", "true", "yes", "on")
+
+
+def _digest_since(state: State) -> datetime:
+    """Zeitpunkt der letzten versendeten Info-Mail; ohne je gesendete
+    Mail greift der letzte Tag (die erste Mail ist nie leer)."""
+    ts = state.counter_get("digest_last_sent")
+    if ts > 0:
+        try:
+            return datetime.fromtimestamp(ts)
+        except (ValueError, OSError):
+            pass
+    return datetime.now() - timedelta(days=1)
+
+
+def _digest_version() -> str:
+    try:
+        with open(os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), "VERSION"),
+                "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return "?"
+
+
+def _digest_journal(since: datetime, units, pattern=None, limit=15):
+    """Journal-Zeilen seit einem Zeitpunkt (leer, wenn journalctl fehlt
+    oder fehlschlaegt - die Info-Mail bleibt trotzdem versendbar)."""
+    try:
+        cmd = ["journalctl", "--no-pager",
+               "--since", since.strftime("%Y-%m-%d %H:%M:%S")]
+        for u in units:
+            cmd += ["-u", u]
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        lines = [ln.rstrip() for ln in (out.stdout or "").splitlines()
+                 if ln.strip()]
+        if pattern:
+            lines = [ln for ln in lines if re.search(pattern, ln)]
+        return lines[-limit:]
+    except Exception:
+        return []
+
+
+def build_digest(state: State, since: datetime, test: bool = False):
+    """Betreff und Text der Info-Mail aus den aktivierten Bausteinen."""
+    since_s = since.strftime("%Y-%m-%d %H:%M")
+    parts = []
+    # --- Protokoll gebuchter Rechnungen (seit der letzten Mail) ---
+    if _digest_flag("DIGEST_BOOKINGS"):
+        lines = []
+        try:
+            cutoff = since.isoformat(timespec="seconds")
+            rows = []
+            with state.lock:
+                for booked_at, title, sender, cents, category in \
+                        state.conn.execute(
+                            "SELECT booked_at, subject, from_addr, "
+                            "amount_cents, category FROM mail_bookings "
+                            "WHERE booked_at >= ? ORDER BY booked_at",
+                            (cutoff,)).fetchall():
+                    rows.append((booked_at, title, sender, cents, category))
+                for booked_at, title, cents, category in \
+                        state.conn.execute(
+                            "SELECT booked_at, title, amount_cents, "
+                            "category FROM bookings "
+                            "WHERE booked_at >= ? ORDER BY booked_at",
+                            (cutoff,)).fetchall():
+                    rows.append((booked_at, title, "", cents, category))
+            rows.sort(key=lambda r: r[0] or "")
+            for booked_at, title, sender, cents, category in rows:
+                amount = "%.2f" % ((cents or 0) / 100.0)
+                info = title or "(ohne Betreff)"
+                if sender:
+                    info += " <%s>" % sender
+                lines.append("  %s  %s EUR  %s  |  %s" % (
+                    (booked_at or "")[:16], amount, category or "-", info))
+        except Exception as exc:
+            lines.append("  (Fehler beim Auslesen: %s)" % exc)
+        parts.append("== Gebuchte Rechnungen seit %s ==" % since_s)
+        parts.extend(lines if lines else ["  (keine)"])
+        parts.append("")
+    # --- Statistiken ---
+    if _digest_flag("DIGEST_STATS"):
+        try:
+            st = state.stats()
+            total = "%.2f" % ((st.get("total_cents") or 0) / 100.0)
+            stats_lines = [
+                "  Buchungen aus Paperless-ngx: %d" % st.get("bookings", 0),
+                "  Buchungen aus dem Mail-Import: %d" % st.get("mail_bookings", 0),
+                "  Summe insgesamt: %s EUR" % total,
+                "  Letzte Buchung: %s" % (st.get("last") or "-"),
+                "  Fehler (Zaehler): %d" % state.counter_get("errors"),
+            ]
+        except Exception as exc:
+            stats_lines = ["  (Fehler beim Auslesen: %s)" % exc]
+        parts.append("== Statistiken ==")
+        parts.extend(stats_lines)
+        parts.append("")
+    # --- Updates: durchgefehrt / ausstehend ---
+    if _digest_flag("DIGEST_UPDATES"):
+        up_lines = ["  Installierte Version: %s (Kanal: %s)" % (
+            _digest_version(),
+            (os.environ.get("UPDATE_CHANNEL") or "main").strip())]
+        try:
+            with open(os.path.join(
+                    os.path.dirname(os.path.abspath(__file__)),
+                    "update-notice"), "r", encoding="utf-8") as fh:
+                notice = dict(
+                    ln.split("=", 1) for ln in fh.read().splitlines()
+                    if "=" in ln)
+            if notice.get("from") and notice.get("to"):
+                up_lines.append("  Letztes Update: %s -> %s (%s)" % (
+                    notice.get("from"), notice.get("to"),
+                    notice.get("date", "?")))
+        except Exception:
+            pass
+        jl = _digest_journal(
+            since, ["paperledger-update", "paperledger-autoupdate"],
+            pattern=r"Update complete|rolled? ?back|New version|"
+                    r"health check failed|Kein Update|no update")
+        if jl:
+            up_lines.append("  Update-Journal seit %s:" % since_s)
+            up_lines += ["  " + ln for ln in jl]
+        parts.append("== Updates ==")
+        parts.extend(up_lines)
+        parts.append("")
+    # --- Wichtige Log-Eintraege (Warnungen und Fehler) ---
+    if _digest_flag("DIGEST_LOG"):
+        jl = _digest_journal(since, ["paperledger"], pattern=None, limit=20)
+        jl = [ln for ln in jl
+              if re.search(r"WARNING|ERROR|Failed|Traceback", ln)]
+        parts.append("== Wichtige Log-Eintraege seit %s ==" % since_s)
+        parts.extend(["  " + ln for ln in jl] if jl else ["  (keine)"])
+        parts.append("")
+    if not parts:
+        parts = ["(Kein Baustein aktiviert - in den Mail-Einstellungen "
+                 "laesst sich waehlen, was die Info-Mail enthalten soll.)", ""]
+    body = ("Paperledger Info-Mail\n"
+            "Zeitraum: seit %s\n"
+            "Version: %s\n\n%s" % (since_s, _digest_version(),
+                                   "\n".join(parts)))
+    subject = "Paperledger Info-Mail %s%s" % (
+        datetime.now().strftime("%Y-%m-%d"), " (Test)" if test else "")
+    return subject, body
+
+
+def send_digest(state: State, test: bool = False) -> dict:
+    """Info-Mail zusammenstellen und an notify_to senden. `test` versendet
+    sofort, ohne den Zeitstempel (und damit den Zeitraum) zu veraendern."""
+    ini = _ini_mail_section()
+    to = (ini.get("notify_to") or "").strip()
+    if not to:
+        return {"error": "kein Empfaenger: 'Fehler-Mail an' (notify_to) "
+                         "in den Mail-Einstellungen ist leer"}
+    subject, body = build_digest(state, _digest_since(state), test)
+    _mail_send_ini(ini, to, subject, body)
+    if not test:
+        state.counter_set("digest_last_sent", int(time.time()))
+    return {"ok": True, "to": to, "subject": subject}
+
+
+def digest_due(state: State, freq: str) -> bool:
+    """Faelligkeit: taeglich = neues Kalendertag, woechentlich = 7 Tage,
+    monatlich = neuer Kalendermonat seit der letzten Mail."""
+    last = state.counter_get("digest_last_sent")
+    now = datetime.now()
+    if last <= 0:
+        return True
+    last_dt = datetime.fromtimestamp(last)
+    if freq == "daily":
+        return last_dt.date() < now.date()
+    if freq == "weekly":
+        return (now - last_dt).days >= 7
+    if freq == "monthly":
+        return (last_dt.year, last_dt.month) != (now.year, now.month)
+    return False
+
+
+def digest_loop(cfg, state) -> None:
+    """Hintergrund-Thread der Info-Mail: prueft alle 10 Minuten, ob laut
+    DIGEST_FREQ eine neue faellig ist. Wie der Mail-Loop darf ein Fehler
+    hier den Thread nie still_toeten."""
+    while True:
+        try:
+            time.sleep(600)
+            freq = (os.environ.get("DIGEST_FREQ") or "never").strip().lower()
+            if freq not in ("daily", "weekly", "monthly"):
+                continue
+            if not digest_due(state, freq):
+                continue
+            r = send_digest(state)
+            if r.get("ok"):
+                LOG.info("Info-Mail versendet an %s (Haeufigkeit: %s).",
+                         r.get("to"), freq)
+            else:
+                LOG.warning("Info-Mail nicht versendet: %s",
+                            r.get("error"))
+        except Exception as exc:
+            LOG.warning("Info-Mail fehlgeschlagen: %s", exc)
+
+
 def mail_pdf_attachment(msg):
     """Ersten PDF-Anhang als (Dateiname, Bytes) liefern oder None."""
     for part in (msg.walk() if msg.is_multipart() else (msg,)):
@@ -3354,7 +3571,12 @@ def mail_run_once(cfg: Config, state: State, backends, mark_seen: bool = True,
         if limit and len(nums) > limit:
             nums = nums[-limit:]
         for num in nums:
-            typ, msg_data = im.fetch(num, "(RFC822)")
+            # BODY.PEEK liest die Mail OHNE das Seen-Flag zu setzen -
+            # ein normaler RFC822-Fetch markiert sie bei den meisten
+            # IMAP-Servern implizit als gelesen. Nur wirklich gebuchte
+            # Mails werden unten explizit markiert; ignorierte und
+            # uebersprungene bleiben ungelesen.
+            typ, msg_data = im.fetch(num, "(BODY.PEEK[])")
             if typ != "OK" or not msg_data or not msg_data[0]:
                 continue
             msg = message_from_bytes(msg_data[0][1])
@@ -3464,6 +3686,10 @@ def serve(cfg: Config) -> None:
         else:
             LOG.warning("Mail-Import aktiviert, aber das Postfach ist nicht "
                         "konfiguriert (setup.ini, Abschnitt [mail]).")
+    # Info-Mail (Protokoll): eigener Thread; ohne DIGEST_FREQ laeuft er
+    # leer (prueft nur alle 10 Minuten die .env-Variablen).
+    threading.Thread(target=digest_loop, args=(cfg, state),
+                     daemon=True).start()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -5327,6 +5553,16 @@ def do_mailconfig_get():
         "mail_pass_set": bool(ini_read("mail", "mail_pass")),
         "smtp_pass_set": bool(ini_read("mail", "smtp_pass")),
         "imap_pass_set": bool(ini_read("mail", "imap_pass")),
+        # Info-Mail (Protokoll): liegt in der .env, nicht in der setup.ini
+        "dig_freq": env_read("DIGEST_FREQ") or "never",
+        "dig_bookings": (env_read("DIGEST_BOOKINGS") or "false").lower()
+                        in ("1", "true", "yes", "on"),
+        "dig_stats": (env_read("DIGEST_STATS") or "false").lower()
+                     in ("1", "true", "yes", "on"),
+        "dig_updates": (env_read("DIGEST_UPDATES") or "false").lower()
+                       in ("1", "true", "yes", "on"),
+        "dig_log": (env_read("DIGEST_LOG") or "false").lower()
+                   in ("1", "true", "yes", "on"),
     }
 
 
@@ -5349,12 +5585,56 @@ def do_mailconfig_post(payload):
         if key == "imap_tls" and value not in ("", "ssl", "starttls", "none"):
             return {"error": "imap_tls must be ssl, starttls or none"}
         updates[key] = value
+    # Info-Mail (Protokoll): DIGEST_* liegt in der .env (surgikal via
+    # env_update), nicht in der setup.ini. Die Bruecke liest die .env
+    # nur beim Start - bei einer Aenderung wird sie einmal neu gestartet.
+    dig_changed = False
+    dig_freq = str(payload.get("dig_freq") or "").strip().lower()
+    if dig_freq:
+        if dig_freq not in ("never", "daily", "weekly", "monthly"):
+            return {"error": "dig_freq must be never, daily, weekly or monthly"}
+        if dig_freq != (env_read("DIGEST_FREQ") or "never"):
+            if not env_update("DIGEST_FREQ", dig_freq):
+                return {"error": "could not write DIGEST_FREQ to the .env"}
+            dig_changed = True
+    for key, envkey in (("dig_bookings", "DIGEST_BOOKINGS"),
+                        ("dig_stats", "DIGEST_STATS"),
+                        ("dig_updates", "DIGEST_UPDATES"),
+                        ("dig_log", "DIGEST_LOG")):
+        if key in payload:
+            new = "true" if payload.get(key) else "false"
+            cur = "true" if ((env_read(envkey) or "false").lower()
+                             in ("1", "true", "yes", "on")) else "false"
+            if new != cur:
+                if not env_update(envkey, new):
+                    return {"error": "could not write %s to the .env" % envkey}
+                dig_changed = True
+    if dig_changed:
+        LOG("Digest settings saved (freq=%s)" % (dig_freq or "(unchanged)"))
+        systemctl("restart", BRIDGE_SERVICE)
     if not mail_write(updates):
         return {"error": "could not write setup.ini"}
     if updates:
         LOG("Mail account settings saved (%s)" % ", ".join(
             sorted(k for k in updates if not k.endswith("_pass"))))
     return do_mailconfig_get()
+
+
+def do_digesttest():
+    """Sendet die Info-Mail (Protokoll) sofort an notify_to - Test-Modus:
+    der Zeitstempel der letzten Mail bleibt unberuehrt, der Zeitraum
+    entspricht also genau dem, die naechste echte Mail enthielte."""
+    try:
+        import paperledger as pl
+        state = pl.State(os.path.join(APP_DIR,
+                                     os.environ.get("STATE_DB") or "state.db"))
+        r = pl.send_digest(state, test=True)
+        if r.get("ok"):
+            LOG("Digest test mail sent to %s" % r.get("to"))
+        return r
+    except Exception as exc:
+        LOG("Digest test failed: %s" % exc)
+        return {"error": str(exc)}
 
 
 def do_mailtest(recipient):
@@ -6180,6 +6460,13 @@ def env_write(cfg):
         "MAILIMPORT_MODE=%s" % cfg["mailimport_mode"],
         "MAILIMPORT_SINCE_DAYS=%s" % cfg["mailimport_since_days"],
         "",
+        "# --- Info-Mail (Protokoll) ---",
+        "DIGEST_FREQ=%s" % (cfg.get("digest_freq") or "never"),
+        "DIGEST_BOOKINGS=%s" % ("true" if cfg.get("digest_bookings") else "false"),
+        "DIGEST_STATS=%s" % ("true" if cfg.get("digest_stats") else "false"),
+        "DIGEST_UPDATES=%s" % ("true" if cfg.get("digest_updates") else "false"),
+        "DIGEST_LOG=%s" % ("true" if cfg.get("digest_log") else "false"),
+        "",
         "# --- updates ---",
         "UPDATE_CHANNEL=%s" % (cfg.get("update_channel") or "main"),
         "AUTO_UPDATE=%s" % ("true" if cfg.get("auto_update") else "false"),
@@ -6980,6 +7267,21 @@ def do_save(cfg):
                    (env_read("MAILIMPORT_UNSEEN_ONLY") or "true").lower() in ("1", "true", "yes", "on"))
     cfg.setdefault("mailimport_mode", env_read("MAILIMPORT_MODE") or "auto")
     cfg.setdefault("mailimport_since_days", env_read("MAILIMPORT_SINCE_DAYS") or "7")
+    # Info-Mail (Protokoll): wird auf der Mail-Seite gepflegt und muss
+    # das Speichern der Dienste-Konfiguration unveraendert ueberstehen.
+    cfg.setdefault("digest_freq", env_read("DIGEST_FREQ") or "never")
+    cfg.setdefault("digest_bookings",
+                   (env_read("DIGEST_BOOKINGS") or "false").lower()
+                   in ("1", "true", "yes", "on"))
+    cfg.setdefault("digest_stats",
+                   (env_read("DIGEST_STATS") or "false").lower()
+                   in ("1", "true", "yes", "on"))
+    cfg.setdefault("digest_updates",
+                   (env_read("DIGEST_UPDATES") or "false").lower()
+                   in ("1", "true", "yes", "on"))
+    cfg.setdefault("digest_log",
+                   (env_read("DIGEST_LOG") or "false").lower()
+                   in ("1", "true", "yes", "on"))
     # Buchungsbelege (Bilder an ezBookkeeping-Buchungen): kommt mit dem
     # Booking-Reiter/Assistent mit oder bleibt unveraendert. Wirkt nur
     # mit https-EBK-URL - das prueft der Brueckendienst zur Laufzeit
@@ -7522,6 +7824,18 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <div><label id="lblImapUser"></label><input type="text" id="mImapUser" autocomplete="off"></div>
       <div><label id="lblImapPass"></label><input type="password" id="mImapPass" autocomplete="new-password"></div>
     </div>
+    <h3 id="digLbl"></h3>
+    <div class="hint" id="digHint"></div>
+    <div class="row">
+      <div><label id="digFreqLbl"></label>
+        <select id="digFreq"><option value="never" id="digFreqNever"></option><option value="daily" id="digFreqDaily"></option><option value="weekly" id="digFreqWeekly"></option><option value="monthly" id="digFreqMonthly"></option></select></div>
+    </div>
+    <div class="check"><input type="checkbox" id="digBookings"><label style="margin:0" for="digBookings" id="digBookingsLbl"></label></div>
+    <div class="check"><input type="checkbox" id="digStats"><label style="margin:0" for="digStats" id="digStatsLbl"></label></div>
+    <div class="check"><input type="checkbox" id="digUpdates"><label style="margin:0" for="digUpdates" id="digUpdatesLbl"></label></div>
+    <div class="check"><input type="checkbox" id="digLog"><label style="margin:0" for="digLog" id="digLogLbl"></label></div>
+    <div id="digTestBox" class="hidden"><button class="sec" id="digTest"></button></div>
+    <div class="status" id="digStatus"></div>
     <div class="row" style="margin-top:10px">
       <div><button class="sec" id="mailSave"></button></div>
       <div><button class="sec" id="mailTest"></button></div>
@@ -7978,6 +8292,19 @@ de: {
   mail_save: "Mail-Konto speichern",
   mail_test: "Testmail senden + IMAP pr\u00fcfen",
   mail_saved: "Gespeichert.",
+  dig_lbl: "Info-Mail (Protokoll)",
+  dig_hint: "Paperledger schickt dir automatisch eine Info-Mail an die Adresse aus 'Fehler-Mail an' (Feld oben). Sie fasst zusammen, was seit der letzten Mail passiert ist.",
+  dig_freq_lbl: "Häufigkeit",
+  dig_freq_never: "niemals",
+  dig_freq_daily: "täglich",
+  dig_freq_weekly: "wöchentlich",
+  dig_freq_monthly: "monatlich",
+  dig_bookings: "Protokoll gebuchter Rechnungen",
+  dig_stats: "Statistiken",
+  dig_updates: "durchgeführte und ausstehende Updates",
+  dig_log: "wichtige Log-Einträge (Warnungen/Fehler)",
+  dig_test: "Info-Mail jetzt senden (Test)",
+  dig_sent: "Info-Mail versendet an {a}.",
   mail_err: "Fehler beim Speichern des Mail-Kontos",
   mail_to: "Die Testmail geht an die Login-Adresse des PaperLedger-Kontos. SMTP legt bewusst keine Kopie im Ordner \u201eGesendet\u201c ab - pr\u00fcfe den Posteingang der Login-Adresse (und dort im Zweifel den Spam-Ordner). Ist ein Postfach (IMAP) konfiguriert, sucht der Test die Mail dort selbst.",
   pw_forgot: "Passwort vergessen?",
@@ -8356,6 +8683,19 @@ en: {
   mail_save: "Save mail account",
   mail_test: "Send test mail + check IMAP",
   mail_saved: "Saved.",
+  dig_lbl: "Info mail (report)",
+  dig_hint: "Paperledger automatically sends an info mail to the address from 'error mail to' (field above). It summarizes what happened since the last mail.",
+  dig_freq_lbl: "Frequency",
+  dig_freq_never: "never",
+  dig_freq_daily: "daily",
+  dig_freq_weekly: "weekly",
+  dig_freq_monthly: "monthly",
+  dig_bookings: "log of booked invoices",
+  dig_stats: "statistics",
+  dig_updates: "performed and pending updates",
+  dig_log: "important log entries (warnings/errors)",
+  dig_test: "Send the info mail now (test)",
+  dig_sent: "Info mail sent to {a}.",
   mail_err: "Could not save the mail account",
   mail_to: "The test mail goes to the login address of the PaperLedger account. SMTP deliberately puts no copy in the Sent folder - check the inbox of the login address (and, if in doubt, its spam folder). If a mailbox (IMAP) is configured, the test searches for the mail there itself.",
   pw_forgot: "Forgot password?",
@@ -8483,6 +8823,8 @@ function applyBanner(){
   // Nightly-Kanal anzeigen - Main-Instanzen sehen sie nie.
   const fb = document.getElementById("miForceBox");
   if (fb) fb.classList.toggle("hidden", ch !== "nightly");
+  const dt = document.getElementById("digTestBox");
+  if (dt) dt.classList.toggle("hidden", ch !== "nightly");
 }
 
 function applyI18n(){
@@ -8580,6 +8922,18 @@ function applyI18n(){
   document.getElementById("lblImapFolder").textContent = t("imap_folder");
   document.getElementById("lblImapUser").textContent = t("imap_user");
   document.getElementById("lblImapPass").textContent = t("imap_pass");
+  document.getElementById("digLbl").textContent = t("dig_lbl");
+  document.getElementById("digHint").textContent = t("dig_hint");
+  document.getElementById("digFreqLbl").textContent = t("dig_freq_lbl");
+  document.getElementById("digFreqNever").textContent = t("dig_freq_never");
+  document.getElementById("digFreqDaily").textContent = t("dig_freq_daily");
+  document.getElementById("digFreqWeekly").textContent = t("dig_freq_weekly");
+  document.getElementById("digFreqMonthly").textContent = t("dig_freq_monthly");
+  document.getElementById("digBookingsLbl").textContent = t("dig_bookings");
+  document.getElementById("digStatsLbl").textContent = t("dig_stats");
+  document.getElementById("digUpdatesLbl").textContent = t("dig_updates");
+  document.getElementById("digLogLbl").textContent = t("dig_log");
+  document.getElementById("digTest").textContent = t("dig_test");
   document.getElementById("mailSave").textContent = t("mail_save");
   document.getElementById("mailTest").textContent = t("mail_test");
   document.getElementById("navServices").textContent = t("nav_services");
@@ -8644,6 +8998,13 @@ function fillMail(r){
   document.getElementById("mMailPass").placeholder = r.mail_pass_set ? t("tok_kept") : "";
   document.getElementById("mSmtpPass").placeholder = r.smtp_pass_set ? t("tok_kept") : "";
   document.getElementById("mImapPass").placeholder = r.imap_pass_set ? t("tok_kept") : "";
+  // Info-Mail (Protokoll)
+  document.getElementById("digFreq").value =
+    ["never", "daily", "weekly", "monthly"].indexOf(r.dig_freq) >= 0 ? r.dig_freq : "never";
+  document.getElementById("digBookings").checked = !!r.dig_bookings;
+  document.getElementById("digStats").checked = !!r.dig_stats;
+  document.getElementById("digUpdates").checked = !!r.dig_updates;
+  document.getElementById("digLog").checked = !!r.dig_log;
 }
 async function loadMail(force){
   if (mailLoaded && !force) return;
@@ -8668,7 +9029,12 @@ function mailFields(){
     imap_tls: document.getElementById("mImapTls").value,
     imap_folder: document.getElementById("mImapFolder").value.trim(),
     imap_user: document.getElementById("mImapUser").value.trim(),
-    imap_pass: document.getElementById("mImapPass").value
+    imap_pass: document.getElementById("mImapPass").value,
+    dig_freq: document.getElementById("digFreq").value,
+    dig_bookings: document.getElementById("digBookings").checked,
+    dig_stats: document.getElementById("digStats").checked,
+    dig_updates: document.getElementById("digUpdates").checked,
+    dig_log: document.getElementById("digLog").checked
   };
 }
 async function saveMail(){
@@ -9091,6 +9457,19 @@ document.getElementById("selfSave").onclick = saveSelf;
 document.getElementById("acctCreate").onclick = createAccount;
 document.getElementById("mailSave").onclick = saveMail;
 document.getElementById("mailTest").onclick = testMail;
+document.getElementById("digTest").onclick = async function(){
+  const st = document.getElementById("digStatus");
+  const b = document.getElementById("digTest");
+  if (b.disabled) return;
+  b.disabled = true;
+  st.className = "status"; st.textContent = t("testing");
+  try {
+    const r = await api("/api/digesttest", {});
+    if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
+    st.className = "status ok"; st.textContent = tf("dig_sent", {a: r.to || "?"});
+  } catch (e) { st.className = "status err"; st.textContent = String(e); }
+  finally { b.disabled = false; }
+};
 document.getElementById("miSave").onclick = saveMailImport;
 document.getElementById("genSave").onclick = () => save("genSaveStatus");
 document.getElementById("miTest").onclick = testMailImport;
@@ -11679,6 +12058,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(403, {"error": "no permission for the mail account"})
                 return
             self._json(200, do_mailtest((self._session_account() or {}).get("email", "")))
+        elif self.path == "/api/digesttest":
+            # Info-Mail sofort senden (Test-Button, Nightly) - ohne den
+            # Zeitstempel der letzten Mail zu veraendern.
+            if not self._perm("mail"):
+                self._json(403, {"error": "no permission for the mail account"})
+                return
+            self._json(200, do_digesttest())
         elif self.path == "/api/mailimport":
             if not self._perm("mailimport"):
                 self._json(403, {"error": "no permission for the mail import"})
@@ -11952,7 +12338,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0y' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0z' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

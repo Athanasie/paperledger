@@ -115,6 +115,22 @@ and this project adheres to
   kept, retries never duplicate), the per-sender booking target, and
   how the SparkyBudget login without API token works.
 
+### Added
+- **Info mail (report)**: under Settings -> Mail you can now have
+  Paperledger send a periodic info mail to the "error mail to"
+  address - never / daily / weekly / monthly. Four checkboxes pick
+  the content: log of booked invoices since the last mail,
+  statistics, performed and pending updates (version, channel, last
+  update, update journal) and important log entries (warnings and
+  errors). A nightly-only test button sends the mail immediately
+  without touching the schedule.
+### Fixed
+- **Ignored mails stay unread**: the mail import fetched mails with
+  an RFC822 IMAP fetch, which most servers mark as read implicitly -
+  every mail in the inbox ended up read, even non-invoices that were
+  correctly discarded. The import now reads with BODY.PEEK; only
+  mails that were actually booked or uploaded are marked read,
+  ignored and skipped ones keep their unread state.
 ### Fixed
 - **Crash loop after a quick setup**: the bridge refused to start with
   "neither EBK_DEFAULT_CATEGORY nor CATEGORY_MAP configured" - even

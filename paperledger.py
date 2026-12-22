@@ -1463,6 +1463,16 @@ class State:
                 "SELECT value FROM counters WHERE name = ?", (name,)).fetchone()
         return int(row[0]) if row and row[0] is not None else 0
 
+    def counter_set(self, name: str, value: int) -> None:
+        """Zaehler auf einen festen Wert setzen (z. B. Zeitstempel der
+        zuletzt versendeten Info-Mail)."""
+        with self.lock:
+            self.conn.execute(
+                "INSERT INTO counters VALUES (?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET value = ?",
+                (name, value, value))
+            self.conn.commit()
+
 
 # ---------------------------------------------------------------------------
 # Verarbeitungslogik
@@ -2077,6 +2087,213 @@ def notify_error(state, context: str, exc_text: str) -> None:
         LOG.warning("Fehler-Mail konnte nicht gesendet werden: %s", exc)
 
 
+# ---------------------------------------------------------------------------
+# Info-Mail (Protokoll): gebuchte Rechnungen, Statistik, Updates, Log
+# ---------------------------------------------------------------------------
+
+def _digest_flag(name: str, default: str = "false") -> bool:
+    return (os.environ.get(name) or default).strip().lower() \
+        in ("1", "true", "yes", "on")
+
+
+def _digest_since(state: State) -> datetime:
+    """Zeitpunkt der letzten versendeten Info-Mail; ohne je gesendete
+    Mail greift der letzte Tag (die erste Mail ist nie leer)."""
+    ts = state.counter_get("digest_last_sent")
+    if ts > 0:
+        try:
+            return datetime.fromtimestamp(ts)
+        except (ValueError, OSError):
+            pass
+    return datetime.now() - timedelta(days=1)
+
+
+def _digest_version() -> str:
+    try:
+        with open(os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), "VERSION"),
+                "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return "?"
+
+
+def _digest_journal(since: datetime, units, pattern=None, limit=15):
+    """Journal-Zeilen seit einem Zeitpunkt (leer, wenn journalctl fehlt
+    oder fehlschlaegt - die Info-Mail bleibt trotzdem versendbar)."""
+    try:
+        cmd = ["journalctl", "--no-pager",
+               "--since", since.strftime("%Y-%m-%d %H:%M:%S")]
+        for u in units:
+            cmd += ["-u", u]
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        lines = [ln.rstrip() for ln in (out.stdout or "").splitlines()
+                 if ln.strip()]
+        if pattern:
+            lines = [ln for ln in lines if re.search(pattern, ln)]
+        return lines[-limit:]
+    except Exception:
+        return []
+
+
+def build_digest(state: State, since: datetime, test: bool = False):
+    """Betreff und Text der Info-Mail aus den aktivierten Bausteinen."""
+    since_s = since.strftime("%Y-%m-%d %H:%M")
+    parts = []
+    # --- Protokoll gebuchter Rechnungen (seit der letzten Mail) ---
+    if _digest_flag("DIGEST_BOOKINGS"):
+        lines = []
+        try:
+            cutoff = since.isoformat(timespec="seconds")
+            rows = []
+            with state.lock:
+                for booked_at, title, sender, cents, category in \
+                        state.conn.execute(
+                            "SELECT booked_at, subject, from_addr, "
+                            "amount_cents, category FROM mail_bookings "
+                            "WHERE booked_at >= ? ORDER BY booked_at",
+                            (cutoff,)).fetchall():
+                    rows.append((booked_at, title, sender, cents, category))
+                for booked_at, title, cents, category in \
+                        state.conn.execute(
+                            "SELECT booked_at, title, amount_cents, "
+                            "category FROM bookings "
+                            "WHERE booked_at >= ? ORDER BY booked_at",
+                            (cutoff,)).fetchall():
+                    rows.append((booked_at, title, "", cents, category))
+            rows.sort(key=lambda r: r[0] or "")
+            for booked_at, title, sender, cents, category in rows:
+                amount = "%.2f" % ((cents or 0) / 100.0)
+                info = title or "(ohne Betreff)"
+                if sender:
+                    info += " <%s>" % sender
+                lines.append("  %s  %s EUR  %s  |  %s" % (
+                    (booked_at or "")[:16], amount, category or "-", info))
+        except Exception as exc:
+            lines.append("  (Fehler beim Auslesen: %s)" % exc)
+        parts.append("== Gebuchte Rechnungen seit %s ==" % since_s)
+        parts.extend(lines if lines else ["  (keine)"])
+        parts.append("")
+    # --- Statistiken ---
+    if _digest_flag("DIGEST_STATS"):
+        try:
+            st = state.stats()
+            total = "%.2f" % ((st.get("total_cents") or 0) / 100.0)
+            stats_lines = [
+                "  Buchungen aus Paperless-ngx: %d" % st.get("bookings", 0),
+                "  Buchungen aus dem Mail-Import: %d" % st.get("mail_bookings", 0),
+                "  Summe insgesamt: %s EUR" % total,
+                "  Letzte Buchung: %s" % (st.get("last") or "-"),
+                "  Fehler (Zaehler): %d" % state.counter_get("errors"),
+            ]
+        except Exception as exc:
+            stats_lines = ["  (Fehler beim Auslesen: %s)" % exc]
+        parts.append("== Statistiken ==")
+        parts.extend(stats_lines)
+        parts.append("")
+    # --- Updates: durchgefehrt / ausstehend ---
+    if _digest_flag("DIGEST_UPDATES"):
+        up_lines = ["  Installierte Version: %s (Kanal: %s)" % (
+            _digest_version(),
+            (os.environ.get("UPDATE_CHANNEL") or "main").strip())]
+        try:
+            with open(os.path.join(
+                    os.path.dirname(os.path.abspath(__file__)),
+                    "update-notice"), "r", encoding="utf-8") as fh:
+                notice = dict(
+                    ln.split("=", 1) for ln in fh.read().splitlines()
+                    if "=" in ln)
+            if notice.get("from") and notice.get("to"):
+                up_lines.append("  Letztes Update: %s -> %s (%s)" % (
+                    notice.get("from"), notice.get("to"),
+                    notice.get("date", "?")))
+        except Exception:
+            pass
+        jl = _digest_journal(
+            since, ["paperledger-update", "paperledger-autoupdate"],
+            pattern=r"Update complete|rolled? ?back|New version|"
+                    r"health check failed|Kein Update|no update")
+        if jl:
+            up_lines.append("  Update-Journal seit %s:" % since_s)
+            up_lines += ["  " + ln for ln in jl]
+        parts.append("== Updates ==")
+        parts.extend(up_lines)
+        parts.append("")
+    # --- Wichtige Log-Eintraege (Warnungen und Fehler) ---
+    if _digest_flag("DIGEST_LOG"):
+        jl = _digest_journal(since, ["paperledger"], pattern=None, limit=20)
+        jl = [ln for ln in jl
+              if re.search(r"WARNING|ERROR|Failed|Traceback", ln)]
+        parts.append("== Wichtige Log-Eintraege seit %s ==" % since_s)
+        parts.extend(["  " + ln for ln in jl] if jl else ["  (keine)"])
+        parts.append("")
+    if not parts:
+        parts = ["(Kein Baustein aktiviert - in den Mail-Einstellungen "
+                 "laesst sich waehlen, was die Info-Mail enthalten soll.)", ""]
+    body = ("Paperledger Info-Mail\n"
+            "Zeitraum: seit %s\n"
+            "Version: %s\n\n%s" % (since_s, _digest_version(),
+                                   "\n".join(parts)))
+    subject = "Paperledger Info-Mail %s%s" % (
+        datetime.now().strftime("%Y-%m-%d"), " (Test)" if test else "")
+    return subject, body
+
+
+def send_digest(state: State, test: bool = False) -> dict:
+    """Info-Mail zusammenstellen und an notify_to senden. `test` versendet
+    sofort, ohne den Zeitstempel (und damit den Zeitraum) zu veraendern."""
+    ini = _ini_mail_section()
+    to = (ini.get("notify_to") or "").strip()
+    if not to:
+        return {"error": "kein Empfaenger: 'Fehler-Mail an' (notify_to) "
+                         "in den Mail-Einstellungen ist leer"}
+    subject, body = build_digest(state, _digest_since(state), test)
+    _mail_send_ini(ini, to, subject, body)
+    if not test:
+        state.counter_set("digest_last_sent", int(time.time()))
+    return {"ok": True, "to": to, "subject": subject}
+
+
+def digest_due(state: State, freq: str) -> bool:
+    """Faelligkeit: taeglich = neues Kalendertag, woechentlich = 7 Tage,
+    monatlich = neuer Kalendermonat seit der letzten Mail."""
+    last = state.counter_get("digest_last_sent")
+    now = datetime.now()
+    if last <= 0:
+        return True
+    last_dt = datetime.fromtimestamp(last)
+    if freq == "daily":
+        return last_dt.date() < now.date()
+    if freq == "weekly":
+        return (now - last_dt).days >= 7
+    if freq == "monthly":
+        return (last_dt.year, last_dt.month) != (now.year, now.month)
+    return False
+
+
+def digest_loop(cfg, state) -> None:
+    """Hintergrund-Thread der Info-Mail: prueft alle 10 Minuten, ob laut
+    DIGEST_FREQ eine neue faellig ist. Wie der Mail-Loop darf ein Fehler
+    hier den Thread nie still_toeten."""
+    while True:
+        try:
+            time.sleep(600)
+            freq = (os.environ.get("DIGEST_FREQ") or "never").strip().lower()
+            if freq not in ("daily", "weekly", "monthly"):
+                continue
+            if not digest_due(state, freq):
+                continue
+            r = send_digest(state)
+            if r.get("ok"):
+                LOG.info("Info-Mail versendet an %s (Haeufigkeit: %s).",
+                         r.get("to"), freq)
+            else:
+                LOG.warning("Info-Mail nicht versendet: %s",
+                            r.get("error"))
+        except Exception as exc:
+            LOG.warning("Info-Mail fehlgeschlagen: %s", exc)
+
+
 def mail_pdf_attachment(msg):
     """Ersten PDF-Anhang als (Dateiname, Bytes) liefern oder None."""
     for part in (msg.walk() if msg.is_multipart() else (msg,)):
@@ -2343,7 +2560,12 @@ def mail_run_once(cfg: Config, state: State, backends, mark_seen: bool = True,
         if limit and len(nums) > limit:
             nums = nums[-limit:]
         for num in nums:
-            typ, msg_data = im.fetch(num, "(RFC822)")
+            # BODY.PEEK liest die Mail OHNE das Seen-Flag zu setzen -
+            # ein normaler RFC822-Fetch markiert sie bei den meisten
+            # IMAP-Servern implizit als gelesen. Nur wirklich gebuchte
+            # Mails werden unten explizit markiert; ignorierte und
+            # uebersprungene bleiben ungelesen.
+            typ, msg_data = im.fetch(num, "(BODY.PEEK[])")
             if typ != "OK" or not msg_data or not msg_data[0]:
                 continue
             msg = message_from_bytes(msg_data[0][1])
@@ -2453,6 +2675,10 @@ def serve(cfg: Config) -> None:
         else:
             LOG.warning("Mail-Import aktiviert, aber das Postfach ist nicht "
                         "konfiguriert (setup.ini, Abschnitt [mail]).")
+    # Info-Mail (Protokoll): eigener Thread; ohne DIGEST_FREQ laeuft er
+    # leer (prueft nur alle 10 Minuten die .env-Variablen).
+    threading.Thread(target=digest_loop, args=(cfg, state),
+                     daemon=True).start()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
