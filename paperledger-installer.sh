@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0u"
+VERSION="0.1.0v"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -5121,6 +5121,20 @@ def env_read(key):
     return ""
 
 
+def current_channel():
+    """Aktiver Update-Kanal: .env, sonst die Reset-ueberlebende Datei
+    'update-channel' (faellt nach dem Reset auf main zurueck)."""
+    ch = env_read("UPDATE_CHANNEL")
+    if ch not in ("main", "nightly"):
+        try:
+            with open(os.path.join(APP_DIR, "update-channel"), "r",
+                      encoding="utf-8") as fh:
+                ch = fh.read().strip()
+        except OSError:
+            ch = ""
+    return ch if ch in ("main", "nightly") else "main"
+
+
 def env_update(key, value):
     """Setzt einen einzelnen Schluessel in der .env (anhaengen oder ersetzen)."""
     try:
@@ -5900,7 +5914,7 @@ def do_updatecheck(lang="en"):
     file) otherwise.
     """
     out = {"ok": False, "installed": app_version(),
-           "channel": env_read("UPDATE_CHANNEL") or "main",
+           "channel": current_channel(),
            "remote": "", "remote_channel": "", "update_available": None,
            "note": ""}
     tok = ""
@@ -6035,7 +6049,7 @@ def do_updatestart(nightly_confirmed):
             return {"ok": False, "error": "an update is already running"}
     except Exception as e:
         return {"ok": False, "error": "systemctl not usable: %s" % e}
-    channel = env_read("UPDATE_CHANNEL") or "main"
+    channel = current_channel()
     if channel == "nightly" and not nightly_confirmed:
         return {"ok": False,
                 "error": "nightly channel selected - confirmation required"}
@@ -7188,7 +7202,7 @@ def do_logexport():
     head = [
         "# paperledger log export",
         "# version: %s" % app_version(),
-        "# channel: %s" % (env_read("UPDATE_CHANNEL") or "main"),
+        "# channel: %s" % (current_channel()),
         "# dry_run: %s" % r.get("dry_run"),
         "# created: %s" % now,
         "# IP addresses, hostnames/domains and e-mail addresses are",
@@ -8954,11 +8968,10 @@ document.getElementById("auFreq").onchange = auSave;
 document.getElementById("auTime").onchange = auSave;
 document.getElementById("auNightly").onclick = auSave;
 document.getElementById("selChan").onchange = async function(){
-  // Kanal sofort im Container speichern (nur wenn schon konfiguriert,
-  // sonst uebernimmt ihn die normale Speicherung mit der Konfiguration)
-  if ((data.state || {}).configured){
-    try { await api("/api/channel", {channel: this.value}); } catch (e) { /* Login-Fehler zeigt init() */ }
-  }
+  // Kanal sofort im Container speichern. Auch ohne abgeschlossene
+  // Einrichtung (Reset): der Server schreibt dann die Datei
+  // 'update-channel', damit die Konsole den richtigen Zweig zieht.
+  try { await api("/api/channel", {channel: this.value}); } catch (e) { /* Login-Fehler zeigt init() */ }
   updMainBtnVis();
 };
 document.getElementById("verBtn").onclick = async function(){
@@ -10859,7 +10872,7 @@ class Handler(BaseHTTPRequestHandler):
             # __PL_CHANNEL__: Kanal dieser Instanz - Nightly-Instanzen zeigen
             # im Banner oben NIGHTLY statt BETA (siehe applyBanner in PAGE).
             body = PAGE.replace("__PL_VERSION__", app_version()).replace(
-                "__PL_CHANNEL__", env_read("UPDATE_CHANNEL") or "main").encode("utf-8")
+                "__PL_CHANNEL__", current_channel()).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -10961,8 +10974,7 @@ class Handler(BaseHTTPRequestHandler):
                         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
                     update_notice = {"from": last_seen, "to": cur,
                                      "date": stamp,
-                                     "channel": (env_read("UPDATE_CHANNEL")
-                                                 or "main")}
+                                     "channel": current_channel()}
                     LOG("Update notice synthesized (%s -> %s)"
                         % (last_seen, cur))
             config = None
@@ -10994,7 +11006,7 @@ class Handler(BaseHTTPRequestHandler):
                     "max_booking_eur": (env_read("MAX_BOOKING_EUR") or "0").strip() or "0",
                     "ebk_attachments": (env_read("EBK_ATTACHMENTS") or "false").lower()
                     in ("1", "true", "yes", "on"),
-                    "update_channel": env_read("UPDATE_CHANNEL") or "main",
+                    "update_channel": current_channel(),
                     "auto_update": (env_read("AUTO_UPDATE") or "false").lower() in ("1", "true", "yes", "on"),
                     "auto_update_freq": env_read("AUTO_UPDATE_FREQ") or "daily",
                     "auto_update_time": env_read("AUTO_UPDATE_TIME") or "04:30",
@@ -11268,15 +11280,30 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json(200, do_finish())
         elif self.path == "/api/channel":
-            # Update-Kanal (main/nightly) ohne komplettes Speichern aendern
+            # Update-Kanal (main/nightly) ohne komplettes Speichern aendern.
+            # Ohne .env (nach Reset / vor der Ersteinrichtung) landet der
+            # Kanal in der Datei 'update-channel' - sie ueberlebt den Reset,
+            # damit auch das Konsolen-Update im unkonfigurierten Zustand
+            # den richtigen Zweig zieht statt still auf main zu fallen.
             if not self._perm("updates"):
                 self._json(403, {"error": "no permission for updates"})
                 return
             ch = payload.get("channel", "")
             if ch not in ("main", "nightly"):
                 self._json(400, {"error": "channel must be 'main' or 'nightly'"})
-            elif not os.path.exists(ENV_PATH):
-                self._json(409, {"error": "not configured yet - saved with the main configuration"})
+                return
+            ch_file = os.path.join(APP_DIR, "update-channel")
+            try:
+                with open(ch_file, "w", encoding="utf-8") as fh:
+                    fh.write(ch + "\n")
+                os.chmod(ch_file, 0o600)
+            except OSError as exc:
+                LOG("Could not write update-channel: %s" % exc)
+                self._json(500, {"error": "could not save the update channel"})
+                return
+            if not os.path.exists(ENV_PATH):
+                LOG("Update channel set to '%s' (setup file - no .env yet)" % ch)
+                self._json(200, {"ok": True, "channel": ch})
             elif env_update("UPDATE_CHANNEL", ch):
                 LOG("Update channel set to '%s'" % ch)
                 self._json(200, {"ok": True, "channel": ch})
@@ -11646,7 +11673,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0u' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0v' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by
@@ -11699,6 +11726,12 @@ APP_DIR="/opt/paperledger"
 ENV_FILE="$APP_DIR/.env"
 TOKEN_FILE="/root/.paperledger_github_token"
 CHANNEL="$(grep '^UPDATE_CHANNEL=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+# Ohne .env (Reset/Ersteinrichtung): die Kanal-Datei uebernimmt den
+# Kanal - sie ueberlebt den Reset, damit die Konsole im unkonfigurierten
+# Zustand weiterhin den richtigen Zweig zieht.
+if [ -z "$CHANNEL" ] && [ -f "$APP_DIR/update-channel" ]; then
+  CHANNEL="$(tr -d '[:space:]' < "$APP_DIR/update-channel")"
+fi
 case "$CHANNEL" in
   nightly) ;;
   *) CHANNEL="main" ;;
@@ -11913,15 +11946,30 @@ install -m 0644 "$TMP/VERSION" "$APP_DIR/VERSION"
 
 echo "  restarting services ..."
 systemctl daemon-reload 2>/dev/null || true
-systemctl restart paperledger || { rollback; echo "ERROR: service restart failed - rolled back to $LOCAL_VER."; exit 1; }
-systemctl restart paperledger-setup 2>/dev/null || true
+# Unkonfigurierter Zustand (Reset/Ersteinrichtung, .env fehlt): die
+# Bruecke kann ohne Konfiguration nicht starten - dann nur den
+# Setup-Server neu starten und im Healthcheck gegen Port 8081 pruefen.
+UNCONFIGURED=0
+[ -f "$ENV_FILE" ] || UNCONFIGURED=1
+if [ "$UNCONFIGURED" = "1" ]; then
+  echo "  no .env yet (first-run after install or reset) - skipping the bridge service."
+  systemctl restart paperledger-setup 2>/dev/null || true
+else
+  systemctl restart paperledger || { rollback; echo "ERROR: service restart failed - rolled back to $LOCAL_VER."; exit 1; }
+  systemctl restart paperledger-setup 2>/dev/null || true
+fi
 
 sleep 2
 echo "  health check ..."
-if python3 - <<'HCPYEOF'
-import sys, urllib.request
+if [ "$UNCONFIGURED" = "1" ]; then
+  HC_URL="http://127.0.0.1:8081/"
+else
+  HC_URL="http://127.0.0.1:8080/healthz"
+fi
+if HC_URL="$HC_URL" python3 - <<'HCPYEOF'
+import os, sys, urllib.request
 try:
-    with urllib.request.urlopen("http://127.0.0.1:8080/healthz", timeout=10) as r:
+    with urllib.request.urlopen(os.environ["HC_URL"], timeout=10) as r:
         r.read()
     sys.exit(0)
 except Exception:

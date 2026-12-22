@@ -116,6 +116,16 @@ and this project adheres to
   how the SparkyBudget login without API token works.
 
 ### Fixed
+- Update channel survives a reset: switching the channel on the setup
+  page now also works without a completed configuration (after
+  "Reset to factory settings" the selection silently kept "main").
+  Without a .env the server stores the channel in the file
+  `update-channel`, which the reset spares - the version check, the
+  update from the setup page and the console command all fall back to
+  it. A console update in the unconfigured state no longer downgrades
+  to main and rolls back: it skips the bridge restart and health-checks
+  the setup server instead.
+### Fixed
 - The booking backends are now built from the stored credentials
   instead of only from the global booking target. Previously a
   per-sender rule could select a target whose backend was not

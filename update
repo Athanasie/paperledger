@@ -9,6 +9,12 @@ APP_DIR="/opt/paperledger"
 ENV_FILE="$APP_DIR/.env"
 TOKEN_FILE="/root/.paperledger_github_token"
 CHANNEL="$(grep '^UPDATE_CHANNEL=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+# Ohne .env (Reset/Ersteinrichtung): die Kanal-Datei uebernimmt den
+# Kanal - sie ueberlebt den Reset, damit die Konsole im unkonfigurierten
+# Zustand weiterhin den richtigen Zweig zieht.
+if [ -z "$CHANNEL" ] && [ -f "$APP_DIR/update-channel" ]; then
+  CHANNEL="$(tr -d '[:space:]' < "$APP_DIR/update-channel")"
+fi
 case "$CHANNEL" in
   nightly) ;;
   *) CHANNEL="main" ;;
@@ -223,15 +229,30 @@ install -m 0644 "$TMP/VERSION" "$APP_DIR/VERSION"
 
 echo "  restarting services ..."
 systemctl daemon-reload 2>/dev/null || true
-systemctl restart paperledger || { rollback; echo "ERROR: service restart failed - rolled back to $LOCAL_VER."; exit 1; }
-systemctl restart paperledger-setup 2>/dev/null || true
+# Unkonfigurierter Zustand (Reset/Ersteinrichtung, .env fehlt): die
+# Bruecke kann ohne Konfiguration nicht starten - dann nur den
+# Setup-Server neu starten und im Healthcheck gegen Port 8081 pruefen.
+UNCONFIGURED=0
+[ -f "$ENV_FILE" ] || UNCONFIGURED=1
+if [ "$UNCONFIGURED" = "1" ]; then
+  echo "  no .env yet (first-run after install or reset) - skipping the bridge service."
+  systemctl restart paperledger-setup 2>/dev/null || true
+else
+  systemctl restart paperledger || { rollback; echo "ERROR: service restart failed - rolled back to $LOCAL_VER."; exit 1; }
+  systemctl restart paperledger-setup 2>/dev/null || true
+fi
 
 sleep 2
 echo "  health check ..."
-if python3 - <<'HCPYEOF'
-import sys, urllib.request
+if [ "$UNCONFIGURED" = "1" ]; then
+  HC_URL="http://127.0.0.1:8081/"
+else
+  HC_URL="http://127.0.0.1:8080/healthz"
+fi
+if HC_URL="$HC_URL" python3 - <<'HCPYEOF'
+import os, sys, urllib.request
 try:
-    with urllib.request.urlopen("http://127.0.0.1:8080/healthz", timeout=10) as r:
+    with urllib.request.urlopen(os.environ["HC_URL"], timeout=10) as r:
         r.read()
     sys.exit(0)
 except Exception:

@@ -122,6 +122,17 @@ und dieses Projekt folgt
   und wie der SparkyBudget-Login ohne API-Token funktioniert.
 
 ### Behoben
+- Der Update-Kanal ueberlebt jetzt einen Reset: Der Kanal-Wechsel auf
+  der Einrichtungsseite funktioniert auch ohne abgeschlossene
+  Konfiguration (nach "Zuruecksetzen auf Werkseinstellungen" blieb die
+  Auswahl still auf "main" stehen). Ohne .env schreibt der Server den
+  Kanal in die Datei `update-channel`, die vom Reset verschont wird -
+  die Versionspruefung, das Update von der Seite und der Konsolen-Befehl
+  greifen darauf zurueck. Ein Konsolen-Update im unkonfigurierten
+  Zustand downgraded nicht mehr auf main und rollt zurueck: der
+  Bruecken-Neustart entfaellt, der Healthcheck prueft stattdessen den
+  Einrichtungsserver.
+### Behoben
 - Die Buchungs-Backends werden jetzt nach den vorhandenen Zugangsdaten
   gebaut statt nur nach dem globalen Buchungsziel. Zuvor konnte eine
   Absender-Regel ein Ziel wählen, dessen Backend nicht konstruiert
