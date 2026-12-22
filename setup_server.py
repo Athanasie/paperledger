@@ -7794,6 +7794,27 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not found"})
 
     def do_POST(self):
+        # Sicherheitsnetz: Jede unbehandelte Exception in einem Endpoint
+        # wird als JSON-Fehler mit Traceback zurueckgegeben statt die
+        # Verbindung still zu schliessen (der Browser sieht sonst nur
+        # 'NetworkError', der Fehler ist im Journal kaum zuzuordnen).
+        try:
+            self._do_post_inner()
+        except Exception:
+            import traceback as _tb
+            _tb_str = _tb.format_exc()
+            try:
+                LOG("UNBEHANDELTER FEHLER in %s: %s"
+                    % (self.path, _tb_str))
+            except Exception:
+                pass
+            try:
+                self._json(500, {"error": "Internal error: %s"
+                                 % _tb_str.strip()[-1500:]})
+            except Exception:
+                pass
+
+    def _do_post_inner(self):
         if self.path == "/api/firstuser":
             # first run: create the login account; only possible while no
             # account exists (fail-closed afterwards). The first account
