@@ -417,6 +417,14 @@ and this project adheres to
   as the table's first row - the sender input directly over the
   sender column, the target multi-select over the target column -
   and share a uniform 34 px height with the dropdown buttons.
+- **Digest and error mails: SMTP login fixed**: when the dedicated
+  smtp_user/smtp_pass fields were left empty (the common case - the
+  same login serves IMAP and SMTP), the digest and error-notify mails
+  silently skipped the SMTP login and the server rejected the mail
+  with "530 Authentication required". The mail bridge now falls back
+  to the shared mailbox login (mail_user/mail_pass) exactly like the
+  setup page's test mail and the IMAP import already do; explicit
+  smtp_* fields still take precedence.
 
 ## [0.1.0] - 2026-12-20
 

@@ -441,6 +441,14 @@ und dieses Projekt folgt
   Zeile der Tabelle - das Absender-Feld direkt ueber der Absender-
   Spalte, die Ziel-Mehrfachauswahl ueber der Ziel-Spalte - und haben
   eine einheitliche Hoehe von 34 px wie die Dropdown-Buttons.
+- **Digest- und Fehler-Mails: SMTP-Login gefixt**: Waren die eigenen
+  smtp_user/smtp_pass-Felder leer gelassen (der Regelfall - dasselbe
+  Login bedient IMAP und SMTP), uebersprangen die Digest- und
+  Fehler-Mails den SMTP-Login still, und der Server wies die Mail mit
+  "530 Authentication required" ab. Die Mail-Bruecke faellt jetzt auf
+  das gemeinsame Postfach-Login (mail_user/mail_pass) zurueck -
+  exakt wie der Testbrief der Einrichtungsseite und der IMAP-Import
+  es bereits tun; explizite smtp_*-Felder haben weiterhin Vorrang.
 
 ## [0.1.0] - 2026-12-20
 

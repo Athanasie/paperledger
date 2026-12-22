@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0ap"
+VERSION="0.1.0aq"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -3062,7 +3062,14 @@ def _mail_send_ini(ini: dict, to_addr: str, subject: str, body: str) -> None:
     except ValueError:
         port = 587
     mode = (ini.get("smtp_tls") or "starttls").strip()
-    from_addr = (ini.get("mail_from") or ini.get("smtp_user") or "").strip()
+    # Gleiche Fallback-Logik wie mail_config() der Einrichtungsseite:
+    # leere smtp_*-Felder fallen auf das gemeinsame Postfach-Login
+    # (mail_user/mail_pass) zurueck - ohne das wuerde der SMTP-Login
+    # still ausbleiben und der Server mit '530 Authentication required'
+    # ablehnen.
+    smtp_user = (ini.get("smtp_user") or ini.get("mail_user") or "").strip()
+    smtp_pass = (ini.get("smtp_pass") or ini.get("mail_pass") or "").strip()
+    from_addr = (ini.get("mail_from") or smtp_user or "").strip()
     if not from_addr:
         raise RuntimeError("mail account not configured (sender address)")
     domain = from_addr.split("@")[-1] if "@" in from_addr else "paperledger.local"
@@ -3081,9 +3088,8 @@ def _mail_send_ini(ini: dict, to_addr: str, subject: str, body: str) -> None:
         if mode == "starttls":
             server.starttls()
             server.ehlo()
-        if (ini.get("smtp_user") or "").strip():
-            server.login(ini["smtp_user"].strip(),
-                        (ini.get("smtp_pass") or "").strip())
+        if smtp_user:
+            server.login(smtp_user, smtp_pass)
         server.sendmail(from_addr, [to_addr], msg.encode("utf-8"))
     finally:
         try:
@@ -12906,7 +12912,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0ap' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0aq' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

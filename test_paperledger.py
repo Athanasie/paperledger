@@ -286,6 +286,65 @@ def main():
                     os.environ.pop(_k, None)
                 else:
                     os.environ[_k] = _v
+
+        # 6. SMTP-Fallback der Bruecke: leere smtp_user/smtp_pass muessen
+        #    auf das gemeinsame Postfach-Login (mail_user/mail_pass)
+        #    zurueckfallen, sonst antwortet der Server mit 530.
+        import smtplib as _smtplib
+
+        class _FakeSMTP:
+            instances = []
+
+            def __init__(self, host, port, timeout=None):
+                self.logins = []
+                self.sent = []
+                _FakeSMTP.instances.append(self)
+
+            def ehlo(self):
+                pass
+
+            def starttls(self):
+                pass
+
+            def login(self, user, pw):
+                self.logins.append((user, pw))
+
+            def sendmail(self, frm, to, data):
+                self.sent.append((frm, to))
+
+            def quit(self):
+                pass
+
+        _orig_smtp = _smtplib.SMTP
+        _smtplib.SMTP = _FakeSMTP
+        try:
+            _ini = {"smtp_host": "smtp.example.com", "smtp_port": "587",
+                    "mail_user": "postfach@example.com",
+                    "mail_pass": "geheim",
+                    "mail_from": "paperledger@example.com"}
+            pl_mod._mail_send_ini(dict(_ini), "an@example.com", "B",
+                                  "T")
+            _fake = _FakeSMTP.instances[-1]
+            check("SMTP: Login faellt auf mail_user zurueck",
+                  _fake.logins == [("postfach@example.com", "geheim")],
+                  str(_fake.logins))
+            check("SMTP: Absender aus mail_from",
+                  _fake.sent == [("paperledger@example.com", ["an@example.com"])],
+                  str(_fake.sent))
+            # Explizite smtp_*-Felder haben Vorrang vor dem Postfach-Login.
+            _FakeSMTP.instances = []
+            _ini2 = dict(_ini)
+            _ini2.update({"smtp_user": "smtp-user@example.com",
+                          "smtp_pass": "smtp-geheim"})
+            pl_mod._mail_send_ini(_ini2, "an@example.com", "B", "T")
+            _fake2 = _FakeSMTP.instances[-1]
+            check("SMTP: explizite smtp_*-Felder haben Vorrang",
+                  _fake2.logins == [("smtp-user@example.com", "smtp-geheim")],
+                  str(_fake2.logins))
+        except Exception as e:
+            check("SMTP: Login faellt auf mail_user zurueck", False, str(e))
+        finally:
+            _smtplib.SMTP = _orig_smtp
     finally:
         bridge.terminate()
         try:
