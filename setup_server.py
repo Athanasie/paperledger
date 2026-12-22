@@ -3551,6 +3551,11 @@ button.msBtn{width:100%;text-align:left;background:var(--card);color:var(--tx);
   cursor:pointer;white-space:nowrap;font-size:13px}
 .msOpt:hover{background:var(--bg)}
 .msOff{color:var(--dim);text-align:center}
+/* Felder je Ziel untereinander (statt je Ziel 2 Spalten) */
+.tgtFields{min-width:0}
+.tgtLine{display:flex;gap:6px;align-items:center;margin:3px 0}
+.tgtLine select{flex:1;min-width:90px}
+.tgtName{flex:0 0 auto;min-width:86px;font-size:12px;color:var(--dim)}
 .setnav{margin-bottom:4px;display:flex;gap:8px;flex-wrap:wrap}
 .setnav>div{flex:0 1 auto;min-width:0}
 .setnav button{padding:7px 12px;margin-top:0}
@@ -4000,12 +4005,9 @@ de: {
   ff_acc_lbl: "Konto f\u00fcr Ausgaben (FIREFLY_ACCOUNT_ID)",
   ff_defcat_lbl: "Standard-Kategorie (Firefly III)",
   ff_ok: "Firefly III verbunden: {a} Konten, {c} Kategorien.",
-  tgt_std: "wie Standard",
+  tgt_std: "Standard",
   tgt_col: "Ziel",
-  sp_cat_col: "Kategorie (SparkyBudget)",
-  sp_acc_col: "Konto (SparkyBudget)",
-  ff_cat_col: "Kategorie (Firefly III)",
-  ff_acc_col: "Konto (Firefly III)",
+  cat_acc_lbl: "Kategorie & Konto je Ziel",
   err_no_subcat: "Keine Ausgabe-Unterkategorie in ezBookkeeping gefunden. Buchungen benötigen eine Unterkategorie (z. B. 'Ausgaben > Verschiedenes' unter einer Hauptkategorie) - lege zuerst eine in ezBookkeeping an.",
   err_sparky_nocfg: "SparkyBudget ist nicht konfiguriert (SPARKY_URL)",
   err_sparky_login: "SparkyBudget-Login fehlgeschlagen: {d}",
@@ -4091,11 +4093,9 @@ de: {
   cat_lbl: "Kategorie je Absender (statt CATEGORY_MAP-JSON)",
   cat_load: "Absender erkennen",
   cat_hint2: "Die Absender werden aus allen Quellen erkannt - Korrespondenten aus Paperless-ngx und Absender bereits verarbeiteter Mails. Die Kategorie wird anhand des Namens automatisch vorgeschlagen und kann je Absender umgestellt werden. Zusätzlich kann hier je Absender ein abweichendes ezBookkeeping-Konto gewählt werden - Absender ohne Konto-Auswahl werden auf das oben gewhlte Standardkonto gebucht. Je Absender l\u00e4sst sich auch ein abweichendes SparkyBudget-Konto w\u00e4hlen (Spalte 'Konto (SparkyBudget)'). (Bestehende manuelle Regeln aus der gespeicherten Kategorie-Zuordnung werden beim Laden automatisch angewendet.)",
-  cat_std: "(Standardkategorie)",
+  cat_std: "(Standard)",
   cat_col_corr: "Absender",
-  cat_col_cat: "Kategorie",
-  acc_col: "Konto",
-  acc_std: "(Standardkonto)",
+  acc_std: "(Standard)",
   sum_acct: "Konten je Absender",
   cat_none: "Keine Absender gefunden (weder Paperless-ngx noch bereits verarbeitete Mails).",
   cat_need: "Zuerst die Verbindungen der aktiven Ziele testen (Schritt 1), dann die Absender laden.",
@@ -4406,12 +4406,9 @@ en: {
   ff_acc_lbl: "Account for expenses (FIREFLY_ACCOUNT_ID)",
   ff_defcat_lbl: "Default category (Firefly III)",
   ff_ok: "Firefly III connected: {a} accounts, {c} categories.",
-  tgt_std: "like default",
+  tgt_std: "Standard",
   tgt_col: "Target",
-  sp_cat_col: "Category (SparkyBudget)",
-  sp_acc_col: "Account (SparkyBudget)",
-  ff_cat_col: "Category (Firefly III)",
-  ff_acc_col: "Account (Firefly III)",
+  cat_acc_lbl: "Category & account per target",
   err_no_subcat: "No expense sub-category found in ezBookkeeping. Bookings require a sub-category (e.g. 'Ausgaben > Verschiedenes' below a primary category) - create one in ezBookkeeping first.",
   err_sparky_nocfg: "SparkyBudget is not configured (SPARKY_URL)",
   err_sparky_login: "SparkyBudget login failed: {d}",
@@ -4497,11 +4494,9 @@ en: {
   cat_lbl: "Category per correspondent (instead of the CATEGORY_MAP JSON)",
   cat_load: "Detect senders",
   cat_hint2: "The senders are detected from all sources - correspondents from Paperless-ngx and the senders of already processed mails. The category is suggested automatically by name and can be changed per correspondent. Additionally a different ezBookkeeping account can be selected per correspondent - correspondents without an account selection are booked to the default account chosen above. A different SparkyBudget account can be selected per correspondent as well (column 'Account (SparkyBudget)'). (Existing manual rules from the stored category map are applied automatically when loading.)",
-  cat_std: "(default category)",
+  cat_std: "(Standard)",
   cat_col_corr: "Correspondent",
-  cat_col_cat: "Category",
-  acc_col: "Account",
-  acc_std: "(default account)",
+  acc_std: "(Standard)",
   sum_acct: "Accounts per correspondent",
   cat_none: "No senders found (neither Paperless-ngx nor processed mails).",
   cat_need: "Test the connections of your active targets first (step 1), then load the correspondents.",
@@ -6487,11 +6482,8 @@ function renderCatRows(){
   data.ffAcctAssign = {};
   data.acctAssign = {};
   data.tgtSets = data.tgtSets || {};
-  let html = '<table class="log"><tr><th>' + t("cat_col_corr") + '</th><th>' +
-    t("tgt_col") + '</th>' +
-    (tgtEbk ? '<th>' + t("cat_col_cat") + '</th><th>' + t("acc_col") + '</th>' : '') +
-    (tgtSparky ? '<th>' + t("sp_cat_col") + '</th><th>' + t("sp_acc_col") + '</th>' : '') +
-    (tgtFirefly ? '<th>' + t("ff_cat_col") + '</th><th>' + t("ff_acc_col") + '</th>' : '') + '</tr>';
+  let html = '<table class="log"><tr><th style="min-width:120px">' + t("cat_col_corr") + '</th><th style="min-width:130px">' +
+    t("tgt_col") + '</th><th>' + t("cat_acc_lbl") + '</th></tr>';
   data.correspondents.forEach((c, i) => {
     // Gespeicherte Regel (sofern vorhanden) wiederherstellen
     let rule = null;
@@ -6587,11 +6579,12 @@ function renderCatRows(){
       '<div class="msPanel hidden" data-idx="' + i + '">' +
       (actives.length ? actives.map(msChk).join("") :
         '<div class="msOff">' + esc(t("sel_tgt_none")) + '</div>') +
-      '</div></div></td>';
-    if (tgtEbk){
-      if (!effSet.includes("ebk")){
-        html += '<td class="msOff">—</td><td class="msOff">—</td>';
-      } else {
+      '</div></div></td><td class="tgtFields">';
+    // Felder je Ziel UNTEREINANDER: statt je Ziel zwei Tabellen-Spalten
+    // (bei drei Zielen sechs enge Spalten) bekommt jedes (effektiv)
+    // ausgewaehlte Ziel eine Zeile mit Kategorie + Konto.
+    const lines = [];
+    if (tgtEbk && effSet.includes("ebk")){
       const byId = id => (data.categories || []).find(x => String(x.id) === String(id));
       const sugg = ranked.map(byId).filter(Boolean);
       const suggIds = sugg.map(x => String(x.id));
@@ -6601,24 +6594,21 @@ function renderCatRows(){
         "<option value='" + esc(String(a.id)) + "'" +
         (String(a.id) === String(acsel) ? " selected" : "") +
         ">" + esc(a.name) + "</option>";
-      html += '<td>' +
+      lines.push('<div class="tgtLine"><span class="tgtName">' +
+        TGT_LABELS.ebk + '</span>' +
         '<select class="catSel" data-idx="' + i + '">' +
         "<option value=''>" + esc(t("cat_std")) + "</option>" +
         (sugg.length ? "<optgroup label='" + esc(t("cat_sugg")) + "'>" +
           sugg.map(x => opt(x, sel)).join("") + "</optgroup>" : "") +
         "<optgroup label='" + esc(t("cat_all")) + "'>" +
           rest.map(x => opt(x, sel)).join("") + "</optgroup>" +
-        '</select></td><td>' +
+        '</select>' +
         '<select class="accSel" data-idx="' + i + '">' +
         "<option value=''>" + esc(t("acc_std")) + "</option>" +
         (data.accounts || []).map(optAcc).join("") +
-        '</select></td>';
-      }
+        '</select></div>');
     }
-    if (tgtSparky){
-      if (!effSet.includes("sparky")){
-        html += '<td class="msOff">—</td><td class="msOff">—</td>';
-      } else {
+    if (tgtSparky && effSet.includes("sparky")){
       const spSugg = suggestRanked(c.name, data.spCategories)
         .map(id => (data.spCategories || [])
           .find(x => String(x.id) === String(id)))
@@ -6626,27 +6616,24 @@ function renderCatRows(){
       const spSuggIds = spSugg.map(x => String(x.id));
       const spRest = (data.spCategories || [])
         .filter(x => !spSuggIds.includes(String(x.id)));
-      html += '<td>' +
+      lines.push('<div class="tgtLine"><span class="tgtName">' +
+        TGT_LABELS.sparky + '</span>' +
         '<select class="spCatSel" data-idx="' + i + '">' +
         "<option value=''>" + esc(t("cat_std")) + "</option>" +
         (spSugg.length ? "<optgroup label='" + esc(t("cat_sugg")) + "'>" +
           spSugg.map(x => opt(x, spsel)).join("") + "</optgroup>" : "") +
         "<optgroup label='" + esc(t("cat_all")) + "'>" +
           spRest.map(x => opt(x, spsel)).join("") + "</optgroup>" +
-        '</select></td><td>' +
+        '</select>' +
         '<select class="spAccSel" data-idx="' + i + '">' +
         "<option value=''>" + esc(t("acc_std")) + "</option>" +
         (data.spAccounts || []).map(a =>
           "<option value='" + esc(String(a.id)) + "'" +
           (String(a.id) === String(spasel) ? " selected" : "") +
           ">" + esc(a.name) + "</option>").join("") +
-        '</select></td>';
-      }
+        '</select></div>');
     }
-    if (tgtFirefly){
-      if (!effSet.includes("firefly")){
-        html += '<td class="msOff">—</td><td class="msOff">—</td>';
-      } else {
+    if (tgtFirefly && effSet.includes("firefly")){
       const ffSugg = suggestRanked(c.name, data.ffCategories)
         .map(id => (data.ffCategories || [])
           .find(x => String(x.id) === String(id)))
@@ -6654,24 +6641,25 @@ function renderCatRows(){
       const ffSuggIds = ffSugg.map(x => String(x.id));
       const ffRest = (data.ffCategories || [])
         .filter(x => !ffSuggIds.includes(String(x.id)));
-      html += '<td>' +
+      lines.push('<div class="tgtLine"><span class="tgtName">' +
+        TGT_LABELS.firefly + '</span>' +
         '<select class="ffCatSel" data-idx="' + i + '">' +
         "<option value=''>" + esc(t("cat_std")) + "</option>" +
         (ffSugg.length ? "<optgroup label='" + esc(t("cat_sugg")) + "'>" +
           ffSugg.map(x => opt(x, ffsel)).join("") + "</optgroup>" : "") +
         "<optgroup label='" + esc(t("cat_all")) + "'>" +
           ffRest.map(x => opt(x, ffsel)).join("") + "</optgroup>" +
-        '</select></td><td>' +
+        '</select>' +
         '<select class="ffAccSel" data-idx="' + i + '">' +
         "<option value=''>" + esc(t("acc_std")) + "</option>" +
         (data.ffAccounts || []).map(a =>
           "<option value='" + esc(String(a.id)) + "'" +
           (String(a.id) === String(ffasel) ? " selected" : "") +
           ">" + esc(a.name) + "</option>").join("") +
-        '</select></td>';
-      }
+        '</select></div>');
     }
-    html += '</tr>';
+    html += (lines.length ? lines.join("") :
+      '<div class="msOff">—</div>') + '</td></tr>';
   });
   html += '</table>';
   out.className = "status";

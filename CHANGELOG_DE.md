@@ -413,6 +413,13 @@ und dieses Projekt folgt
   identisch zum globalen Standard wird als "wie Standard" gesichert;
   gespeicherte Regeln mit inzwischen inaktiven Zielen fallen beim
   erneuten Speichern der Tabelle auf den Standard zurueck.
+- **Absender-Tabelle: eine Zeile je Ziel statt Spalten-Paare**: Bei
+  mehreren aktiven Zielen stauchten die Kategorie-/Konto-Spalten die
+  Tabelle (bei drei Zielen sechs enge Spalten). Die dritte Spalte
+  stapelt jetzt eine Zeile je ausgewaehltem Ziel - Zielname, daneben
+  Kategorie- und Konto-Dropdown. Labels gekuerzt:
+  "wie Standard"/"(Standardkategorie)"/"(Standardkonto)" heissen
+  jetzt alle "Standard"/"(Standard)".
 
 ## [0.1.0] - 2026-12-20
 

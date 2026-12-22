@@ -390,6 +390,13 @@ and this project adheres to
   placeholder. A selection equal to the global default is saved as
   "like default"; saved rules with now-inactive targets fall back to
   the default when the table is re-saved.
+- **Sender table: one line per target instead of column pairs**: with
+  several active targets the category/account columns squeezed the
+  table (six narrow columns at three targets). The third column now
+  stacks one line per selected target - target name, then category
+  and account dropdowns next to each other. Labels shortened:
+  "wie Standard"/"(Standardkategorie)"/"(Standardkonto)" are all
+  "Standard"/"(Standard)" now.
 
 ## [0.1.0] - 2026-12-20
 
