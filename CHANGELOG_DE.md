@@ -420,6 +420,17 @@ und dieses Projekt folgt
   Kategorie- und Konto-Dropdown. Labels gekuerzt:
   "wie Standard"/"(Standardkategorie)"/"(Standardkonto)" heissen
   jetzt alle "Standard"/"(Standard)".
+- **Hauptziel-Modell**: Bei mehreren aktiven Zielen verlangt der
+  Auswahl-Tab ein Hauptziel (Radio-Gruppe unter den Ziel-Checkboxen) -
+  das Standard-Ziel fuer Absender ohne eigene Zuordnung. BOOKING_TARGET
+  speichert das Hauptziel, die neue .env-Variable ACTIVE_TARGETS den
+  kommagetrennten aktiven Satz; jedes aktive Ziel muss vollstaendig
+  konfiguriert sein (es ist in der Zuordnung anwaehlbar). Die
+  Zuordnung zeigt bei "Standard"-Absendern nur noch die Felder des
+  HAUPTZIELS statt aller aktiven Ziele; paralleles Bucken bleibt die
+  Mehrfachauswahl je Absender. Alte Kombinations-Werte migrieren
+  automatisch: in den aktiven Satz zerlegt, Hauptziel ist der erste
+  Eintrag (ebk vor sparky vor firefly).
 
 ## [0.1.0] - 2026-12-20
 

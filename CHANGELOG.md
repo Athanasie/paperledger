@@ -397,6 +397,17 @@ and this project adheres to
   and account dropdowns next to each other. Labels shortened:
   "wie Standard"/"(Standardkategorie)"/"(Standardkonto)" are all
   "Standard"/"(Standard)" now.
+- **Primary target (Hauptziel)**: with several active targets the
+  selection tab requires a primary target (radio group below the
+  target checkboxes) - the default for senders without their own
+  assignment. BOOKING_TARGET stores the primary, the new
+  ACTIVE_TARGETS env variable holds the comma-separated active set;
+  every active target must be fully configured (it is selectable in
+  the assignment). The assignment shows the primary's fields for
+  "Standard" senders now instead of every active target's; parallel
+  booking remains a per-sender multi-select. Old combination values
+  migrate automatically: split into the active set, the primary is
+  the first entry (ebk before sparky before firefly).
 
 ## [0.1.0] - 2026-12-20
 
