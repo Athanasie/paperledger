@@ -437,7 +437,10 @@ und dieses Projekt folgt
   ein Absender erscheint, wenn IRGENDEIN gewaehltes Ziel Teil seiner
   effektiven Auswahl ist). Filter blenden nur Zeilen ein/aus -
   ungespeicherte Zuordnungen bleiben unberuehrt; beide Filter
-  kombinieren sich mit UND.
+  kombinieren sich mit UND. Die Filter-Steuerlemente sitzen als erste
+  Zeile der Tabelle - das Absender-Feld direkt ueber der Absender-
+  Spalte, die Ziel-Mehrfachauswahl ueber der Ziel-Spalte - und haben
+  eine einheitliche Hoehe von 34 px wie die Dropdown-Buttons.
 
 ## [0.1.0] - 2026-12-20
 

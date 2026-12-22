@@ -413,7 +413,10 @@ and this project adheres to
   multi-select dropdown over the active targets (OR logic: a sender
   shows if ANY selected target is part of its effective set). Filters
   only show/hide the existing rows, so unsaved assignments stay
-  untouched; both filters combine with AND.
+  untouched; both filters combine with AND. The filter controls sit
+  as the table's first row - the sender input directly over the
+  sender column, the target multi-select over the target column -
+  and share a uniform 34 px height with the dropdown buttons.
 
 ## [0.1.0] - 2026-12-20
 
