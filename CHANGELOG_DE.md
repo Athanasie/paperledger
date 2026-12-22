@@ -151,6 +151,26 @@ und dieses Projekt folgt
   Bruecken-Neustart entfaellt, der Healthcheck prueft stattdessen den
   Einrichtungsserver.
 ### Geändert
+- **Auswahl-Seite überarbeitet**: Sie ist in "Quellen" (Paperless-ngx,
+  Mail-Import) und "Ziele" (ezBookkeeping, SparkyBudget, Firefly III)
+  aufgeteilt. Die Buchungsziele sind Checkboxen statt Radio-Buttons -
+  mehrere angekreuzte Ziele buchen automatisch parallel. Neuer
+  Hinweis über dem Speichern-Button: Die Buchungsziele erhalten die
+  erkannten Buchungen aus den ausgewählten Quellen; beim Umschalten
+  bleiben die Zugangsdaten aller Dienste erhalten. Der Assistent
+  nutzt dieselbe Struktur.
+- **Dienst-Tabs reagieren sofort**: Ein frisch angekreuzter Dienst in
+  der Auswahl zeigt seine Unterseite sofort (auch vor dem Speichern)
+  und kann direkt konfiguriert werden - zuvor ließ sich ein neu
+  aktiviertes Paperless-ngx nirgends konfigurieren und das Speichern
+  scheiterte an "Missing value: paperless_url".
+- "Zuordnung" steht im Untermenü direkt hinter "Auswahl". Die
+  ausgegrauten "Kommt bald"-Tabs für Actual Budget, Nextcloud und den
+  direkten PDF-/Foto-Import sind weg - Work in Progress wird nur auf
+  der Auswahl-Seite erwähnt.
+- Speichern ohne ein einziges Buchungsziel wird mit klarer Meldung
+  abgewiesen, bevor es den Server erreicht.
+### Geändert
 - **Einstellungs-Menü umgebaut**: Die Reiter sind jetzt Allgemein -
   Account - Mail - Dienste - Backups - Updates. Alles Dienst-Bezogene
   liegt unter "Dienste" mit Untermenü: "Auswahl" (Dienst-Schalter und

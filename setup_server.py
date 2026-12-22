@@ -3361,7 +3361,6 @@ button.dng{background:var(--err);color:#fff}
 .setnav{margin-bottom:4px;display:flex;gap:8px;flex-wrap:wrap}
 .setnav>div{flex:0 1 auto;min-width:0}
 .setnav button{padding:7px 12px;margin-top:0}
-.svcSoon{opacity:.55}
 .permrow{display:flex;flex-wrap:wrap;gap:2px 18px;margin-top:6px}
 .permrow .check{margin-top:0}
 button:disabled{opacity:.5;cursor:default}
@@ -3436,15 +3435,12 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
   </div>
   <div class="setnav hidden" id="svcNav" style="margin:0 0 12px 0">
     <div><button class="sec" id="svcSel"></button></div>
+    <div><button class="sec" id="svcMap"></button></div>
     <div><button class="sec" id="svcMailImport"></button></div>
     <div><button class="sec" id="svcPaperless"></button></div>
     <div><button class="sec" id="svcEbk"></button></div>
     <div><button class="sec" id="svcSparky"></button></div>
     <div><button class="sec" id="svcFirefly"></button></div>
-    <div><button class="sec svcSoon" id="svcActual"></button></div>
-    <div><button class="sec svcSoon" id="svcNextcloud"></button></div>
-    <div><button class="sec svcSoon" id="svcDirect"></button></div>
-    <div><button class="sec" id="svcMap"></button></div>
   </div>
   <div id="pageGeneral">
   <div class="row">
@@ -3570,29 +3566,6 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
   <div class="hidden" id="pageSvcEbk"><div id="ebkSvcBody"></div></div>
   <div class="hidden" id="pageSvcSparky"><div id="spSvcBody"></div></div>
   <div class="hidden" id="pageSvcFirefly"><div id="ffSvcBody"></div></div>
-  <div class="hidden" id="pageSvcActual">
-    <h4>Actual Budget</h4>
-    <div class="hint" id="abHintEl"></div>
-    <div class="row" style="opacity:0.6">
-      <div><label id="abUrlLbl"></label><input type="text" id="abUrl" disabled></div>
-    </div>
-  </div>
-  <div class="hidden" id="pageSvcNextcloud">
-    <h4 id="ncTitle"></h4>
-    <div class="hint" id="ncHint"></div>
-    <div class="row" style="opacity:0.6">
-      <div><label id="ncUrlLbl"></label><input type="text" id="ncUrl" disabled></div>
-      <div><label id="ncFolderLbl"></label><input type="text" id="ncFolder" disabled></div>
-    </div>
-  </div>
-  <div class="hidden" id="pageSvcDirect">
-    <h4 id="diTitle"></h4>
-    <div class="hint" id="diHint"></div>
-    <div class="row" style="opacity:0.6">
-      <div><input type="file" id="diFile" disabled></div>
-      <div><button class="sec" id="diBtn" disabled></button></div>
-    </div>
-  </div>
   <div class="hidden" id="pageSvcMap"><div id="mapSvcBody"></div></div>
   <div class="hidden" id="pageBackup">
     <div class="hint" id="buHint" style="margin-top:0"></div>
@@ -3808,7 +3781,10 @@ de: {
   use_pp_lbl: "Paperless-ngx einrichten (Dokumente &#8594; Buchungen \u00fcber den Webhook)",
   use_pp_toggle: "Paperless-ngx nutzen",
   use_mi_lbl: "Mail-Import einrichten (Rechnungen aus dem Postfach buchen)",
-  use_tgt_note: "Das ausgew\u00e4hlte Buchungsziel erh\u00e4lt die Buchungen aus Paperless-ngx und dem Mail-Import. Beim Umschalten bleiben die Zugangsdaten aller Dienste erhalten.",
+  sel_save_hint: "Die Buchungsziele erhalten die erkannten Buchungen aus den ausgew\u00e4hlten Quellen. Beim Umschalten bleiben die Zugangsdaten aller Dienste erhalten.",
+  sel_tgt_none: "Mindestens ein Buchungsziel muss ausgew\u00e4hlt sein.",
+  src_lbl: "Quellen",
+  dst_lbl: "Ziele (Buchhaltung)",
   tgt_lbl: "Buchungsziel",
   tgt_ebk: "ezBookkeeping (API-Token)",
   tgt_sparky: "SparkyBudget (Web-Login)",
@@ -4183,7 +4159,10 @@ en: {
   use_pp_lbl: "Set up Paperless-ngx (documents &#8594; bookings via the webhook)",
   use_pp_toggle: "Use Paperless-ngx",
   use_mi_lbl: "Set up mail import (book invoices from the mailbox)",
-  use_tgt_note: "The selected booking target receives the bookings from Paperless-ngx and the mail import. Switching keeps the credentials of all services.",
+  sel_save_hint: "The booking targets receive the detected bookings from the selected sources. Switching keeps the credentials of all services.",
+  sel_tgt_none: "At least one booking target must be selected.",
+  src_lbl: "Sources",
+  dst_lbl: "Targets (accounting)",
   tgt_lbl: "Booking target",
   tgt_ebk: "ezBookkeeping (API token)",
   tgt_sparky: "SparkyBudget (web login)",
@@ -4620,13 +4599,8 @@ function applyI18n(){
   document.getElementById("svcEbk").textContent = "ezBookkeeping";
   document.getElementById("svcSparky").textContent = t("sparky");
   document.getElementById("svcFirefly").textContent = "Firefly III";
-  document.getElementById("svcActual").textContent = t("svc_actual") + " \u2014 " + t("svc_soon");
-  document.getElementById("svcNextcloud").textContent = t("nc_title") + " \u2014 " + t("svc_soon");
-  document.getElementById("svcDirect").textContent = t("di_title") + " \u2014 " + t("svc_soon");
   document.getElementById("svcMap").textContent = t("svc_map");
   document.getElementById("navBackup").textContent = t("bu_nav");
-  document.getElementById("abHintEl").textContent = t("ab_hint");
-  document.getElementById("abUrlLbl").textContent = t("url");
   document.getElementById("genBookLbl").textContent = t("gen_book_lbl");
   document.getElementById("tzLbl").textContent = t("tz_lbl");
   document.getElementById("tzHintEl").textContent = t("tz_hint");
@@ -4644,15 +4618,8 @@ function applyI18n(){
   document.getElementById("noteClose").textContent = "OK";
   document.getElementById("buRestoreLast").textContent = t("bu_restore_last");
   document.getElementById("miHint").innerHTML = t("mi_hint");
-  document.getElementById("diTitle").textContent = t("di_title");
   document.getElementById("aboutTitle").textContent = t("about_title");
   document.getElementById("aboutClose").textContent = t("about_close");
-  document.getElementById("diHint").textContent = t("di_hint");
-  document.getElementById("diBtn").textContent = t("di_btn");
-  document.getElementById("ncTitle").textContent = t("nc_title");
-  document.getElementById("ncHint").textContent = t("nc_hint");
-  document.getElementById("ncUrlLbl").textContent = t("nc_url_lbl");
-  document.getElementById("ncFolderLbl").textContent = t("nc_folder_lbl");
   document.getElementById("miIntervalLbl").textContent = t("mi_interval");
   document.getElementById("miSinceLbl").textContent = t("mi_since");
   document.getElementById("miModeLbl").textContent = t("mi_mode");
@@ -5038,13 +5005,19 @@ function updNavVis(){
   const showSvc = (svcPerm && configured) || perm("mailimport");
   document.getElementById("navMail").classList.toggle("hidden", !perm("mail"));
   document.getElementById("navServices").classList.toggle("hidden", !showSvc);
-  // Untermenü: Auswahl immer, Dienst-Unterseiten nur für aktive Dienste;
-  // Work-in-Progress-Dienste bleiben ausgegraut sichtbar (Coming Soon).
+  // Untermenü: Auswahl und Zuordnung immer, Dienst-Unterseiten fuer
+  // AKTIVE Dienste. Massgeblich ist der LIVE-Zustand der Schalter in
+  // der Auswahl - ein frisch angeklickter Dienst ist sofort da (auch
+  // vor dem Speichern), damit er konfiguriert werden kann.
   document.getElementById("svcSel").classList.toggle("hidden", false);
+  const miEl = document.getElementById("miSelEnabled");
+  const miOn = miEl ? miEl.checked : !!st.mailimport_enabled;
   document.getElementById("svcMailImport").classList.toggle(
-    "hidden", !(perm("mailimport") && !!st.mailimport_enabled));
+    "hidden", !(perm("mailimport") && miOn));
   const svcOn = svcPerm && configured;
-  document.getElementById("svcPaperless").classList.toggle("hidden", !(svcOn && ppEnabled()));
+  const ppEl = document.getElementById("usePpCfg");
+  const ppOn = ppEl ? ppEl.checked : ppEnabled();
+  document.getElementById("svcPaperless").classList.toggle("hidden", !(svcOn && ppOn));
   document.getElementById("svcEbk").classList.toggle("hidden", !(svcOn && activeEbk()));
   document.getElementById("svcSparky").classList.toggle("hidden", !(svcOn && activeSparky()));
   document.getElementById("svcFirefly").classList.toggle("hidden", !(svcOn && activeFirefly()));
@@ -5062,7 +5035,7 @@ function updNavVis(){
 }
 
 const SVC_PAGES = ["svcsel", "mailimport", "paperless", "svcebk", "svcsparky",
-                   "svcfirefly", "svcactual", "svcnextcloud", "svcdirect", "svcmap"];
+                   "svcfirefly", "svcmap"];
 
 function showSetPage(p){
   document.getElementById("pageGeneral").classList.toggle("hidden", p !== "general");
@@ -5074,9 +5047,6 @@ function showSetPage(p){
   document.getElementById("pageSvcEbk").classList.toggle("hidden", p !== "svcebk");
   document.getElementById("pageSvcSparky").classList.toggle("hidden", p !== "svcsparky");
   document.getElementById("pageSvcFirefly").classList.toggle("hidden", p !== "svcfirefly");
-  document.getElementById("pageSvcActual").classList.toggle("hidden", p !== "svcactual");
-  document.getElementById("pageSvcNextcloud").classList.toggle("hidden", p !== "svcnextcloud");
-  document.getElementById("pageSvcDirect").classList.toggle("hidden", p !== "svcdirect");
   document.getElementById("pageSvcMap").classList.toggle("hidden", p !== "svcmap");
   document.getElementById("pageBackup").classList.toggle("hidden", p !== "backup");
   document.getElementById("pageAccounts").classList.toggle("hidden", p !== "accounts");
@@ -5093,9 +5063,6 @@ function showSetPage(p){
   document.getElementById("svcEbk").classList.toggle("on", p === "svcebk");
   document.getElementById("svcSparky").classList.toggle("on", p === "svcsparky");
   document.getElementById("svcFirefly").classList.toggle("on", p === "svcfirefly");
-  document.getElementById("svcActual").classList.toggle("on", p === "svcactual");
-  document.getElementById("svcNextcloud").classList.toggle("on", p === "svcnextcloud");
-  document.getElementById("svcDirect").classList.toggle("on", p === "svcdirect");
   document.getElementById("svcMap").classList.toggle("on", p === "svcmap");
   if (p === "mail" && data.logged) loadMail(false);
   if (p === "mailimport") loadMailImport();
@@ -5129,9 +5096,6 @@ document.getElementById("svcPaperless").onclick = () => showSetPage("paperless")
 document.getElementById("svcEbk").onclick = () => showSetPage("svcebk");
 document.getElementById("svcSparky").onclick = () => showSetPage("svcsparky");
 document.getElementById("svcFirefly").onclick = () => showSetPage("svcfirefly");
-document.getElementById("svcActual").onclick = () => showSetPage("svcactual");
-document.getElementById("svcNextcloud").onclick = () => showSetPage("svcnextcloud");
-document.getElementById("svcDirect").onclick = () => showSetPage("svcdirect");
 document.getElementById("svcMap").onclick = () => showSetPage("svcmap");
 document.getElementById("selfSave").onclick = saveSelf;
 document.getElementById("acctCreate").onclick = createAccount;
@@ -5488,16 +5452,16 @@ function ppEnabled(){
 
 function svcSelectCard(){
   return '<div class="card"><h2>' + t("use_title") + '</h2>' +
+   '<h3>' + t("src_lbl") + '</h3>' +
    '<div class="check"><input type="checkbox" id="usePp"' + (data.usePp !== false ? " checked" : "") + '><label style="margin:0" for="usePp">' + t("use_pp_lbl") + '</label></div>' +
    '<div class="check"><input type="checkbox" id="useMi"' + (data.useMi ? " checked" : "") + '><label style="margin:0" for="useMi">' + t("use_mi_lbl") + '</label></div>' +
-   '<div style="margin-top:10px"><label>' + t("tgt_lbl") + '</label>' +
-   '<div class="check"><input type="radio" name="btarget" id="tgtEbk" value="ebk"' + (bookingTarget() !== "sparky" ? ' checked' : '') + '><label style="margin:0" for="tgtEbk">' + t("tgt_ebk") + '</label></div>' +
-   '<div class="check"><input type="radio" name="btarget" id="tgtSparky" value="sparky"' + (bookingTarget() === "sparky" ? ' checked' : '') + '><label style="margin:0" for="tgtSparky">' + t("tgt_sparky") + '</label></div>' +
-   '<div class="check"><input type="radio" name="btarget" id="tgtBoth" value="both"' + (bookingTarget() === "both" ? ' checked' : '') + '><label style="margin:0" for="tgtBoth">' + t("tgt_both") + '</label></div>' +
-   '<div class="check"><input type="radio" name="btarget" id="tgtFirefly" value="firefly"' + (bookingTarget() === "firefly" ? ' checked' : '') + '><label style="margin:0" for="tgtFirefly">Firefly III (API-Token)</label></div>' +
-   '<div class="check"><input type="radio" name="btarget" id="tgtAll" value="all"' + (bookingTarget() === "all" ? ' checked' : '') + '><label style="margin:0" for="tgtAll">' + t("tgt_all") + '</label></div></div>' +
-   '<div class="hint">' + t("use_tgt_note") + '</div>' +
    '<div class="hint' + (data.useMi ? "" : " hidden") + '" id="useMiNote">' + t("use_mi_note") + '</div>' +
+   '<h3>' + t("dst_lbl") + '</h3>' +
+   '<div class="check"><input type="checkbox" id="wTgtEbk"' + (activeEbk() ? " checked" : "") + '><label style="margin:0" for="wTgtEbk">' + t("tgt_ebk") + '</label></div>' +
+   '<div class="check"><input type="checkbox" id="wTgtSparky"' + (activeSparky() ? " checked" : "") + '><label style="margin:0" for="wTgtSparky">' + t("tgt_sparky") + '</label></div>' +
+   '<div class="check"><input type="checkbox" id="wTgtFirefly"' + (activeFirefly() ? " checked" : "") + '><label style="margin:0" for="wTgtFirefly">Firefly III (API-Token)</label></div>' +
+   '<div class="hint">' + t("ff_note") + '</div>' +
+   '<div class="hint">' + t("sel_save_hint") + '</div>' +
    '</div>';
 }
 
@@ -5510,6 +5474,25 @@ function ppSectionHtml(){
 }
 
 function bookingTarget(){
+  // Auswahl-Seite/Assistent: Das Ziel ergibt sich aus den Checkboxen
+  // (mehrere angekreuzt = parallel buchen). Ohne Checkboxen im DOM gilt
+  // der letzte gewaehlte Wert bzw. die gespeicherte Konfiguration.
+  const e = document.getElementById("tgtEbkChk") || document.getElementById("wTgtEbk");
+  if (e){
+    const on = (id) => {
+      const el = document.getElementById(id);
+      return el ? el.checked : false;
+    };
+    const ebk = on("tgtEbkChk") || on("wTgtEbk");
+    const sp = on("tgtSparkyChk") || on("wTgtSparkyChk");
+    const ff = on("tgtFireflyChk") || on("wTgtFireflyChk");
+    if (ebk && sp && ff) return "all";
+    if (ebk && sp) return "both";
+    if (ff && !ebk && !sp) return "firefly";
+    if (sp && !ebk) return "sparky";
+    if (ebk) return "ebk";
+    return "";
+  }
   if (data.target) return data.target;
   return (((data.state || {}).config || {}).booking_target) || "ebk";
 }
@@ -5713,20 +5696,18 @@ function render(){
     // Untermenü "Auswahl": Dienste-Schalter + Buchungsziel an einem Ort
     selBody.innerHTML =
      '<div class="hint" style="margin-top:0">' + t("sel_hint") + '</div>' +
+     '<h3>' + t("src_lbl") + '</h3>' +
      '<div class="check"><input type="checkbox" id="usePpCfg"' + (ppEnabled() ? " checked" : "") + '><label style="margin:0" for="usePpCfg">' + t("use_pp_toggle") + '</label></div>' +
      '<div class="hint' + (ppEnabled() ? " hidden" : "") + '" id="ppOffNote">' + t("pp_off") + '</div>' +
      (perm("mailimport") ?
        '<div class="check"><input type="checkbox" id="miSelEnabled"' + (((data.state || {}).mailimport_enabled) ? " checked" : "") + '><label style="margin:0" for="miSelEnabled">' + t("mi_enabled") + '</label></div>' +
        '<div class="hint">' + t("sel_mi_note") + '</div>' : "") +
-     '<label>' + t("tgt_lbl") + '</label>' +
-     '<div class="check"><input type="radio" name="btargetCfg" id="tgtEbkCfg" value="ebk"' + (bookingTarget() !== "sparky" && bookingTarget() !== "firefly" && bookingTarget() !== "all" ? ' checked' : '') + '><label style="margin:0" for="tgtEbkCfg">' + t("tgt_ebk") + '</label></div>' +
-     '<div class="check"><input type="radio" name="btargetCfg" id="tgtSparkyCfg" value="sparky"' + (bookingTarget() === "sparky" ? ' checked' : '') + '><label style="margin:0" for="tgtSparkyCfg">' + t("tgt_sparky") + '</label></div>' +
-     '<div class="check"><input type="radio" name="btargetCfg" id="tgtBothCfg" value="both"' + (bookingTarget() === "both" ? ' checked' : '') + '><label style="margin:0" for="tgtBothCfg">' + t("tgt_both") + '</label></div>' +
-     '<div class="check"><input type="radio" name="btargetCfg" id="tgtFireflyCfg" value="firefly"' + (bookingTarget() === "firefly" ? ' checked' : '') + '><label style="margin:0" for="tgtFireflyCfg">Firefly III (API-Token)</label></div>' +
-     '<div class="check"><input type="radio" name="btargetCfg" id="tgtAllCfg" value="all"' + (bookingTarget() === "all" ? ' checked' : '') + '><label style="margin:0" for="tgtAllCfg">' + t("tgt_all") + '</label></div>' +
-     '<div class="check"><input type="radio" name="btargetCfg" id="tgtActualCfg" value="actual" disabled><label style="margin:0;opacity:0.6" for="tgtActualCfg">Actual Budget — ' + t("ff_soon") + '</label></div>' +
+     '<h3>' + t("dst_lbl") + '</h3>' +
+     '<div class="check"><input type="checkbox" id="tgtEbkChk"' + (activeEbk() ? " checked" : "") + '><label style="margin:0" for="tgtEbkChk">' + t("tgt_ebk") + '</label></div>' +
+     '<div class="check"><input type="checkbox" id="tgtSparkyChk"' + (activeSparky() ? " checked" : "") + '><label style="margin:0" for="tgtSparkyChk">' + t("tgt_sparky") + '</label></div>' +
+     '<div class="check"><input type="checkbox" id="tgtFireflyChk"' + (activeFirefly() ? " checked" : "") + '><label style="margin:0" for="tgtFireflyChk">Firefly III (API-Token)</label></div>' +
      '<div class="hint">' + t("ff_note") + '</div>' +
-     '<div class="hint">' + t("use_tgt_note") + '</div>' +
+     '<div class="hint">' + t("sel_save_hint") + '</div>' +
      '<hr><button id="selSave">' + t("sv_save") + '</button>' +
      '<div id="selSaveStatus" class="status"></div>';
     // Paperless: nur noch die Konfiguration (der Schalter liegt in der Auswahl)
@@ -5779,9 +5760,9 @@ function render(){
       if (up) up.onchange = function(){ data.usePp = this.checked; rerenderWizard(); };
       const um = document.getElementById("useMi");
       if (um) um.onchange = function(){ data.useMi = this.checked; rerenderWizard(); };
-      ["tgtEbk","tgtSparky","tgtBoth"].forEach(id => {
+      ["wTgtEbk","wTgtSparky","wTgtFirefly"].forEach(id => {
         const el = document.getElementById(id);
-        if (el) el.onchange = function(){ data.target = this.value; rerenderWizard(); };
+        if (el) el.onchange = function(){ data.target = bookingTarget(); rerenderWizard(); };
       });
       document.getElementById("scan").onclick = () => scanNet("scanout", "ppUrl", "ebkUrl");
       document.getElementById("save").onclick = () => save("saveStatus");
@@ -5791,20 +5772,23 @@ function render(){
       const upc = document.getElementById("usePpCfg");
       if (upc) upc.onchange = function(){
         document.getElementById("ppOffNote").classList.toggle("hidden", this.checked);
+        updNavVis();   // Tab sofort ein-/ausblenden (auch vor dem Speichern)
       };
+      const mseSvc = document.getElementById("miSelEnabled");
+      if (mseSvc) mseSvc.onchange = updNavVis;
       document.getElementById("selSave").onclick = () => save("selSaveStatus");
       document.getElementById("ppSave").onclick = () => save("ppSaveStatus");
       document.getElementById("ebkSave").onclick = () => save("ebkSaveStatus");
       document.getElementById("spSave").onclick = () => save("spSaveStatus");
       document.getElementById("ffSave").onclick = () => save("ffSaveStatus");
       document.getElementById("mapSave").onclick = () => save("mapSaveStatus");
-      ["tgtEbkCfg","tgtSparkyCfg","tgtBothCfg","tgtFireflyCfg","tgtAllCfg"].forEach(id => {
+      // Buchungsziele als Checkboxen: das Ziel (auch parallel) ergibt
+      // sich aus dem Kreuzchen-Set; die Tabs folgen sofort.
+      ["tgtEbkChk","tgtSparkyChk","tgtFireflyChk"].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.onchange = function(){
-          data.target = this.value;
-          render();
-          prefillForm();   // Felder wieder vorbelegen - sonst WAERE der
-                           // Zielswitch ein Datenverlust im UI
+          data.target = bookingTarget();
+          updNavVis();
         };
       });
     }
@@ -5830,6 +5814,7 @@ function render(){
         const r = await api("/api/mailimport", {enabled: this.checked});
         if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
         st.className = "status ok"; st.textContent = t("mi_saved");
+        updNavVis();   // Mail-Import-Tab sofort ein-/ausblenden
       } catch (e) { st.className = "status err"; st.textContent = String(e); }
     };
   }
@@ -6368,14 +6353,19 @@ function updateSummary(){
   const sumEl = document.getElementById("sum");
   if (!sumEl) return;
   const c = cfg();
+  // Ziel-Checkboxen: Zusammenstellung analog bookingTarget()
+  const tgt = bookingTarget();
+  const tgtLine =
+    tgt === "sparky" ? "SparkyBudget:  " + (c.sparky_url || "") :
+    tgt === "firefly" ? "Firefly III:   " + (c.firefly_url || "") :
+    tgt === "both" ? "ezBookkeeping: " + (c.ebk_url || "") + " + SparkyBudget: " + (c.sparky_url || "") :
+    tgt === "all" ? "ezBookkeeping: " + (c.ebk_url || "") + " + SparkyBudget: " + (c.sparky_url || "") + " + Firefly III: " + (c.firefly_url || "") :
+    tgt === "ebk" ? "ezBookkeeping: " + (c.ebk_url || "") :
+    "(" + t("sel_tgt_none") + ")";
   sumEl.textContent =
-    "Paperless:     " + c.paperless_url + "\n" +
-    (bookingTarget() === "sparky"
-      ? "SparkyBudget:  " + c.sparky_url
-      : bookingTarget() === "both"
-        ? "ezBookkeeping: " + c.ebk_url + " + SparkyBudget: " + c.sparky_url
-        : "ezBookkeeping: " + c.ebk_url) + "\n" +
-    "Account ID:    " + c.account_id + "\n" +
+    "Paperless:     " + (c.paperless_url || "") + "\n" +
+    tgtLine + "\n" +
+    "Account ID:    " + (c.account_id || "") + "\n" +
     "Dry-Run:       " + (c.dry_run ? "yes" : "no") + "\n" +
     "Token bis:     " + (c.ebk_token_expiry ? c.ebk_token_expiry + " (" + (document.getElementById("tokExp").value || "?") + "d)" : "-") + "\n" +
     "Webhook token: " + (c.webhook_token ? "(set)" :
@@ -6405,6 +6395,12 @@ async function save(statusId){
   const st = document.getElementById(statusId || "saveStatus");
   if (!st) return;
   const c = cfg();
+  // Buchungsziele sind Checkboxen: gar kein Kreuz heisst kein Ziel -
+  // dann nichts schicken, der Server wuerde nur mit einem kryptischen
+  // Fehler antworten.
+  if (!c.booking_target){
+    st.className = "status err"; st.textContent = t("sel_tgt_none"); return;
+  }
   if (!c.webhook_token && c.use_paperless && !(data.state || {}).configured){
     st.className = "status err"; st.textContent = t("wtok_missing"); return;
   }

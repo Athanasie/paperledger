@@ -142,6 +142,26 @@ and this project adheres to
   to main and rolls back: it skips the bridge restart and health-checks
   the setup server instead.
 ### Changed
+- **Selection page reworked**: it is now split into "Sources"
+  (Paperless-ngx, Mail-Import) and "Targets" (ezBookkeeping,
+  SparkyBudget, Firefly III). The booking targets are checkboxes
+  instead of radio buttons - checking several books in parallel
+  automatically. A new hint above the save button explains: the
+  booking targets receive the detected bookings from the selected
+  sources; switching keeps the credentials of all services. The
+  wizard uses the same structure.
+- **Service tabs react instantly**: ticking a source or target in the
+  Selection shows its sub page immediately (before saving), so a
+  newly enabled service can be configured right away - previously a
+  freshly ticked Paperless-ngx could not be configured anywhere and
+  saving failed with "Missing value: paperless_url".
+- "Assignment" moved to the front of the sub menu, right behind
+  "Selection". The grayed "coming soon" tabs for Actual Budget,
+  Nextcloud and the direct PDF/photo import are gone - work in
+  progress is only mentioned on the Selection page.
+- Saving without any booking target is rejected with a clear message
+  before it reaches the server.
+### Changed
 - **Settings menu restructured**: the settings tabs are now General -
   Account - Mail - Services - Backups - Updates. Everything service
   related lives under "Services" with a sub menu: "Selection" (service
