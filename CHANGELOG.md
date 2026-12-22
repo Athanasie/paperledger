@@ -299,6 +299,23 @@ and this project adheres to
   Tokens"). The correct path is: user menu top right -> "Remote access
   and tokens" -> "Create new token" in the "Personal Access Tokens"
   section (the token is shown only once).
+- **Sender assignment with Firefly III**: the "Load senders" button
+  refused to work unless the ezBookkeeping connection had been tested -
+  even when ezBookkeeping was not part of the booking target at all
+  ("Test both connections first"). The gate now checks the category
+  lists of the ACTIVE targets only (ezBookkeeping, SparkyBudget,
+  Firefly III - whichever is checked). The sender table also gains
+  "Category (Firefly III)" and "Account (Firefly III)" columns
+  whenever Firefly III is an active target - with the same suggestion
+  ranking as the other targets, restoring values from saved rules and
+  writing firefly_category / firefly_account_id into the per-sender
+  rules (the bridge had already understood both).
+- **Localized server error messages**: known backend errors (e.g. the
+  ezBookkeeping "No expense sub-category found ..." message from the
+  connection test, SparkyBudget login/account errors, test booking
+  failures) were displayed in English regardless of the UI language.
+  The frontend now translates the known messages centrally in the API
+  layer; unknown messages pass through unchanged.
 
 ## [0.1.0] - 2026-12-20
 

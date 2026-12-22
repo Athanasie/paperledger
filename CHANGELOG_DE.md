@@ -316,6 +316,25 @@ und dieses Projekt folgt
   Personal Access Tokens"). Korrekt ist: Benutzermenue oben rechts ->
   "Remote access and tokens" -> im Abschnitt "Personal Access Tokens"
   "Create new token" (der Token wird nur einmal angezeigt).
+- **Absender-Zuordnung mit Firefly III**: Der Button "Absender erkennen"
+  verweigerte den Dienst, solange die ezBookkeeping-Verbindung nicht
+  getestet war - selbst wenn ezBookkeeping gar nicht Teil des
+  Buchungsziels war ("Zuerst beide Verbindungen testen"). Der Gate
+  prueft jetzt nur die Kategorienlisten der AKTIVEN Ziele
+  (ezBookkeeping, SparkyBudget, Firefly III - je nach Haken). Die
+  Absender-Tabelle erhaelt zudem die Spalten "Kategorie (Firefly III)"
+  und "Konto (Firefly III)", sobald Firefly III ein aktives Ziel ist -
+  mit dem gleichen Vorschlags-Ranking wie bei den anderen Zielen,
+  Wiederherstellung aus gespeicherten Regeln und Schreiben von
+  firefly_category / firefly_account_id in die Absender-Regeln (die
+  Bruecke verstand beide bereits).
+- **Lokalisierte Server-Fehlermeldungen**: Bekannte Backend-Fehler
+  (z. B. die ezBookkeeping-Meldung "No expense sub-category found ..."
+  aus dem Verbindungstest, SparkyBudget-Login-/Konto-Fehler,
+  fehlgeschlagene Testbuchungen) erschienen unabhaengig von der
+  UI-Sprache auf Englisch. Das Frontend uebersetzt die bekannten
+  Meldungen jetzt zentral in der API-Schicht; unbekannte Meldungen
+  werden unveraendert durchgereicht.
 
 ## [0.1.0] - 2026-12-20
 

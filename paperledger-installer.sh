@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0ab"
+VERSION="0.1.0ac"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -8127,6 +8127,17 @@ de: {
   tgt_col: "Ziel",
   sp_cat_col: "Kategorie (SparkyBudget)",
   sp_acc_col: "Konto (SparkyBudget)",
+  ff_cat_col: "Kategorie (Firefly III)",
+  ff_acc_col: "Konto (Firefly III)",
+  err_no_subcat: "Keine Ausgabe-Unterkategorie in ezBookkeeping gefunden. Buchungen benötigen eine Unterkategorie (z. B. 'Ausgaben > Verschiedenes' unter einer Hauptkategorie) - lege zuerst eine in ezBookkeeping an.",
+  err_sparky_nocfg: "SparkyBudget ist nicht konfiguriert (SPARKY_URL)",
+  err_sparky_login: "SparkyBudget-Login fehlgeschlagen: {d}",
+  err_sparky_acc: "Konto '{a}' wurde in SparkyBudget nicht gefunden (vorhanden: {d})",
+  err_sparky_noacc: "Kein Buchungskonto konfiguriert (SPARKY_ACCOUNT_ID)",
+  err_testbook_d: "Testbuchung fehlgeschlagen: {d}",
+  err_testbook_http: "Testbuchung fehlgeschlagen (HTTP {s})",
+  err_testbook_http_d: "Testbuchung fehlgeschlagen (HTTP {s}): {d}",
+  err_paperless_http: "Paperless konnte nicht gelesen werden (HTTP {s})",
   sp_acc_lbl: "Konto f\u00fcr Ausgaben (SPARKY_ACCOUNT_ID)",
   sp_defcat_lbl: "Standard-Unterkategorie (SparkyBudget)",
   sparky: "SparkyBudget",
@@ -8207,7 +8218,7 @@ de: {
   acc_std: "(Standardkonto)",
   sum_acct: "Konten je Absender",
   cat_none: "Keine Absender gefunden (weder Paperless-ngx noch bereits verarbeitete Mails).",
-  cat_need: "Zuerst beide Verbindungen testen (Schritt 1), dann die Absender laden.",
+  cat_need: "Zuerst die Verbindungen der aktiven Ziele testen (Schritt 1), dann die Absender laden.",
   cat_sugg: "Vorschläge",
   cat_all: "Alle Kategorien",
   tag_lbl: "Tag f\u00fcr automatische Buchungen",
@@ -8519,6 +8530,17 @@ en: {
   tgt_col: "Target",
   sp_cat_col: "Category (SparkyBudget)",
   sp_acc_col: "Account (SparkyBudget)",
+  ff_cat_col: "Category (Firefly III)",
+  ff_acc_col: "Account (Firefly III)",
+  err_no_subcat: "No expense sub-category found in ezBookkeeping. Bookings require a sub-category (e.g. 'Ausgaben > Verschiedenes' below a primary category) - create one in ezBookkeeping first.",
+  err_sparky_nocfg: "SparkyBudget is not configured (SPARKY_URL)",
+  err_sparky_login: "SparkyBudget login failed: {d}",
+  err_sparky_acc: "Account '{a}' not found in SparkyBudget (available: {d})",
+  err_sparky_noacc: "No booking account configured (SPARKY_ACCOUNT_ID)",
+  err_testbook_d: "Test booking failed: {d}",
+  err_testbook_http: "Test booking failed (HTTP {s})",
+  err_testbook_http_d: "Test booking failed (HTTP {s}): {d}",
+  err_paperless_http: "Paperless read failed (HTTP {s})",
   sp_acc_lbl: "Account for expenses (SPARKY_ACCOUNT_ID)",
   sp_defcat_lbl: "Default sub-category (SparkyBudget)",
   sparky: "SparkyBudget",
@@ -8599,7 +8621,7 @@ en: {
   acc_std: "(default account)",
   sum_acct: "Accounts per correspondent",
   cat_none: "No senders found (neither Paperless-ngx nor processed mails).",
-  cat_need: "Test both connections first (step 1), then load the correspondents.",
+  cat_need: "Test the connections of your active targets first (step 1), then load the correspondents.",
   cat_sugg: "Suggestions",
   cat_all: "All categories",
   tag_lbl: "Tag for automatic bookings",
@@ -8814,6 +8836,35 @@ if (!LANG) LANG = (navigator.language || "en").toLowerCase().indexOf("de") === 0
 function t(k){ return (I18N[LANG] && I18N[LANG][k]) !== undefined ? I18N[LANG][k] : (I18N.en[k] !== undefined ? I18N.en[k] : k); }
 function tf(k, repl){ let s = t(k); for (const key in repl) s = s.split("{" + key + "}").join(repl[key]); return s; }
 
+// Server-Fehlermeldungen kommen aus dem Backend in Englisch; bekannte
+// Meldungen werden hier in die UI-Sprache uebersetzt, unbekannte
+// unveraendert durchgereicht. Angewandt zentral in api(), damit alle
+// Anzeigestellen (Test-Buttons, Analyse, Wizard) die uebersetzte
+// Variante sehen.
+function locErr(s){
+  if (typeof s !== "string" || !s) return s;
+  const exact = {
+    "No expense sub-category found in ezBookkeeping. Bookings require a sub-category (e.g. 'Ausgaben > Verschiedenes' below a primary category) - create one in ezBookkeeping first.": t("err_no_subcat"),
+    "SparkyBudget is not configured (SPARKY_URL)": t("err_sparky_nocfg"),
+    "No booking account configured (SPARKY_ACCOUNT_ID)": t("err_sparky_noacc")
+  };
+  if (exact[s]) return exact[s];
+  let r = s;
+  r = r.replace(/^Test booking failed \(HTTP (\d+)\): (.*)$/,
+    (m, st, d) => tf("err_testbook_http_d", {s: st, d: d}));
+  r = r.replace(/^Test booking failed \(HTTP (\d+)\)$/,
+    (m, st) => tf("err_testbook_http", {s: st}));
+  r = r.replace(/^Test booking failed: (.*)$/,
+    (m, d) => tf("err_testbook_d", {d: d}));
+  r = r.replace(/^SparkyBudget login failed: (.*)$/,
+    (m, d) => tf("err_sparky_login", {d: d}));
+  r = r.replace(/^Account '(.*)' not found in SparkyBudget \(available: (.*)\)$/,
+    (m, a, d) => tf("err_sparky_acc", {a: a, d: d}));
+  r = r.replace(/^Paperless read failed \(HTTP (\d+)\)$/,
+    (m, st) => tf("err_paperless_http", {s: st}));
+  return r;
+}
+
 function applyTheme(){
   const pref = localStorage.getItem("pl_theme") || "system";
   const dark = pref === "dark" || (pref === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
@@ -8832,7 +8883,9 @@ async function api(path, body) {
     body: body ? JSON.stringify(body) : undefined
   });
   if (res.status === 401) { data.logged = false; showLogin(""); throw new Error("not logged in"); }
-  return res.json();
+  const j = await res.json();
+  if (j && typeof j.error === "string") j.error = locErr(j.error);
+  return j;
 }
 
 // Beta-/Nightly-Banner: Auf Nightly-Instanzen (Kanal vom Server in die
@@ -10431,7 +10484,13 @@ async function testSparky(){
 
 async function loadCorrespondents(){
   const out = document.getElementById("catRows");
-  if (!(data.categories || []).length){
+  // Gate: nur die Kategorienlisten der AKTIVEN Ziele muessen geladen
+  // sein (per Verbindungstest) - nicht mehr zwingend ezBookkeeping.
+  const catMissing =
+    (activeEbk() && !(data.categories || []).length) ||
+    (activeSparky() && !(data.spCategories || []).length) ||
+    (activeFirefly() && !(data.ffCategories || []).length);
+  if (catMissing){
     out.className = "status"; out.textContent = t("cat_need"); return;
   }
   out.className = "status"; out.textContent = t("testing");
@@ -10491,15 +10550,19 @@ function renderCatRows(){
   if (!out || !data.correspondents) return;
   const tgtEbk = activeEbk();
   const tgtSparky = activeSparky();
+  const tgtFirefly = activeFirefly();
   data.catAssign = {};
   data.spCatAssign = {};
   data.spAcctAssign = {};
+  data.ffCatAssign = {};
+  data.ffAcctAssign = {};
   data.acctAssign = {};
   data.tgtAssign = {};
   let html = '<table class="log"><tr><th>' + t("cat_col_corr") + '</th><th>' +
     t("tgt_col") + '</th>' +
     (tgtEbk ? '<th>' + t("cat_col_cat") + '</th><th>' + t("acc_col") + '</th>' : '') +
-    (tgtSparky ? '<th>' + t("sp_cat_col") + '</th><th>' + t("sp_acc_col") + '</th>' : '') + '</tr>';
+    (tgtSparky ? '<th>' + t("sp_cat_col") + '</th><th>' + t("sp_acc_col") + '</th>' : '') +
+    (tgtFirefly ? '<th>' + t("ff_cat_col") + '</th><th>' + t("ff_acc_col") + '</th>' : '') + '</tr>';
   data.correspondents.forEach((c, i) => {
     // Gespeicherte Regel (sofern vorhanden) wiederherstellen
     let rule = null;
@@ -10542,6 +10605,26 @@ function renderCatRows(){
       if (sa) spasel = String(sa.id);
     }
     data.spAcctAssign[c.name] = spasel;
+    // Firefly III: Kategorie (Ranking gegen die Firefly-Liste) + Konto
+    let ffsel = "";
+    if (rule && rule.firefly_category){
+      const fc = (data.ffCategories || [])
+        .find(x => x.bare === rule.firefly_category);
+      if (fc) ffsel = String(fc.id);
+    }
+    if (!ffsel && tgtFirefly && (data.ffCategories || []).length){
+      const fr = suggestRanked(c.name, data.ffCategories);
+      ffsel = fr[0] || "";
+    }
+    data.ffCatAssign[c.name] = ffsel;
+    // Firefly III: Konto je Absender aus der gespeicherten Regel
+    let ffasel = "";
+    if (rule && rule.firefly_account_id){
+      const fa = (data.ffAccounts || [])
+        .find(x => String(x.id) === String(rule.firefly_account_id));
+      if (fa) ffasel = String(fa.id);
+    }
+    data.ffAcctAssign[c.name] = ffasel;
     // Ziel je Absender ('' = wie das globale Buchungsziel)
     data.tgtAssign[c.name] = (rule && rule.target) || "";
     const opt = (x, selId) =>
@@ -10603,6 +10686,30 @@ function renderCatRows(){
           ">" + esc(a.name) + "</option>").join("") +
         '</select></td>';
     }
+    if (tgtFirefly){
+      const ffSugg = suggestRanked(c.name, data.ffCategories)
+        .map(id => (data.ffCategories || [])
+          .find(x => String(x.id) === String(id)))
+        .filter(Boolean);
+      const ffSuggIds = ffSugg.map(x => String(x.id));
+      const ffRest = (data.ffCategories || [])
+        .filter(x => !ffSuggIds.includes(String(x.id)));
+      html += '<td>' +
+        '<select class="ffCatSel" data-idx="' + i + '">' +
+        "<option value=''>" + esc(t("cat_std")) + "</option>" +
+        (ffSugg.length ? "<optgroup label='" + esc(t("cat_sugg")) + "'>" +
+          ffSugg.map(x => opt(x, ffsel)).join("") + "</optgroup>" : "") +
+        "<optgroup label='" + esc(t("cat_all")) + "'>" +
+          ffRest.map(x => opt(x, ffsel)).join("") + "</optgroup>" +
+        '</select></td><td>' +
+        '<select class="ffAccSel" data-idx="' + i + '">' +
+        "<option value=''>" + esc(t("acc_std")) + "</option>" +
+        (data.ffAccounts || []).map(a =>
+          "<option value='" + esc(String(a.id)) + "'" +
+          (String(a.id) === String(ffasel) ? " selected" : "") +
+          ">" + esc(a.name) + "</option>").join("") +
+        '</select></td>';
+    }
     html += '</tr>';
   });
   html += '</table>';
@@ -10619,6 +10726,8 @@ function renderCatRows(){
   wire("catSel", data.catAssign);
   wire("spCatSel", data.spCatAssign);
   wire("spAccSel", data.spAcctAssign);
+  wire("ffCatSel", data.ffCatAssign);
+  wire("ffAccSel", data.ffAcctAssign);
   wire("accSel", data.acctAssign);
   wire("tgtSel", data.tgtAssign);
   updateSummary();
@@ -10637,16 +10746,22 @@ function buildCatMap(){
     const id = data.catAssign[corr.name];
     const spid = data.spCatAssign[corr.name];
     const spaid = (data.spAcctAssign || {})[corr.name] || "";
+    const ffid = (data.ffCatAssign || {})[corr.name] || "";
+    const ffaid = (data.ffAcctAssign || {})[corr.name] || "";
     const cat = (data.categories || []).find(x => String(x.id) === String(id));
     const spcat = (data.spCategories || [])
       .find(x => String(x.id) === String(spid));
+    const ffcat = (data.ffCategories || [])
+      .find(x => String(x.id) === String(ffid));
     const tgt = data.tgtAssign[corr.name] || "";
-    if (!cat && !spcat && !tgt) continue;
+    if (!cat && !spcat && !ffcat && !tgt) continue;
     const rule = {category: cat ? cat.bare : "", match: [corr.name]};
     const aid = data.acctAssign[corr.name];
     if (aid) rule.account_id = aid;
     if (spcat) rule.sparky_category = spcat.bare;
     if (spaid) rule.sparky_account_id = spaid;
+    if (ffcat) rule.firefly_category = ffcat.bare;
+    if (ffaid) rule.firefly_account_id = ffaid;
     if (tgt) rule.target = tgt;
     rules.push(rule);
   }
@@ -12363,7 +12478,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0ab' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0ac' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by
