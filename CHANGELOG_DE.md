@@ -11,7 +11,6 @@ und dieses Projekt folgt
 ## [Unreleased]
 
 ### Hinzugefügt
-### Hinzugefügt
 - **Firefly III ist live in der UI**: die Buchungsziel-Liste erhaelt
   die freigeschaltete Option "Firefly III (API-Token)" und "alle drei
   (parallel buchen)". Die Firefly-Sektion (URL, Personal Access Token,
@@ -311,6 +310,12 @@ und dieses Projekt folgt
   Zeitstempel werden jetzt in der konfigurierten Zeitzone formatiert
   (EBK_TIMEZONE, wie beim Auto-Update-Timer) und entsprechen der
   lokalen Zeit.
+- Docs: Die Firefly-III-Token-Anleitung (Hinweis auf der
+  Einstellungsseite und in beiden READMEs) nannte einen Menuepfad, den
+  aktuelle Firefly-III-Versionen nicht mehr haben ("Profile -> OAuth ->
+  Personal Access Tokens"). Korrekt ist: Benutzermenue oben rechts ->
+  "Remote access and tokens" -> im Abschnitt "Personal Access Tokens"
+  "Create new token" (der Token wird nur einmal angezeigt).
 
 ## [0.1.0] - 2026-12-20
 

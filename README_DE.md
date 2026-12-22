@@ -273,7 +273,7 @@ Kopieren Sie `.env.example` zu `.env` und tragen Sie Ihre Werte ein:
 | `SPARKY_ACCOUNT_NAME` | nein | Anzeigename des Kontos (wird automatisch gefüllt) |
 | `SPARKY_DEFAULT_CATEGORY` | nein | SparkyBudget-Unterkategorie für nicht zugeordnete Absender |
 | `FIREFLY_URL` | ja\* | Basis-URL der Firefly-III-Instanz |
-| `FIREFLY_TOKEN` | ja\* | Firefly-III-Personal-Access-Token (Profile → OAuth → Personal Access Tokens) |
+| `FIREFLY_TOKEN` | ja\* | Firefly-III-Personal-Access-Token (Benutzermenü oben rechts → „Remote access and tokens" → „Create new token"; wird nur einmal angezeigt) |
 | `FIREFLY_ACCOUNT_ID` | ja\* | Firefly-III-Konto (Asset), auf das gebucht wird |
 | `FIREFLY_DEFAULT_CATEGORY` | nein | Firefly-III-Kategorie für nicht zugeordnete Absender |
 | `CATEGORY_MAP` | nein | JSON: Absender-Regeln mit Kategorie (und bei Bedarf Konto, Ziel und Sparky-Kategorie); wird von der Einrichtungsseite aus der Absender-Zuordnung erzeugt (siehe unten) |

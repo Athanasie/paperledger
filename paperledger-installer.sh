@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0aa"
+VERSION="0.1.0ab"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -8118,7 +8118,7 @@ de: {
   ff_soon: "Kommt bald (Work in Progress) - Felder sind gesperrt.",
   ff_note: "In Arbeit (Coming soon): Actual Budget, Nextcloud (Import-Quelle), direkter PDF-/Foto-Import. Diese Funktionen werden nach und nach freigeschaltet.",
   ff_tok_lbl: "Personal Access Token (PAT)",
-  ff_hint: "Token in Firefly III erstellen: oben rechts auf den Benutzernamen -> Profile -> OAuth -> Personal Access Tokens. Firefly III bucht als Withdrawal auf das gewählte Konto, der Absender wird als Gegenkonto angelegt.",
+  ff_hint: "Token in Firefly III erstellen: oben rechts auf den Benutzer -> \"Remote access and tokens\" -> im Abschnitt \"Personal Access Tokens\" auf \"Create new token\" (Name frei wählbar, Token nur einmal sichtbar). Firefly III bucht als Withdrawal auf das gewählte Konto, der Absender wird als Gegenkonto angelegt.",
   ff_acc_lbl: "Konto f\u00fcr Ausgaben (FIREFLY_ACCOUNT_ID)",
   ff_defcat_lbl: "Standard-Kategorie (Firefly III)",
   ff_ok: "Firefly III verbunden: {a} Konten, {c} Kategorien.",
@@ -8510,7 +8510,7 @@ en: {
   ff_soon: "Coming soon (work in progress) - fields are locked.",
   ff_note: "In the works (coming soon): Actual Budget, Nextcloud (import source), direct PDF/photo import. These features will be unlocked step by step.",
   ff_tok_lbl: "Personal Access Token (PAT)",
-  ff_hint: "Create the token in Firefly III: click your username (top right) -> Profile -> OAuth -> Personal Access Tokens. Firefly III books as a withdrawal on the selected account; the payee is created as the opposing account.",
+  ff_hint: "Create the token in Firefly III: click your user icon (top right) -> \"Remote access and tokens\" -> in the \"Personal Access Tokens\" section, click \"Create new token\" (any name, the token is shown only once). Firefly III books as a withdrawal on the selected account; the payee is created as the opposing account.",
   ff_acc_lbl: "Account for expenses (FIREFLY_ACCOUNT_ID)",
   ff_defcat_lbl: "Default category (Firefly III)",
   ff_ok: "Firefly III connected: {a} accounts, {c} categories.",
@@ -12363,7 +12363,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0aa' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0ab' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

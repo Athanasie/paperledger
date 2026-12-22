@@ -9,7 +9,6 @@ and this project adheres to
 ## [Unreleased]
 
 ### Added
-### Added
 - **Firefly III is live in the UI**: the booking target list gains the
   unlocked option "Firefly III (API token)" and "all three (book in
   parallel)". The Firefly section (URL, Personal Access Token, live
@@ -294,6 +293,12 @@ and this project adheres to
 - Backups: the "created" column showed the container time (UTC) -
   the timestamps are now formatted in the configured timezone
   (EBK_TIMEZONE, like the auto-update timer) and match the local time.
+- Docs: the Firefly III token instructions (hint on the settings page
+  and in both READMEs) pointed to a menu path that does not exist in
+  current Firefly III versions ("Profile -> OAuth -> Personal Access
+  Tokens"). The correct path is: user menu top right -> "Remote access
+  and tokens" -> "Create new token" in the "Personal Access Tokens"
+  section (the token is shown only once).
 
 ## [0.1.0] - 2026-12-20
 
