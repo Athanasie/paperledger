@@ -475,6 +475,11 @@ und dieses Projekt folgt
   mehr aus der Absender-Tabelle, wenn ihre Quelle wegfällt -
   Paperless-ngx deaktiviert, Korrespondent geloescht oder die Liste
   nur aus dem Postfach gespeist wird.
+- **Analyse-Button gefixt (Regression aus 0.1.0at)**: 'Letzte Mails
+  analysieren (ohne Buchung)' brach mit "'NoneType' object has no
+  attribute 'remember_sender'" ab - die Analyse laeuft bewusst ohne
+  state.db und bleibt damit echt read-only; die Absender-Datenbank
+  fuellen nur echte Import-Laefe.
 
 ## [0.1.0] - 2026-12-20
 

@@ -2655,8 +2655,11 @@ def mail_run_once(cfg: Config, state: State, backends, mark_seen: bool = True,
             # Interne Absender-Datenbank: JEDE gesehene Mail traegt ihren
             # Absender ein - auch Mails, die gleich darauf ignoriert
             # werden. So lassen sich Zuordnungen anlegen, bevor ueberhaupt
-            # etwas gebucht wurde (und ohne Paperless-ngx).
-            state.remember_sender(from_addr)
+            # etwas gebucht wurde (und ohne Paperless-ngx). Der Analyse-
+            # Lauf ('Letzte Mails analysieren') passiert ohne State und
+            # bleibt so wirklich read-only.
+            if state is not None:
+                state.remember_sender(from_addr)
             if not mc.matches(from_addr, subject):
                 results.append({"status": "ignored", "subject": subject,
                                 "from": from_addr})

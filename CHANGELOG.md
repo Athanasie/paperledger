@@ -448,6 +448,11 @@ and this project adheres to
   (category map) remain in the per-sender table even when their
   source disappears - Paperless-ngx deactivated, the correspondent
   deleted, or the list rebuilt from the mailbox only.
+- **Analysis button fixed (regression from 0.1.0at)**: "Analyse last
+  mails (without booking)" crashed with "'NoneType' object has no
+  attribute 'remember_sender'" - the analysis deliberately runs
+  without the state database and stays truly read-only; the sender
+  database is only filled by real import runs.
 
 ## [0.1.0] - 2026-12-20
 
