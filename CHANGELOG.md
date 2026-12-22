@@ -10,6 +10,18 @@ and this project adheres to
 
 ### Added
 ### Added
+- **Firefly III is live in the UI**: the booking target list gains the
+  unlocked option "Firefly III (API token)" and "all three (book in
+  parallel)". The Firefly section (URL, Personal Access Token, live
+  connection test) appears in the first-run setup and under Settings ->
+  Booking; the test loads the asset accounts and categories into the
+  pickers (account for expenses, default category). The per-sender
+  table gains "Firefly III" and "all three" in the target column.
+  Everything persists in the .env (FIREFLY_URL, FIREFLY_TOKEN,
+  FIREFLY_ACCOUNT_ID, FIREFLY_DEFAULT_CATEGORY). Actual Budget remains
+  locked as "coming soon".
+- Fixed along the way: the Sparky account selection was not restored
+  on page reload (sparky_account_id was missing in the state config).
 - Info button at the bottom of the main page: opens an "About
   Paperledger" modal with the version and channel (dynamic), links to
   the repository and the Discord community, the privacy statement

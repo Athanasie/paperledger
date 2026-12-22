@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0t"
+VERSION="0.1.0u"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -6114,6 +6114,12 @@ def env_write(cfg):
         "SPARKY_ACCOUNT_NAME=%s" % (cfg.get("account_name") or ""),
         "SPARKY_DEFAULT_CATEGORY=%s" % (cfg.get("sparky_default_category") or ""),
         "",
+        "# --- Firefly III (booking target, REST-API v1 + PAT) ---",
+        "FIREFLY_URL=%s" % (cfg.get("firefly_url") or ""),
+        "FIREFLY_TOKEN=%s" % (cfg.get("firefly_token") or ""),
+        "FIREFLY_ACCOUNT_ID=%s" % (cfg.get("firefly_account_id") or ""),
+        "FIREFLY_DEFAULT_CATEGORY=%s" % (cfg.get("firefly_default_category") or ""),
+        "",
         "# --- booking ---",
         "EBK_TAG_NAME=%s" % cfg["tag_name"],
         "EBK_DEFAULT_CATEGORY=%s" % cfg["default_category"],
@@ -6598,6 +6604,63 @@ def do_check_sparky(url, user, password):
             "default_account_id": ""}
 
 
+def do_check_firefly(url, token):
+    """Firefly III: REST-API v1 mit Personal Access Token. Liefert die
+    Asset-Konten und Kategorien fuer die Auswahllisten der Einrichtungs-
+    seite. Leere Felder (Seiten-Reload): gespeicherte Werte aus der .env."""
+    if not url:
+        url = env_read("FIREFLY_URL")
+    if not token:
+        token = env_read("FIREFLY_TOKEN")
+    if not url or not token:
+        return {"ok": False,
+                "error": "URL and Personal Access Token are required"}
+    url = url.rstrip("/")
+    headers = {"Authorization": "Bearer %s" % token,
+               "Accept": "application/json"}
+    st, body = call_api("GET", "%s/api/v1/about" % url, headers)
+    if st != 200:
+        if st in (401, 403):
+            return {"ok": False, "url": url,
+                    "error": "Personal Access Token rejected (HTTP %d)" % st}
+        if st == 0:
+            return {"ok": False, "url": url,
+                    "error": "Unreachable: %s" % body.get("error", "")}
+        return {"ok": False, "url": url, "error": "Unexpected HTTP %d" % st}
+    accounts = []
+    categories = []
+    try:
+        st, body = call_api(
+            "GET", "%s/api/v1/accounts?type=asset&page=1" % url, headers)
+        for it in (body or {}).get("data") or []:
+            a = it.get("attributes") or {}
+            accounts.append({"id": str(it.get("id")),
+                             "name": a.get("name") or str(it.get("id"))})
+    except (RuntimeError, Exception) as exc:
+        return {"ok": False, "url": url,
+                "error": "Accounts could not be loaded: %s" % exc}
+    try:
+        page = 1
+        while page <= 5:
+            st, body = call_api(
+                "GET", "%s/api/v1/categories?page=%d" % (url, page), headers)
+            data = (body or {}).get("data") or []
+            if not data:
+                break
+            for it in data:
+                c = it.get("attributes") or {}
+                nm = str(c.get("name") or "").strip()
+                if nm:
+                    categories.append({"id": str(it.get("id")),
+                                       "name": nm, "bare": nm})
+            page += 1
+    except (RuntimeError, Exception) as exc:
+        return {"ok": False, "url": url,
+                "error": "Categories could not be loaded: %s" % exc}
+    return {"ok": True, "url": url,
+            "accounts": accounts, "categories": categories}
+
+
 def do_test_sparky(result, keep):
     """SparkyBudget-Verbindungstest: Login, Konto/Kategorie pruefen,
     0.01 EUR-Testbuchung. Ein Loeschen ist nicht moeglich (SparkyBudget
@@ -6702,7 +6765,11 @@ def do_save(cfg):
                 ("webhook_token", "WEBHOOK_TOKEN"),
                 ("account_id", "EBK_ACCOUNT_ID"),
                 ("sparky_account_id", "SPARKY_ACCOUNT_ID"),
-                ("sparky_default_category", "SPARKY_DEFAULT_CATEGORY")):
+                ("sparky_default_category", "SPARKY_DEFAULT_CATEGORY"),
+                ("firefly_url", "FIREFLY_URL"),
+                ("firefly_token", "FIREFLY_TOKEN"),
+                ("firefly_account_id", "FIREFLY_ACCOUNT_ID"),
+                ("firefly_default_category", "FIREFLY_DEFAULT_CATEGORY")):
             if not cfg.get(key):
                 cfg[key] = env_read(envkey) or ""
     # Paperless ist optional: ohne Paperless laeuft die Bruecke als
@@ -7596,7 +7663,13 @@ de: {
   tgt_sparky: "SparkyBudget (Web-Login)",
   tgt_both: "beide (parallel buchen)",
   ff_soon: "Kommt bald (Work in Progress) - Felder sind gesperrt.",
-  ff_note: "In Arbeit (Coming soon): Firefly III (Buchungsziel, Backend fertig), Actual Budget, Nextcloud (Import-Quelle), direkter PDF-/Foto-Import. Diese Funktionen werden nach und nach freigeschaltet.",
+  ff_note: "In Arbeit (Coming soon): Actual Budget, Nextcloud (Import-Quelle), direkter PDF-/Foto-Import. Diese Funktionen werden nach und nach freigeschaltet.",
+  ff_tok_lbl: "Personal Access Token (PAT)",
+  ff_hint: "Token in Firefly III erstellen: oben rechts auf den Benutzernamen -> Profile -> OAuth -> Personal Access Tokens. Firefly III bucht als Withdrawal auf das gewählte Konto, der Absender wird als Gegenkonto angelegt.",
+  ff_acc_lbl: "Konto f\u00fcr Ausgaben (FIREFLY_ACCOUNT_ID)",
+  ff_defcat_lbl: "Standard-Kategorie (Firefly III)",
+  ff_ok: "Firefly III verbunden: {a} Konten, {c} Kategorien.",
+  tgt_all: "alle drei (parallel buchen)",
   tgt_std: "wie Standard",
   tgt_col: "Ziel",
   sp_cat_col: "Kategorie (SparkyBudget)",
@@ -7955,7 +8028,13 @@ en: {
   tgt_sparky: "SparkyBudget (web login)",
   tgt_both: "both (book in parallel)",
   ff_soon: "Coming soon (work in progress) - fields are locked.",
-  ff_note: "In the works (coming soon): Firefly III (booking target, backend done), Actual Budget, Nextcloud (import source), direct PDF/photo import. These features will be unlocked step by step.",
+  ff_note: "In the works (coming soon): Actual Budget, Nextcloud (import source), direct PDF/photo import. These features will be unlocked step by step.",
+  ff_tok_lbl: "Personal Access Token (PAT)",
+  ff_hint: "Create the token in Firefly III: click your username (top right) -> Profile -> OAuth -> Personal Access Tokens. Firefly III books as a withdrawal on the selected account; the payee is created as the opposing account.",
+  ff_acc_lbl: "Account for expenses (FIREFLY_ACCOUNT_ID)",
+  ff_defcat_lbl: "Default category (Firefly III)",
+  ff_ok: "Firefly III connected: {a} accounts, {c} categories.",
+  tgt_all: "all three (book in parallel)",
   tgt_std: "like default",
   tgt_col: "Target",
   sp_cat_col: "Category (SparkyBudget)",
@@ -9188,7 +9267,9 @@ function svcSelectCard(){
    '<div style="margin-top:10px"><label>' + t("tgt_lbl") + '</label>' +
    '<div class="check"><input type="radio" name="btarget" id="tgtEbk" value="ebk"' + (bookingTarget() !== "sparky" ? ' checked' : '') + '><label style="margin:0" for="tgtEbk">' + t("tgt_ebk") + '</label></div>' +
    '<div class="check"><input type="radio" name="btarget" id="tgtSparky" value="sparky"' + (bookingTarget() === "sparky" ? ' checked' : '') + '><label style="margin:0" for="tgtSparky">' + t("tgt_sparky") + '</label></div>' +
-   '<div class="check"><input type="radio" name="btarget" id="tgtBoth" value="both"' + (bookingTarget() === "both" ? ' checked' : '') + '><label style="margin:0" for="tgtBoth">' + t("tgt_both") + '</label></div></div>' +
+   '<div class="check"><input type="radio" name="btarget" id="tgtBoth" value="both"' + (bookingTarget() === "both" ? ' checked' : '') + '><label style="margin:0" for="tgtBoth">' + t("tgt_both") + '</label></div>' +
+   '<div class="check"><input type="radio" name="btarget" id="tgtFirefly" value="firefly"' + (bookingTarget() === "firefly" ? ' checked' : '') + '><label style="margin:0" for="tgtFirefly">Firefly III (API-Token)</label></div>' +
+   '<div class="check"><input type="radio" name="btarget" id="tgtAll" value="all"' + (bookingTarget() === "all" ? ' checked' : '') + '><label style="margin:0" for="tgtAll">' + t("tgt_all") + '</label></div></div>' +
    '<div class="hint">' + t("use_tgt_note") + '</div>' +
    '<div class="hint' + (data.useMi ? "" : " hidden") + '" id="useMiNote">' + t("use_mi_note") + '</div>' +
    '</div>';
@@ -9207,8 +9288,9 @@ function bookingTarget(){
   return (((data.state || {}).config || {}).booking_target) || "ebk";
 }
 
-function activeEbk(){ return bookingTarget() !== "sparky"; }
-function activeSparky(){ return bookingTarget() !== "ebk"; }
+function activeEbk(){ return ["ebk", "both", "all"].includes(bookingTarget()); }
+function activeSparky(){ return ["sparky", "both", "all"].includes(bookingTarget()); }
+function activeFirefly(){ return ["firefly", "all"].includes(bookingTarget()); }
 
 function sparkySectionHtml(){
   return '<h3>' + t("sparky") + '</h3>' +
@@ -9217,6 +9299,14 @@ function sparkySectionHtml(){
    '<div><label>' + t("sp_pass") + '</label><input type="password" id="spPass" autocomplete="new-password"></div></div>' +
    '<div class="hint">' + t("sp_cred_hint") + '</div>' +
    '<button id="spTest">' + t("test_conn") + '</button><div id="spStatus" class="status"></div>';
+}
+
+function fireflySectionHtml(){
+  return '<h3>Firefly III</h3>' +
+   '<div class="row"><div><label>' + t("url") + '</label><input type="text" id="ffUrl" placeholder="http://firefly.example.com"></div></div>' +
+   '<div class="row"><div><label>' + t("ff_tok_lbl") + '</label><input type="password" id="ffTok" autocomplete="new-password"></div></div>' +
+   '<div class="hint">' + t("ff_hint") + '</div>' +
+   '<button id="ffTest">' + t("test_conn") + '</button><div id="ffStatus" class="status"></div>';
 }
 
 function ebkSectionHtml(){
@@ -9330,6 +9420,7 @@ function render(){
      (usePp ? '<hr>' + ppSectionHtml() : '') +
      (activeEbk() ? '<hr>' + ebkSectionHtml() : '') +
      (activeSparky() ? '<hr>' + sparkySectionHtml() : '') +
+     (activeFirefly() ? '<hr>' + fireflySectionHtml() : '') +
      (data.useMi ? '<div class="hint">' + t("use_mi_note") + '</div>' : '') +
      '</div>';
     html += '<div class="card"><h2>2 &#183; ' + t("steps")[1] + '</h2>' +
@@ -9337,6 +9428,8 @@ function render(){
      '<div><label>' + t("defcat_lbl") + '</label><select id="defcat"></select></div></div>' +
      '<div class="row' + (activeSparky() ? '' : ' hidden') + '"><div><label>' + t("sp_acc_lbl") + '</label><select id="spAcc"></select></div>' +
      '<div><label>' + t("sp_defcat_lbl") + '</label><select id="spDefcat"></select></div></div>' +
+     '<div class="row' + (activeFirefly() ? '' : ' hidden') + '"><div><label>' + t("ff_acc_lbl") + '</label><select id="ffAcc"></select></div>' +
+     '<div><label>' + t("ff_defcat_lbl") + '</label><select id="ffDefcat"></select></div></div>' +
      '<div class="hint">' + t("cat_hint") + '</div>' +
      (usePp ? catSectionHtml() : '') +
      (usePp ? docFieldsHtml() : '') +
@@ -9408,16 +9501,21 @@ function render(){
      '<div class="check"><input type="radio" name="btargetCfg" id="tgtEbkCfg" value="ebk"' + (bookingTarget() !== "sparky" ? ' checked' : '') + '><label style="margin:0" for="tgtEbkCfg">' + t("tgt_ebk") + '</label></div>' +
      '<div class="check"><input type="radio" name="btargetCfg" id="tgtSparkyCfg" value="sparky"' + (bookingTarget() === "sparky" ? ' checked' : '') + '><label style="margin:0" for="tgtSparkyCfg">' + t("tgt_sparky") + '</label></div>' +
      '<div class="check"><input type="radio" name="btargetCfg" id="tgtBothCfg" value="both"' + (bookingTarget() === "both" ? ' checked' : '') + '><label style="margin:0" for="tgtBothCfg">' + t("tgt_both") + '</label></div>' +
-     '<div class="check"><input type="radio" name="btargetCfg" id="tgtFireflyCfg" value="firefly" disabled><label style="margin:0;opacity:0.6" for="tgtFireflyCfg">Firefly III — ' + t("ff_soon") + '</label></div>' +
+     '<div class="check"><input type="radio" name="btargetCfg" id="tgtFireflyCfg" value="firefly"' + (bookingTarget() === "firefly" ? ' checked' : '') + '><label style="margin:0" for="tgtFireflyCfg">Firefly III (API-Token)</label></div>' +
+     '<div class="check"><input type="radio" name="btargetCfg" id="tgtAllCfg" value="all"' + (bookingTarget() === "all" ? ' checked' : '') + '><label style="margin:0" for="tgtAllCfg">' + t("tgt_all") + '</label></div>' +
      '<div class="check"><input type="radio" name="btargetCfg" id="tgtActualCfg" value="actual" disabled><label style="margin:0;opacity:0.6" for="tgtActualCfg">Actual Budget — ' + t("ff_soon") + '</label></div></div>' +
      '<div class="hint">' + t("ff_note") + '</div>' +
      '<div class="hint">' + t("use_tgt_note") + '</div>' +
      (activeEbk() ? '<hr>' + ebkSectionHtml() : '') +
-     (activeSparky() ? '<hr>' + sparkySectionHtml() : '') + '<hr>' +
+     (activeSparky() ? '<hr>' + sparkySectionHtml() : '') +
+     (activeFirefly() ? '<hr>' + fireflySectionHtml() : '') +
+     (activeFirefly() ? '<hr>' + fireflySectionHtml() : '') + '<hr>' +
      '<div class="row' + (activeEbk() ? '' : ' hidden') + '"><div><label>' + t("acc_lbl") + '</label><select id="acc"></select></div>' +
      '<div><label>' + t("defcat_lbl") + '</label><select id="defcat"></select></div></div>' +
      '<div class="row' + (activeSparky() ? '' : ' hidden') + '"><div><label>' + t("sp_acc_lbl") + '</label><select id="spAcc"></select></div>' +
      '<div><label>' + t("sp_defcat_lbl") + '</label><select id="spDefcat"></select></div></div>' +
+     '<div class="row' + (activeFirefly() ? '' : ' hidden') + '"><div><label>' + t("ff_acc_lbl") + '</label><select id="ffAcc"></select></div>' +
+     '<div><label>' + t("ff_defcat_lbl") + '</label><select id="ffDefcat"></select></div></div>' +
      '<div class="hint">' + t("cat_hint") + '</div>' +
      '<div class="row"><div><label>' + t("tz_lbl") + '</label><input type="text" id="tz" value="Europe/Berlin"></div></div>' +
      maxHtml() +
@@ -9466,6 +9564,7 @@ function render(){
     if (document.getElementById("ppTest")) document.getElementById("ppTest").onclick = testPp;
     if (document.getElementById("ebkTest")) document.getElementById("ebkTest").onclick = testEbk;
     if (document.getElementById("spTest")) document.getElementById("spTest").onclick = testSparky;
+    if (document.getElementById("ffTest")) document.getElementById("ffTest").onclick = testFirefly;
     if (document.getElementById("catLoad")) document.getElementById("catLoad").onclick = loadCorrespondents;
     if (document.getElementById("wgen")) document.getElementById("wgen").onclick = genTok;
     if (document.getElementById("ctest")) document.getElementById("ctest").onclick = ctest;
@@ -9638,6 +9737,29 @@ async function testEbk(){
   }
   updateSummary();
 }
+async function testFirefly(){
+  const st = document.getElementById("ffStatus");
+  if (!st) return;
+  st.textContent = t("testing");
+  const r = await api("/api/check/firefly",
+    {url: document.getElementById("ffUrl").value.trim(),
+     token: document.getElementById("ffTok").value.trim()});
+  if (r.ok){
+    document.getElementById("ffUrl").value = r.url;
+    data.ffAccounts = r.accounts || [];
+    data.ffCategories = r.categories || [];
+    fillSelect("ffAcc", data.ffAccounts, t("choose_acc"));
+    fillSelect("ffDefcat", data.ffCategories, t("no_cat"));
+    if (data.correspondents) renderCatRows();
+    st.className = "status ok";
+    st.textContent = tf("ff_ok", {a: data.ffAccounts.length,
+                                   c: data.ffCategories.length});
+  } else {
+    st.className = "status err";
+    st.textContent = r.error || "";
+  }
+}
+
 async function testSparky(){
   const st = document.getElementById("spStatus");
   if (!st) return;
@@ -9787,7 +9909,8 @@ function renderCatRows(){
       (String(x.id) === String(selId) ? " selected" : "") +
       ">" + esc(x.name) + "</option>";
     const tgtOpts = [["", t("tgt_std")], ["ebk", "ezBookkeeping"],
-                     ["sparky", "SparkyBudget"], ["both", t("tgt_both")]]
+                     ["sparky", "SparkyBudget"], ["both", t("tgt_both")],
+                     ["firefly", "Firefly III"], ["all", t("tgt_all")]]
       .map(p => "<option value='" + p[0] + "'" +
         (data.tgtAssign[c.name] === p[0] ? " selected" : "") +
         ">" + esc(p[1]) + "</option>").join("");
@@ -9933,7 +10056,12 @@ function cfg(){
     sparky_account_id: g("spAcc"),
     sparky_default_category: ((data.spCategories || []).find(c =>
       String(c.id) === String(g("spDefcat"))) || {}).bare || "",
-    account_name: (data.accNames || {})[String(g("spAcc"))] || ""
+    account_name: (data.accNames || {})[String(g("spAcc"))] || "",
+    firefly_url: g("ffUrl"),
+    firefly_token: g("ffTok"),
+    firefly_account_id: g("ffAcc"),
+    firefly_default_category: ((data.ffCategories || []).find(c =>
+      String(c.id) === String(g("ffDefcat"))) || {}).bare || ""
   };
   // Assistent: der Mail-Import-Haken aktiviert den Import dauerhaft;
   // im Betrieb verwaltet die Mail-Import-Seite den Schalter selbst
@@ -10413,6 +10541,7 @@ function prefillForm(){
   if (c.ebk_url) setVal("ebkUrl", c.ebk_url);
   if (c.sparky_url) setVal("spUrl", c.sparky_url);
   if (c.sparky_user) setVal("spUser", c.sparky_user);
+  if (c.firefly_url) setVal("ffUrl", c.firefly_url);
   if (typeof c.max_booking_eur !== "undefined")
     setVal("maxEur", c.max_booking_eur || "0");
   if (typeof c.ebk_attachments !== "undefined")
@@ -10425,7 +10554,7 @@ function prefillForm(){
     setChk("dry", data.state.dry_run);
   if (c.amount_strict !== undefined) setChk("strict", c.amount_strict);
   if (c.update_channel) setVal("selChan", c.update_channel);
-  ["ppTok", "ebkTok", "spPass", "wtok"].forEach(id => {
+  ["ppTok", "ebkTok", "spPass", "ffTok", "wtok"].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.placeholder = t("tok_kept");
   });
@@ -10500,6 +10629,28 @@ async function loadEbkLists(c){
           if (el) el.value = r2.url; }
         if (c.sparky_user){ const u = document.getElementById("spUser");
           if (u) u.value = c.sparky_user; }
+      }
+    }
+    if (["firefly", "all"].includes(tgt)){
+      const r3 = await api("/api/check/firefly", {url: "", token: ""});
+      if (r3.ok){
+        data.ffAccounts = r3.accounts || [];
+        data.ffCategories = r3.categories || [];
+        fillSelect("ffAcc", data.ffAccounts, t("choose_acc"));
+        fillSelect("ffDefcat", data.ffCategories, t("no_cat"));
+        const ffAcc = document.getElementById("ffAcc");
+        if (ffAcc && c.firefly_account_id &&
+            [...ffAcc.options].some(o => o.value === c.firefly_account_id)){
+          ffAcc.value = c.firefly_account_id;
+        }
+        const ffDefcat = document.getElementById("ffDefcat");
+        if (ffDefcat && c.firefly_default_category){
+          const fc = data.ffCategories.find(x =>
+            (x.bare || "").toLowerCase() ===
+            String(c.firefly_default_category).toLowerCase());
+          if (fc) ffDefcat.value = fc.id;
+        }
+        if (r3.url) setVal("ffUrl", r3.url);
       }
     }
     updateSummary();
@@ -10830,6 +10981,10 @@ class Handler(BaseHTTPRequestHandler):
                     "sparky_user": env_read("SPARKY_USER") or "",
                     "sparky_account_name": env_read("SPARKY_ACCOUNT_NAME") or "",
                     "sparky_default_category": env_read("SPARKY_DEFAULT_CATEGORY") or "",
+                    "sparky_account_id": env_read("SPARKY_ACCOUNT_ID") or "",
+                    "firefly_url": env_read("FIREFLY_URL") or "",
+                    "firefly_account_id": env_read("FIREFLY_ACCOUNT_ID") or "",
+                    "firefly_default_category": env_read("FIREFLY_DEFAULT_CATEGORY") or "",
                     "default_category": env_read("EBK_DEFAULT_CATEGORY"),
                     "category_map": env_read("CATEGORY_MAP") or "[]",
                     "tag_name": env_read("EBK_TAG_NAME") or "Paperless",
@@ -11089,6 +11244,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, do_check_sparky(payload.get("url", ""),
                                             payload.get("user", ""),
                                             payload.get("password", "")))
+        elif self.path == "/api/check/firefly":
+            self._json(200, do_check_firefly(payload.get("url", ""),
+                                             payload.get("token", "")))
         elif self.path == "/api/save":
             if not self._perm("services"):
                 self._json(403, {"error": "no permission for the service configuration"})
@@ -11488,7 +11646,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0t' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0u' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

@@ -12,6 +12,19 @@ und dieses Projekt folgt
 
 ### Hinzugefügt
 ### Hinzugefügt
+- **Firefly III ist live in der UI**: die Buchungsziel-Liste erhaelt
+  die freigeschaltete Option "Firefly III (API-Token)" und "alle drei
+  (parallel buchen)". Die Firefly-Sektion (URL, Personal Access Token,
+  live Verbindungstest) erscheint in der Ersteinrichtung und unter
+  Einstellungen -> Buchhaltung; der Test laedt die Asset-Konten und
+  Kategorien in die Auswahllisten (Konto fuer Ausgaben,
+  Standard-Kategorie). Die Absender-Tabelle erhaelt "Firefly III" und
+  "alle drei" in der Ziel-Spalte. Alles landet in der .env (FIREFLY_URL,
+  FIREFLY_TOKEN, FIREFLY_ACCOUNT_ID, FIREFLY_DEFAULT_CATEGORY). Actual
+  Budget bleibt als "kommt bald" gesperrt.
+- Nebenbei gefixt: die Sparky-Kontoauswahl wurde beim
+  Seiten-Neuladen nicht wiederhergestellt (sparky_account_id fehlte in
+  der State-Konfiguration).
 - Info-Button ganz unten auf der Hauptseite: oeffnet ein 'Ueber
   Paperledger'-Modal mit Version und Kanal (dynamisch), Links zum
   Repository und zur Discord-Community, der Datenschutzerklaerung
