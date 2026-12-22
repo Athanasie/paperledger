@@ -4035,6 +4035,9 @@ de: {
   tgt_std: "Standard",
   tgt_col: "Ziel",
   cat_acc_lbl: "Kategorie & Konto je Ziel",
+  filter_senders_lbl: "Absender filtern",
+  filter_tgt_lbl: "Ziel-Filter",
+  filter_all: "alle Ziele",
   prim_lbl: "Hauptziel (Standard-Ziel für Absender ohne eigene Zuordnung)",
   err_prim_active: "Das Hauptziel muss eines der aktiven Ziele sein.",
   err_no_subcat: "Keine Ausgabe-Unterkategorie in ezBookkeeping gefunden. Buchungen benötigen eine Unterkategorie (z. B. 'Ausgaben > Verschiedenes' unter einer Hauptkategorie) - lege zuerst eine in ezBookkeeping an.",
@@ -4438,6 +4441,9 @@ en: {
   tgt_std: "Standard",
   tgt_col: "Target",
   cat_acc_lbl: "Category & account per target",
+  filter_senders_lbl: "Filter senders",
+  filter_tgt_lbl: "Target filter",
+  filter_all: "all targets",
   prim_lbl: "Primary target (default for senders without their own assignment)",
   err_prim_active: "The primary target must be one of the active targets.",
   err_no_subcat: "No expense sub-category found in ezBookkeeping. Bookings require a sub-category (e.g. 'Ausgaben > Verschiedenes' below a primary category) - create one in ezBookkeeping first.",
@@ -5927,8 +5933,27 @@ function ebkSectionHtml(){
 }
 
 function catSectionHtml(){
+  // Filter ueber der Absender-Tabelle: Textfilter fuer Absender und
+  // Mehrfachauswahl fuer Ziele (OR-Logik). Die Filter blenden Zeilen
+  // nur ein/aus - ungespeicherte Zuordnungen bleiben dabei unberuehrt.
+  const act = (typeof activeSetRaw === "function") ? activeSetRaw() : [];
+  const fBtn = (data.tgtFilterKeys || []).length
+    ? (data.tgtFilterKeys || []).map(k => TGT_LABELS[k]).join(" + ")
+    : t("filter_all");
+  const fChk = k =>
+    '<label class="msOpt"><input type="checkbox" class="tgtFilterChk" data-key="' + k + '"' +
+    ((data.tgtFilterKeys || []).includes(k) ? " checked" : "") + '> ' + TGT_LABELS[k] + '</label>';
   return '<label>' + t("cat_lbl") + '</label>' +
    '<button class="sec" id="catLoad">' + t("cat_load") + '</button>' +
+   '<div class="row" style="margin-top:12px"><div style="flex:2">' +
+   '<label>' + t("filter_senders_lbl") + '</label>' +
+   '<input type="text" id="senderFilter" value="' + esc(data.senderFilter || "") + '"></div>' +
+   '<div style="flex:1"><label>' + t("filter_tgt_lbl") + '</label>' +
+   '<div class="msWrap"><button type="button" class="msBtn" id="tgtFilterBtn">' + esc(fBtn) + ' &#9662;</button>' +
+   '<div class="msPanel hidden" id="tgtFilterPanel">' +
+   (act.length ? act.map(fChk).join("") :
+     '<div class="msOff">' + esc(t("sel_tgt_none")) + '</div>') +
+   '</div></div></div></div>' +
    '<div id="catRows" class="status"></div>' +
    '<div class="hint">' + t("cat_hint2") + '</div>';
 }
@@ -6199,6 +6224,7 @@ function render(){
     if (document.getElementById("spTest")) document.getElementById("spTest").onclick = testSparky;
     if (document.getElementById("ffTest")) document.getElementById("ffTest").onclick = testFirefly;
     if (document.getElementById("catLoad")) document.getElementById("catLoad").onclick = loadCorrespondents;
+    wireSenderFilter();
     if (document.getElementById("wgen")) document.getElementById("wgen").onclick = genTok;
     if (document.getElementById("ctest")) document.getElementById("ctest").onclick = ctest;
     if (document.getElementById("reveal")) document.getElementById("reveal").onclick = reveal;
@@ -6646,7 +6672,7 @@ function renderCatRows(){
       '<label class="msOpt"><input type="checkbox" class="tgtChk" data-idx="' + i +
       '" data-key="' + key + '"' + (tgtSet.includes(key) ? " checked" : "") +
       '> ' + TGT_LABELS[key] + '</label>';
-    html += '<tr><td>' + esc(c.name) + '</td><td>' +
+    html += '<tr data-sender="' + esc(c.name) + '" data-effset="' + effSet.join(",") + '"><td>' + esc(c.name) + '</td><td>' +
       '<div class="msWrap"><button type="button" class="msBtn" data-idx="' + i +
       '">' + esc(msBtnLabel) + ' &#9662;</button>' +
       '<div class="msPanel hidden" data-idx="' + i + '">' +
@@ -6782,7 +6808,65 @@ function renderCatRows(){
     };
     document.addEventListener("click", document.msOutHandler);
   }
+  applySenderFilter();
   updateSummary();
+}
+
+// Filter ueber der Absender-Tabelle: blendet Zeilen nur ein/aus -
+// keine Neu-Render, damit ungespeicherte Zuordnungen erhalten bleiben.
+// Textfilter (Absender, Groess-/Klein egal) UND Ziel-Filter (OR ueber
+// die gewaehlten Ziele) kombinieren sich mit UND.
+function applySenderFilter(){
+  const out = document.getElementById("catRows");
+  if (!out) return;
+  const q = String(data.senderFilter || "").trim().toLowerCase();
+  const keys = data.tgtFilterKeys || [];
+  out.querySelectorAll("tr[data-sender]").forEach(tr => {
+    let show = true;
+    if (q) show = tr.dataset.sender.toLowerCase().includes(q);
+    if (show && keys.length){
+      const eff = String(tr.dataset.effset || "").split(",");
+      show = keys.some(k => eff.includes(k));
+    }
+    tr.classList.toggle("hidden", !show);
+  });
+}
+
+function wireSenderFilter(){
+  const inp = document.getElementById("senderFilter");
+  if (inp){
+    inp.oninput = function(){
+      data.senderFilter = this.value;
+      applySenderFilter();
+    };
+  }
+  const btn = document.getElementById("tgtFilterBtn");
+  const panel = document.getElementById("tgtFilterPanel");
+  if (btn && panel){
+    btn.onclick = () => {
+      document.querySelectorAll(".msPanel:not(.hidden)").forEach(p => {
+        if (p !== panel) p.classList.add("hidden");
+      });
+      panel.classList.toggle("hidden");
+    };
+  }
+  document.querySelectorAll("input.tgtFilterChk").forEach(chk => {
+    chk.onchange = function(){
+      const k = this.dataset.key;
+      data.tgtFilterKeys = data.tgtFilterKeys || [];
+      const p = data.tgtFilterKeys.indexOf(k);
+      if (this.checked){ if (p < 0) data.tgtFilterKeys.push(k); }
+      else { if (p >= 0) data.tgtFilterKeys.splice(p, 1); }
+      const btn2 = document.getElementById("tgtFilterBtn");
+      if (btn2){
+        btn2.textContent = "";
+        btn2.innerHTML = esc((data.tgtFilterKeys.length
+          ? data.tgtFilterKeys.map(x => TGT_LABELS[x]).join(" + ")
+          : t("filter_all"))) + " &#9662;";
+      }
+      applySenderFilter();
+    };
+  });
 }
 
 function buildCatMap(){
