@@ -363,6 +363,11 @@ und dieses Projekt folgt
   "Demo-Modus (DRY_RUN=true): nur loggen, keine echten Buchungen" -
   damit ist auch klar, dass er sich AUSSERHALB des Assistenten
   ein- und ausschalten laesst. Die .env-Variable bleibt DRY_RUN.
+- **Sonderzeichen im Speichern-Button**: Der Button auf der
+  Allgemein-Seite zeigte roh "Speichern &amp; Dienst neu starten" -
+  das Label wurde per textContent gesetzt, das HTML-Entities nicht
+  dekodiert. Label (plus Wizard-Schritttitel und zugehoeriger Hinweis)
+  verwenden jetzt ein normales "&".
 
 ## [0.1.0] - 2026-12-20
 

@@ -342,6 +342,11 @@ and this project adheres to
   behaviour now reads "Demo mode (DRY_RUN=true): log only, no real
   bookings" - making it clear it can also be switched off OUTSIDE the
   first-run wizard. The .env variable stays DRY_RUN.
+- **Special character in the save button**: the button on the general
+  settings page showed the raw text "Speichern &amp; Dienst neu starten"
+  - the label was set via textContent, which does not decode HTML
+  entities. The label (and the wizard step title plus the related
+  hint) now use a plain "&".
 
 ## [0.1.0] - 2026-12-20
 

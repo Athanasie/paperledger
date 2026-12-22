@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0af"
+VERSION="0.1.0ag"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -8166,7 +8166,7 @@ de: {
   pw_repeat: "Passwort wiederholen",
   create_btn: "Konto anlegen",
   logout: "Abmelden",
-  steps: ["Dienste", "Buchung", "Speichern", "Test &amp; Arbeitsablauf"],
+  steps: ["Dienste", "Buchung", "Speichern", "Test & Arbeitsablauf"],
   use_title: "Welche Dienste soll PaperLedger nutzen?",
   use_pp_lbl: "Paperless-ngx einrichten (Dokumente &#8594; Buchungen \u00fcber den Webhook)",
   use_pp_toggle: "Paperless-ngx nutzen",
@@ -8227,7 +8227,7 @@ de: {
   hist_doc: "Dokument",
   hist_mail: "Mail",
   pp_off: "Deaktiviert - der Webhook bleibt inaktiv. Zugangsdaten und Einstellungen bleiben gespeichert; jederzeit wieder einschaltbar.",
-  sv_save: "Speichern &amp; Dienst neu starten",
+  sv_save: "Speichern & Dienst neu starten",
   ctest_btn_mail: "Verbindungstest ausf\u00fchren (0,01-EUR-Testbuchung ins Buchungsziel)",
   bu_nav: "Backups",
   bu_hint: "Ein Backup enth\u00e4lt .env (Dienste + Token), setup.ini (Mail-Konto), setup.auth (Accounts) und state.db (Verlauf) als komprimierte Datei im Container - inklusive Geheimnisse, also nicht aus dem Container kopieren oder weitergeben. Vor jeder Wiederherstellung wird automatisch ein Sicherheits-Backup des aktuellen Zustands angelegt; die Br\u00fccke wird daf\u00fcr kurz neu gestartet.",
@@ -8348,7 +8348,7 @@ de: {
   svc_sel: "Auswahl",
   svc_map: "Zuordnung",
   svc_actual: "Actual Budget",
-  sel_mi_note: "Der Schalter wird mit 'Speichern &amp; Dienst neu starten' angewendet.",
+  sel_mi_note: "Der Schalter wird mit 'Speichern & Dienst neu starten' angewendet.",
   sel_no_svc_note: "Der Schalter wird sofort gespeichert.",
   gen_book_lbl: "Buchungs-Verhalten",
   tz_hint: "Zeitzone für Buchungsdaten (z. B. Europe/Berlin).",
@@ -8573,7 +8573,7 @@ en: {
   pw_repeat: "Repeat password",
   create_btn: "Create account",
   logout: "Log out",
-  steps: ["Services", "Booking", "Save", "Test &amp; workflow"],
+  steps: ["Services", "Booking", "Save", "Test & workflow"],
   use_title: "Which services should PaperLedger use?",
   use_pp_lbl: "Set up Paperless-ngx (documents &#8594; bookings via the webhook)",
   use_pp_toggle: "Use Paperless-ngx",
@@ -8634,7 +8634,7 @@ en: {
   hist_doc: "Document",
   hist_mail: "Mail",
   pp_off: "Disabled - the webhook stays inactive. Credentials and settings stay stored and it can be switched back on at any time.",
-  sv_save: "Save &amp; restart the service",
+  sv_save: "Save & restart the service",
   ctest_btn_mail: "Run connection test (0.01 EUR test booking into the booking target)",
   bu_nav: "Backups",
   bu_hint: "A backup contains .env (services + tokens), setup.ini (mail account), setup.auth (accounts) and state.db (history) as a compressed file inside the container - including secrets, so do not copy it out or share it. Before every restore a safety backup of the current state is created automatically; the bridge service restarts briefly for that.",
@@ -8755,7 +8755,7 @@ en: {
   svc_sel: "Selection",
   svc_map: "Assignment",
   svc_actual: "Actual Budget",
-  sel_mi_note: "The switch is applied with 'Save &amp; restart the service'.",
+  sel_mi_note: "The switch is applied with 'Save & restart the service'.",
   sel_no_svc_note: "The switch is saved immediately.",
   gen_book_lbl: "Booking behaviour",
   tz_hint: "Timezone for booking dates (e.g. Europe/Berlin).",
@@ -12571,7 +12571,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0af' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0ag' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by
