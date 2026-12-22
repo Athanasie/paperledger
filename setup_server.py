@@ -1419,15 +1419,26 @@ def do_mailconfig_post(payload):
     return do_mailconfig_get()
 
 
-def do_digesttest():
+def do_digesttest(payload: dict = None):
     """Sendet die Info-Mail (Protokoll) sofort an notify_to - Test-Modus:
     der Zeitstempel der letzten Mail bleibt unberuehrt, der Zeitraum
-    entspricht also genau dem, die naechste echte Mail enthielte."""
+    entspricht also genau dem, die naechste echte Mail enthielte.
+    Die Baustein-Checkboxen der Mail-Seite kommen aus dem Request -
+    der Setup-Server-Prozess sieht die gespeicherten DIGEST_*-
+    Werte erst nach einem Dienst-Neustart, ungefiltert wuerde der
+    Test also immer 'Kein Baustein aktiviert' mailen."""
+    payload = payload or {}
+    flags = {
+        "DIGEST_BOOKINGS": bool(payload.get("bookings")),
+        "DIGEST_STATS": bool(payload.get("stats")),
+        "DIGEST_UPDATES": bool(payload.get("updates")),
+        "DIGEST_LOG": bool(payload.get("log")),
+    }
     try:
         import paperledger as pl
         state = pl.State(os.path.join(APP_DIR,
                                      os.environ.get("STATE_DB") or "state.db"))
-        r = pl.send_digest(state, test=True)
+        r = pl.send_digest(state, test=True, flags=flags)
         if r.get("ok"):
             LOG("Digest test mail sent to %s" % r.get("to"))
         return r
@@ -5465,7 +5476,12 @@ document.getElementById("digTest").onclick = async function(){
   b.disabled = true;
   st.className = "status"; st.textContent = t("testing");
   try {
-    const r = await api("/api/digesttest", {});
+    const r = await api("/api/digesttest", {
+      bookings: document.getElementById("digBookings").checked,
+      stats: document.getElementById("digStats").checked,
+      updates: document.getElementById("digUpdates").checked,
+      log: document.getElementById("digLog").checked
+    });
     if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
     st.className = "status ok"; st.textContent = tf("dig_sent", {a: r.to || "?"});
   } catch (e) { st.className = "status err"; st.textContent = String(e); }
@@ -8387,11 +8403,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, do_mailtest((self._session_account() or {}).get("email", "")))
         elif self.path == "/api/digesttest":
             # Info-Mail sofort senden (Test-Button, Nightly) - ohne den
-            # Zeitstempel der letzten Mail zu veraendern.
+            # Zeitstempel der letzten Mail zu veraendern. Der Request
+            # fuehrt den aktuellen Stand der Baustein-Checkboxen mit.
             if not self._perm("mail"):
                 self._json(403, {"error": "no permission for the mail account"})
                 return
-            self._json(200, do_digesttest())
+            self._json(200, do_digesttest(payload))
         elif self.path == "/api/mailimport":
             if not self._perm("mailimport"):
                 self._json(403, {"error": "no permission for the mail import"})

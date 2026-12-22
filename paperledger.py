@@ -2165,12 +2165,25 @@ def _digest_journal(since: datetime, units, pattern=None, limit=15):
         return []
 
 
-def build_digest(state: State, since: datetime, test: bool = False):
-    """Betreff und Text der Info-Mail aus den aktivierten Bausteinen."""
+def build_digest(state: State, since: datetime, test: bool = False,
+                 flags: dict = None):
+    """Betreff und Text der Info-Mail aus den aktivierten Bausteinen.
+    `flags` (Baustein -> bool) ueberschreibt die Umgebung - der Test-
+    Button der Mail-Seite gibt den aktuellen Stand der Checkboxen
+    mit, die der Setup-Server-Prozess sonst erst nach einem Neustart
+    der Dienste in seiner Umgebung haette."""
+    ov = flags or {}
+
+    def flag(name: str) -> bool:
+        v = ov.get(name)
+        if isinstance(v, bool):
+            return v
+        return _digest_flag(name)
+
     since_s = since.strftime("%Y-%m-%d %H:%M")
     parts = []
     # --- Protokoll gebuchter Rechnungen (seit der letzten Mail) ---
-    if _digest_flag("DIGEST_BOOKINGS"):
+    if flag("DIGEST_BOOKINGS"):
         lines = []
         try:
             cutoff = since.isoformat(timespec="seconds")
@@ -2204,7 +2217,7 @@ def build_digest(state: State, since: datetime, test: bool = False):
         parts.extend(lines if lines else ["  (keine)"])
         parts.append("")
     # --- Statistiken ---
-    if _digest_flag("DIGEST_STATS"):
+    if flag("DIGEST_STATS"):
         try:
             st = state.stats()
             total = "%.2f" % ((st.get("total_cents") or 0) / 100.0)
@@ -2221,7 +2234,7 @@ def build_digest(state: State, since: datetime, test: bool = False):
         parts.extend(stats_lines)
         parts.append("")
     # --- Updates: durchgefehrt / ausstehend ---
-    if _digest_flag("DIGEST_UPDATES"):
+    if flag("DIGEST_UPDATES"):
         up_lines = ["  Installierte Version: %s (Kanal: %s)" % (
             _digest_version(),
             (os.environ.get("UPDATE_CHANNEL") or "main").strip())]
@@ -2249,7 +2262,7 @@ def build_digest(state: State, since: datetime, test: bool = False):
         parts.extend(up_lines)
         parts.append("")
     # --- Wichtige Log-Eintraege (Warnungen und Fehler) ---
-    if _digest_flag("DIGEST_LOG"):
+    if flag("DIGEST_LOG"):
         jl = _digest_journal(since, ["paperledger"], pattern=None, limit=20)
         jl = [ln for ln in jl
               if re.search(r"WARNING|ERROR|Failed|Traceback", ln)]
@@ -2268,15 +2281,17 @@ def build_digest(state: State, since: datetime, test: bool = False):
     return subject, body
 
 
-def send_digest(state: State, test: bool = False) -> dict:
+def send_digest(state: State, test: bool = False, flags: dict = None) -> dict:
     """Info-Mail zusammenstellen und an notify_to senden. `test` versendet
-    sofort, ohne den Zeitstempel (und damit den Zeitraum) zu veraendern."""
+    sofort, ohne den Zeitstempel (und damit den Zeitraum) zu veraendern.
+    `flags` siehe build_digest (Baustein-Override, z.B. Test-Button)."""
     ini = _ini_mail_section()
     to = (ini.get("notify_to") or "").strip()
     if not to:
         return {"error": "kein Empfaenger: 'Fehler-Mail an' (notify_to) "
                          "in den Mail-Einstellungen ist leer"}
-    subject, body = build_digest(state, _digest_since(state), test)
+    subject, body = build_digest(state, _digest_since(state), test,
+                                 flags=flags)
     _mail_send_ini(ini, to, subject, body)
     if not test:
         state.counter_set("digest_last_sent", int(time.time()))

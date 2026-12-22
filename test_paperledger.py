@@ -345,6 +345,36 @@ def main():
             check("SMTP: Login faellt auf mail_user zurueck", False, str(e))
         finally:
             _smtplib.SMTP = _orig_smtp
+
+        # 7. Digest-Testbutton: die Baustein-Checkboxen kommen aus dem
+        #    Request als Override - nicht aus der Prozess-Umgebung.
+        import datetime as _dt
+        import tempfile as _tfmod
+        _db = os.path.join(_tfmod.gettempdir(), "pl_test_digest.db")
+        _st = pl_mod.State(_db)
+        try:
+            _, _b1 = pl_mod.build_digest(
+                _st, _dt.datetime.now(), test=True,
+                flags={"DIGEST_STATS": True})
+            check("Digest: Override True aktiviert Baustein",
+                  "== Statistiken ==" in _b1, _b1[:200])
+            _, _b2 = pl_mod.build_digest(
+                _st, _dt.datetime.now(), test=True,
+                flags={"DIGEST_STATS": False})
+            check("Digest: Override False deaktiviert Baustein",
+                  "== Statistiken ==" not in _b2
+                  and "Kein Baustein aktiviert" in _b2, _b2[:200])
+        except Exception as e:
+            check("Digest: Override True aktiviert Baustein", False, str(e))
+        finally:
+            try:
+                _st.conn.close()
+            except Exception:
+                pass
+            try:
+                os.unlink(_db)
+            except OSError:
+                pass
     finally:
         bridge.terminate()
         try:

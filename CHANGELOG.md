@@ -425,6 +425,13 @@ and this project adheres to
   to the shared mailbox login (mail_user/mail_pass) exactly like the
   setup page's test mail and the IMAP import already do; explicit
   smtp_* fields still take precedence.
+- **Digest test button honors the checkboxes**: the "send info mail now
+  (test)" button sent the mail with "(no building block activated)"
+  regardless of the checked boxes - the setup server process only
+  sees the saved DIGEST_* values after a service restart. The test
+  request now carries the current checkbox state and the mail is
+  built from exactly those selections; the scheduled (real) mails
+  continue to use the saved configuration.
 
 ## [0.1.0] - 2026-12-20
 

@@ -449,6 +449,14 @@ und dieses Projekt folgt
   das gemeinsame Postfach-Login (mail_user/mail_pass) zurueck -
   exakt wie der Testbrief der Einrichtungsseite und der IMAP-Import
   es bereits tun; explizite smtp_*-Felder haben weiterhin Vorrang.
+- **Digest-Testbutton beachtet die Checkboxen**: Der Button
+  "Info-Mail jetzt senden (Test)" schickte die Mail unabhaengig von
+  den angehakten Bausteinen als "(Kein Baustein aktiviert)" los -
+  der Setup-Server-Prozess sieht die gespeicherten DIGEST_*-Werte
+  erst nach einem Dienst-Neustart. Der Test-Request fuehrt jetzt den
+  aktuellen Checkbox-Stand mit, und die Mail entsteht genau aus
+  dieser Auswahl; die regelmaessigen (echten) Mails nutzen weiterhin
+  die gespeicherte Konfiguration.
 
 ## [0.1.0] - 2026-12-20
 

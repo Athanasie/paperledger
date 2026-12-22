@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0aq"
+VERSION="0.1.0ar"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -3176,12 +3176,25 @@ def _digest_journal(since: datetime, units, pattern=None, limit=15):
         return []
 
 
-def build_digest(state: State, since: datetime, test: bool = False):
-    """Betreff und Text der Info-Mail aus den aktivierten Bausteinen."""
+def build_digest(state: State, since: datetime, test: bool = False,
+                 flags: dict = None):
+    """Betreff und Text der Info-Mail aus den aktivierten Bausteinen.
+    `flags` (Baustein -> bool) ueberschreibt die Umgebung - der Test-
+    Button der Mail-Seite gibt den aktuellen Stand der Checkboxen
+    mit, die der Setup-Server-Prozess sonst erst nach einem Neustart
+    der Dienste in seiner Umgebung haette."""
+    ov = flags or {}
+
+    def flag(name: str) -> bool:
+        v = ov.get(name)
+        if isinstance(v, bool):
+            return v
+        return _digest_flag(name)
+
     since_s = since.strftime("%Y-%m-%d %H:%M")
     parts = []
     # --- Protokoll gebuchter Rechnungen (seit der letzten Mail) ---
-    if _digest_flag("DIGEST_BOOKINGS"):
+    if flag("DIGEST_BOOKINGS"):
         lines = []
         try:
             cutoff = since.isoformat(timespec="seconds")
@@ -3215,7 +3228,7 @@ def build_digest(state: State, since: datetime, test: bool = False):
         parts.extend(lines if lines else ["  (keine)"])
         parts.append("")
     # --- Statistiken ---
-    if _digest_flag("DIGEST_STATS"):
+    if flag("DIGEST_STATS"):
         try:
             st = state.stats()
             total = "%.2f" % ((st.get("total_cents") or 0) / 100.0)
@@ -3232,7 +3245,7 @@ def build_digest(state: State, since: datetime, test: bool = False):
         parts.extend(stats_lines)
         parts.append("")
     # --- Updates: durchgefehrt / ausstehend ---
-    if _digest_flag("DIGEST_UPDATES"):
+    if flag("DIGEST_UPDATES"):
         up_lines = ["  Installierte Version: %s (Kanal: %s)" % (
             _digest_version(),
             (os.environ.get("UPDATE_CHANNEL") or "main").strip())]
@@ -3260,7 +3273,7 @@ def build_digest(state: State, since: datetime, test: bool = False):
         parts.extend(up_lines)
         parts.append("")
     # --- Wichtige Log-Eintraege (Warnungen und Fehler) ---
-    if _digest_flag("DIGEST_LOG"):
+    if flag("DIGEST_LOG"):
         jl = _digest_journal(since, ["paperledger"], pattern=None, limit=20)
         jl = [ln for ln in jl
               if re.search(r"WARNING|ERROR|Failed|Traceback", ln)]
@@ -3279,15 +3292,17 @@ def build_digest(state: State, since: datetime, test: bool = False):
     return subject, body
 
 
-def send_digest(state: State, test: bool = False) -> dict:
+def send_digest(state: State, test: bool = False, flags: dict = None) -> dict:
     """Info-Mail zusammenstellen und an notify_to senden. `test` versendet
-    sofort, ohne den Zeitstempel (und damit den Zeitraum) zu veraendern."""
+    sofort, ohne den Zeitstempel (und damit den Zeitraum) zu veraendern.
+    `flags` siehe build_digest (Baustein-Override, z.B. Test-Button)."""
     ini = _ini_mail_section()
     to = (ini.get("notify_to") or "").strip()
     if not to:
         return {"error": "kein Empfaenger: 'Fehler-Mail an' (notify_to) "
                          "in den Mail-Einstellungen ist leer"}
-    subject, body = build_digest(state, _digest_since(state), test)
+    subject, body = build_digest(state, _digest_since(state), test,
+                                 flags=flags)
     _mail_send_ini(ini, to, subject, body)
     if not test:
         state.counter_set("digest_last_sent", int(time.time()))
@@ -5666,15 +5681,26 @@ def do_mailconfig_post(payload):
     return do_mailconfig_get()
 
 
-def do_digesttest():
+def do_digesttest(payload: dict = None):
     """Sendet die Info-Mail (Protokoll) sofort an notify_to - Test-Modus:
     der Zeitstempel der letzten Mail bleibt unberuehrt, der Zeitraum
-    entspricht also genau dem, die naechste echte Mail enthielte."""
+    entspricht also genau dem, die naechste echte Mail enthielte.
+    Die Baustein-Checkboxen der Mail-Seite kommen aus dem Request -
+    der Setup-Server-Prozess sieht die gespeicherten DIGEST_*-
+    Werte erst nach einem Dienst-Neustart, ungefiltert wuerde der
+    Test also immer 'Kein Baustein aktiviert' mailen."""
+    payload = payload or {}
+    flags = {
+        "DIGEST_BOOKINGS": bool(payload.get("bookings")),
+        "DIGEST_STATS": bool(payload.get("stats")),
+        "DIGEST_UPDATES": bool(payload.get("updates")),
+        "DIGEST_LOG": bool(payload.get("log")),
+    }
     try:
         import paperledger as pl
         state = pl.State(os.path.join(APP_DIR,
                                      os.environ.get("STATE_DB") or "state.db"))
-        r = pl.send_digest(state, test=True)
+        r = pl.send_digest(state, test=True, flags=flags)
         if r.get("ok"):
             LOG("Digest test mail sent to %s" % r.get("to"))
         return r
@@ -9712,7 +9738,12 @@ document.getElementById("digTest").onclick = async function(){
   b.disabled = true;
   st.className = "status"; st.textContent = t("testing");
   try {
-    const r = await api("/api/digesttest", {});
+    const r = await api("/api/digesttest", {
+      bookings: document.getElementById("digBookings").checked,
+      stats: document.getElementById("digStats").checked,
+      updates: document.getElementById("digUpdates").checked,
+      log: document.getElementById("digLog").checked
+    });
     if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
     st.className = "status ok"; st.textContent = tf("dig_sent", {a: r.to || "?"});
   } catch (e) { st.className = "status err"; st.textContent = String(e); }
@@ -12634,11 +12665,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, do_mailtest((self._session_account() or {}).get("email", "")))
         elif self.path == "/api/digesttest":
             # Info-Mail sofort senden (Test-Button, Nightly) - ohne den
-            # Zeitstempel der letzten Mail zu veraendern.
+            # Zeitstempel der letzten Mail zu veraendern. Der Request
+            # fuehrt den aktuellen Stand der Baustein-Checkboxen mit.
             if not self._perm("mail"):
                 self._json(403, {"error": "no permission for the mail account"})
                 return
-            self._json(200, do_digesttest())
+            self._json(200, do_digesttest(payload))
         elif self.path == "/api/mailimport":
             if not self._perm("mailimport"):
                 self._json(403, {"error": "no permission for the mail import"})
@@ -12912,7 +12944,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0aq' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0ar' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by
