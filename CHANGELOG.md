@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Security hardening (from the security review)**: configuration
+  values containing line breaks are now rejected on every write path
+  (.env full save, surgical single-key writes and the setup.ini mail
+  section) - a line break in a value could inject an additional key
+  into the line-based KEY=VALUE formats the bridge loads as
+  environment. The 2FA verify endpoint (enable/disable) now has the
+  same brute-force brake as the login: 5 wrong codes lock the
+  endpoint for that account for 15 minutes.
+
 ## [0.1.1] - 2026-12-23
 
 ### Added

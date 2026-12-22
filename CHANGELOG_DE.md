@@ -8,6 +8,19 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.1.0/),
 und dieses Projekt folgt
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Behoben
+- **Security-Haertung (aus dem Security-Review)**:
+  Konfigurationswerte mit Zeilenumbruechen werden auf allen
+  Schreibwegen abgewiesen (vollstaendiges .env-Speichern, chirurgische
+  EinzelSchreib-Zugriffe und die [mail]-Sektion der setup.ini) - ein
+  Umbruch im Wert konnte eine zusaetzliche Zeile in die
+  zeilenbasierten KEY=VALUE-Formate injizieren, die die Bruecke als
+  Umgebung laedt. Der 2FA-Verify-Endpunkt (aktivieren/deaktivieren)
+  hat jetzt dieselbe Fehler-Bremse wie der Login: 5 falsche Codes
+  sperren den Endpunkt fuer diesen Account fuer 15 Minuten.
+
 ## [0.1.1] - 2026-12-23
 
 ### Hinzugefügt
