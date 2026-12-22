@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0v"
+VERSION="0.1.0w"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -5496,7 +5496,25 @@ def mailimport_rules():
 
 def do_mailimport_save(cfg):
     """Schreibt die Mail-Import-Regeln in die .env (surgikal via
-    env_update) und startet den Brueckendienst neu."""
+    env_update) und startet den Brueckendienst neu. Fehlende Keys
+    (z. B. nur der Aktiv-Schalter aus der Dienst-Auswahl) lassen
+    die gespeicherten Regeln unveraendert."""
+    if cfg.get("enabled") is None:
+        cfg["enabled"] = (env_read("MAILIMPORT_ENABLED") or "false").lower() \
+            in ("1", "true", "yes", "on")
+    if cfg.get("interval") is None:
+        cfg["interval"] = env_read("MAILIMPORT_INTERVAL") or 300
+    if cfg.get("since_days") is None:
+        cfg["since_days"] = env_read("MAILIMPORT_SINCE_DAYS") or 7
+    if cfg.get("blocked") is None:
+        cfg["blocked"] = env_read("MAILIMPORT_BLOCKED") or ""
+    if cfg.get("subjects") is None:
+        cfg["subjects"] = env_read("MAILIMPORT_SUBJECTS") or ""
+    if cfg.get("unseen_only") is None:
+        cfg["unseen_only"] = (env_read("MAILIMPORT_UNSEEN_ONLY")
+                              or "true").lower() in ("1", "true", "yes", "on")
+    if cfg.get("mode") is None:
+        cfg["mode"] = env_read("MAILIMPORT_MODE") or "auto"
     try:
         interval = max(60, int(cfg.get("interval") or 300))
     except (TypeError, ValueError):
@@ -6786,6 +6804,37 @@ def do_save(cfg):
                 ("firefly_default_category", "FIREFLY_DEFAULT_CATEGORY")):
             if not cfg.get(key):
                 cfg[key] = env_read(envkey) or ""
+    # Datenverlust-Schutz Teil 2: Fehlende Keys (Feld existiert auf der
+    # aufgerufenen Einstellungs-Seite gar nicht) uebernehmen den
+    # GESPEICHERTEN Wert - die Seite schickt sie einfach nicht. Ohne
+    # gespeicherten Wert bleibt der Key weg und die Defaults weiter
+    # unten greifen wie bisher.
+    if os.path.exists(ENV_PATH):
+        for key, envkey in (
+                ("tag_name", "EBK_TAG_NAME"),
+                ("default_category", "EBK_DEFAULT_CATEGORY"),
+                ("category_map", "CATEGORY_MAP"),
+                ("required_document_type", "REQUIRED_DOCUMENT_TYPE"),
+                ("timezone", "EBK_TIMEZONE"),
+                ("max_booking_eur", "MAX_BOOKING_EUR"),
+                ("ebk_token_expiry", "EBK_TOKEN_EXPIRY")):
+            if key not in cfg:
+                v = env_read(envkey)
+                if v:
+                    cfg[key] = v
+        if "dry_run" not in cfg and env_read("DRY_RUN"):
+            cfg["dry_run"] = env_read("DRY_RUN").lower() in ("1", "true", "yes", "on")
+        if "amount_strict" not in cfg and env_read("AMOUNT_STRICT"):
+            cfg["amount_strict"] = env_read("AMOUNT_STRICT").lower() \
+                in ("1", "true", "yes", "on")
+        if "ebk_attachments" not in cfg and env_read("EBK_ATTACHMENTS"):
+            cfg["ebk_attachments"] = env_read("EBK_ATTACHMENTS").lower() \
+                in ("1", "true", "yes", "on")
+        if "use_paperless" not in cfg and env_read("PAPERLESS_ENABLED"):
+            cfg["use_paperless"] = env_read("PAPERLESS_ENABLED").lower() \
+                not in ("0", "false", "no", "off")
+    if "update_channel" not in cfg:
+        cfg["update_channel"] = current_channel()
     # Paperless ist optional: ohne Paperless laeuft die Bruecke als
     # reiner Mail-Import (der Webhook bleibt dann inaktiv).
     use_pp = bool(cfg.get("use_paperless", True))
@@ -6808,20 +6857,24 @@ def do_save(cfg):
     # geschrieben.
     target = str(cfg.get("booking_target")
                  or env_read("BOOKING_TARGET") or "ebk").strip().lower()
-    if target not in ("ebk", "sparky", "both"):
+    if target not in ("ebk", "sparky", "firefly", "both", "all"):
         return {"ok": False,
-                "error": "booking_target must be 'ebk', 'sparky' or 'both'"}
+                "error": "booking_target must be 'ebk', 'sparky', 'firefly',"
+                         " 'both' or 'all'"}
     cfg["booking_target"] = target
     # Konten je Ziel: 'account_id' = ezBookkeeping, 'sparky_account_id' =
     # SparkyBudget. Der Fallback oben hat beide aus der .env uebernommen,
     # wenn die Seite sie nicht schickt - Umschalten ohne Datenverlust.
     cfg["ebk_account_id"] = cfg.get("account_id", "") or ""
     required = ["webhook_token"]
-    if target in ("ebk", "both"):
+    if target in ("ebk", "both", "all"):
         required = ["ebk_url", "ebk_token", "ebk_account_id"] + required
-    if target in ("sparky", "both"):
+    if target in ("sparky", "both", "all"):
         required = (["sparky_url", "sparky_user", "sparky_pass",
                      "sparky_account_id"] + required)
+    if target in ("firefly", "all"):
+        required = ["firefly_url", "firefly_token",
+                    "firefly_account_id"] + required
     if use_pp:
         required = ["paperless_url", "paperless_token"] + required
     for key in required:
@@ -6837,15 +6890,21 @@ def do_save(cfg):
         return {"ok": False, "error": "max_booking_eur must be a number (0 = off)"}
     if use_pp and cfg["paperless_url"] and not cfg["paperless_url"].startswith("http"):
         cfg["paperless_url"] = "http://" + cfg["paperless_url"]
-    if not cfg["ebk_url"].startswith("http"):
+    if target in ("ebk", "both", "all") and cfg["ebk_url"] and \
+            not cfg["ebk_url"].startswith("http"):
         cfg["ebk_url"] = "https://" + cfg["ebk_url"]
     if use_pp:
         cfg["paperless_url"] = cfg["paperless_url"].rstrip("/")
-    cfg["ebk_url"] = cfg["ebk_url"].rstrip("/")
-    if target != "ebk":
+    if target in ("ebk", "both", "all"):
+        cfg["ebk_url"] = cfg["ebk_url"].rstrip("/")
+    if target in ("sparky", "both", "all") and cfg["sparky_url"]:
         if not cfg["sparky_url"].startswith("http"):
             cfg["sparky_url"] = "http://" + cfg["sparky_url"]
         cfg["sparky_url"] = cfg["sparky_url"].rstrip("/")
+    if target in ("firefly", "all") and cfg["firefly_url"]:
+        if not cfg["firefly_url"].startswith("http"):
+            cfg["firefly_url"] = "http://" + cfg["firefly_url"]
+        cfg["firefly_url"] = cfg["firefly_url"].rstrip("/")
     # TLS wie beim Verbindungstest: Adressen, die das Zertifikat nicht
     # abdeckt (z.B. IP statt Hostname), auf den Zertifikatsnamen umschreiben
     # (inkl. /etc/hosts-Eintrag und CA-Bundle), damit der Dienst nie eine
@@ -6856,15 +6915,21 @@ def do_save(cfg):
         if more:
             notes.extend(more)
         cfg["paperless_url"] = fixed_url
-    fixed_url, more = resolve_tls(cfg["ebk_url"])
-    if more:
-        notes.extend(more)
-    cfg["ebk_url"] = fixed_url
-    if target != "ebk" and cfg["sparky_url"]:
+    if target in ("ebk", "both", "all"):
+        fixed_url, more = resolve_tls(cfg["ebk_url"])
+        if more:
+            notes.extend(more)
+        cfg["ebk_url"] = fixed_url
+    if target in ("sparky", "both", "all") and cfg["sparky_url"]:
         fixed_url, more = resolve_tls(cfg["sparky_url"])
         if more:
             notes.extend(more)
         cfg["sparky_url"] = fixed_url
+    if target in ("firefly", "all") and cfg["firefly_url"]:
+        fixed_url, more = resolve_tls(cfg["firefly_url"])
+        if more:
+            notes.extend(more)
+        cfg["firefly_url"] = fixed_url
     cfg.setdefault("tag_name", "Paperless")
     cfg.setdefault("default_category", "")
     cfg.setdefault("sparky_default_category",
@@ -7263,6 +7328,7 @@ button.dng{background:var(--err);color:#fff}
 .setnav{margin-bottom:4px;display:flex;gap:8px;flex-wrap:wrap}
 .setnav>div{flex:0 1 auto;min-width:0}
 .setnav button{padding:7px 12px;margin-top:0}
+.svcSoon{opacity:.55}
 .permrow{display:flex;flex-wrap:wrap;gap:2px 18px;margin-top:6px}
 .permrow .check{margin-top:0}
 button:disabled{opacity:.5;cursor:default}
@@ -7331,11 +7397,21 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     <div><button class="sec" id="navGeneral"></button></div>
     <div><button class="sec" id="navAccounts"></button></div>
     <div><button class="sec" id="navMail"></button></div>
-    <div><button class="sec" id="navMailImport"></button></div>
-    <div><button class="sec" id="navPaperless"></button></div>
-    <div><button class="sec" id="navEbk"></button></div>
+    <div><button class="sec" id="navServices"></button></div>
     <div><button class="sec" id="navBackup"></button></div>
     <div><button class="sec" id="navUpdates"></button></div>
+  </div>
+  <div class="setnav hidden" id="svcNav" style="margin:0 0 12px 0">
+    <div><button class="sec" id="svcSel"></button></div>
+    <div><button class="sec" id="svcMailImport"></button></div>
+    <div><button class="sec" id="svcPaperless"></button></div>
+    <div><button class="sec" id="svcEbk"></button></div>
+    <div><button class="sec" id="svcSparky"></button></div>
+    <div><button class="sec" id="svcFirefly"></button></div>
+    <div><button class="sec svcSoon" id="svcActual"></button></div>
+    <div><button class="sec svcSoon" id="svcNextcloud"></button></div>
+    <div><button class="sec svcSoon" id="svcDirect"></button></div>
+    <div><button class="sec" id="svcMap"></button></div>
   </div>
   <div id="pageGeneral">
   <div class="row">
@@ -7347,8 +7423,21 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <input type="text" id="warnDays" style="max-width:110px"></div>
   </div>
   <hr>
-  <button class="dng hidden" id="rstOpen"></button>
-  <div class="hint" id="rstHint"></div>
+  <h4 id="genBookLbl"></h4>
+  <div class="row">
+    <div><label id="tzLbl"></label><input type="text" id="genTz" style="max-width:180px"></div>
+  </div>
+  <div class="hint" id="tzHintEl"></div>
+  <div class="row">
+    <div><label id="maxLbl"></label><input type="text" id="genMax" style="max-width:110px"></div>
+  </div>
+  <div class="hint" id="maxHintEl"></div>
+  <div class="check"><input type="checkbox" id="genDry"><label style="margin:0" for="genDry" id="dryLbl"></label></div>
+  <div class="check"><input type="checkbox" id="genStrict"><label style="margin:0" for="genStrict" id="strictLbl"></label></div>
+  <div class="check"><input type="checkbox" id="genAtt"><label style="margin:0" for="genAtt" id="attLbl"></label></div>
+  <div class="hint" id="attHintEl"></div>
+  <button class="sec" id="genSave"></button>
+  <div class="status" id="genSaveStatus"></div>
   </div>
   <div class="hidden" id="pageUpdates">
   <div class="row">
@@ -7423,7 +7512,6 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
   </div>
   <div class="hidden" id="pageMailImport">
     <div class="hint" id="miHint" style="margin-top:0"></div>
-    <div class="check"><input type="checkbox" id="miEnabled"><label style="margin:0" for="miEnabled" id="miEnabledLbl"></label></div>
     <div class="row">
       <div><label id="miIntervalLbl"></label><input type="text" id="miInterval" style="max-width:110px"></div>
       <div><label id="miSinceLbl"></label><input type="text" id="miSince" style="max-width:110px"></div>
@@ -7443,13 +7531,20 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     </div>
     <div class="status" id="miStatus"></div>
     <div id="miResults" class="status"></div>
-    <hr>
-    <h4 id="diTitle"></h4>
-    <div class="hint" id="diHint"></div>
+  </div>
+  <div class="hidden" id="pageSvcSel"><div id="selPageBody"></div></div>
+  <div class="hidden" id="pagePaperless"><div id="ppPageBody"></div></div>
+  <div class="hidden" id="pageSvcEbk"><div id="ebkSvcBody"></div></div>
+  <div class="hidden" id="pageSvcSparky"><div id="spSvcBody"></div></div>
+  <div class="hidden" id="pageSvcFirefly"><div id="ffSvcBody"></div></div>
+  <div class="hidden" id="pageSvcActual">
+    <h4>Actual Budget</h4>
+    <div class="hint" id="abHintEl"></div>
     <div class="row" style="opacity:0.6">
-      <div><input type="file" id="diFile" disabled></div>
-      <div><button class="sec" id="diBtn" disabled></button></div>
+      <div><label id="abUrlLbl"></label><input type="text" id="abUrl" disabled></div>
     </div>
+  </div>
+  <div class="hidden" id="pageSvcNextcloud">
     <h4 id="ncTitle"></h4>
     <div class="hint" id="ncHint"></div>
     <div class="row" style="opacity:0.6">
@@ -7457,8 +7552,15 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <div><label id="ncFolderLbl"></label><input type="text" id="ncFolder" disabled></div>
     </div>
   </div>
-  <div class="hidden" id="pagePaperless"><div id="ppPageBody"></div></div>
-  <div class="hidden" id="pageEbk"><div id="ebkPageBody"></div></div>
+  <div class="hidden" id="pageSvcDirect">
+    <h4 id="diTitle"></h4>
+    <div class="hint" id="diHint"></div>
+    <div class="row" style="opacity:0.6">
+      <div><input type="file" id="diFile" disabled></div>
+      <div><button class="sec" id="diBtn" disabled></button></div>
+    </div>
+  </div>
+  <div class="hidden" id="pageSvcMap"><div id="mapSvcBody"></div></div>
   <div class="hidden" id="pageBackup">
     <div class="hint" id="buHint" style="margin-top:0"></div>
     <div class="row" style="margin-top:10px">
@@ -7467,6 +7569,9 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     </div>
     <div class="status" id="buStatus"></div>
     <div id="buList" class="status"></div>
+    <hr>
+    <button class="dng hidden" id="rstOpen"></button>
+    <div class="hint" id="rstHint"></div>
   </div>
   <div class="hidden" id="pageAccounts">
     <h3 id="lblAcctSelf"></h3>
@@ -7671,7 +7776,6 @@ de: {
   use_pp_toggle: "Paperless-ngx nutzen",
   use_mi_lbl: "Mail-Import einrichten (Rechnungen aus dem Postfach buchen)",
   use_tgt_note: "Das ausgew\u00e4hlte Buchungsziel erh\u00e4lt die Buchungen aus Paperless-ngx und dem Mail-Import. Beim Umschalten bleiben die Zugangsdaten aller Dienste erhalten.",
-  nav_booking: "Buchhaltung",
   tgt_lbl: "Buchungsziel",
   tgt_ebk: "ezBookkeeping (API-Token)",
   tgt_sparky: "SparkyBudget (Web-Login)",
@@ -7698,7 +7802,7 @@ de: {
   acc_lbl_sparky: "Konto f\u00fcr Ausgaben (SparkyBudget)",
   cat_hint_sparky: "SparkyBudget arbeitet mit <b>Unterkategorien</b> - die Buchung setzt die Unterkategorie direkt, der Payee ist der Absender.",
   ct_sparky_nodel: "Testbuchung bleibt in SparkyBudget sichtbar (kein L\u00f6sch-Endpunkt) - bei Bedarf dort entfernen.",
-  use_mi_note: "Mail-Konto und Import-Regeln richtest du nach dem Speichern ein: Einstellungen &#8594; Mail (Postfach) und Einstellungen &#8594; Mail-Import (Regeln). Der Haken aktiviert den Import bereits; Absender/Keywords bleiben dabei als Ein-/Aus-Schalter ohne Datenverlust umstellbar.",
+  use_mi_note: "Mail-Konto und Import-Regeln richtest du nach dem Speichern ein: Einstellungen &#8594; Mail (Postfach) und Einstellungen &#8594; Dienste &#8594; Mail-Import (Regeln). Der Haken aktiviert den Import bereits; Absender/Keywords bleiben dabei als Ein-/Aus-Schalter ohne Datenverlust umstellbar.",
   nav_pp: "Paperless-ngx",
   nav_ebk: "ezBookkeeping",
   op_test: "Testfunktionen",
@@ -7824,6 +7928,17 @@ de: {
   set_back: "Schlie\u00dfen",
   nav_general: "Allgemein",
   nav_updates: "Updates",
+  nav_services: "Dienste",
+  svc_soon: "Kommt bald",
+  svc_sel: "Auswahl",
+  svc_map: "Zuordnung",
+  svc_actual: "Actual Budget",
+  sel_mi_note: "Der Schalter wird mit 'Speichern &amp; Dienst neu starten' angewendet.",
+  sel_no_svc_note: "Der Schalter wird sofort gespeichert.",
+  gen_book_lbl: "Buchungs-Verhalten",
+  tz_hint: "Zeitzone für Buchungsdaten (z. B. Europe/Berlin).",
+  ab_hint: "Kommt bald (Work in Progress) - Felder sind gesperrt. Actual Budget als weiteres Buchungsziel (REST-Wrapper-Container, analog zu Firefly III).",
+  sel_hint: "Aktiviere hier, welche Dienste Paperledger nutzen soll, und wähle das Buchungsziel. Deaktivierte Dienste bleiben mit ihren Zugangsdaten gespeichert und erscheinen wieder, sobald sie aktiviert werden.",
   totp_hdr: "Zwei-Faktor-Authentifizierung (2FA)",
   totp_label: "2FA-Code (6 Stellen)",
   totp_on: "Aktivieren",
@@ -8036,7 +8151,6 @@ en: {
   use_pp_toggle: "Use Paperless-ngx",
   use_mi_lbl: "Set up mail import (book invoices from the mailbox)",
   use_tgt_note: "The selected booking target receives the bookings from Paperless-ngx and the mail import. Switching keeps the credentials of all services.",
-  nav_booking: "Booking",
   tgt_lbl: "Booking target",
   tgt_ebk: "ezBookkeeping (API token)",
   tgt_sparky: "SparkyBudget (web login)",
@@ -8063,7 +8177,7 @@ en: {
   acc_lbl_sparky: "Account for expenses (SparkyBudget)",
   cat_hint_sparky: "SparkyBudget works with <b>sub-categories</b> - the booking sets the sub-category directly, the payee is the correspondent.",
   ct_sparky_nodel: "Test booking stays visible in SparkyBudget (no delete endpoint) - remove it there if needed.",
-  use_mi_note: "Mail account and import rules are configured after saving: Settings &#8594; Mail (mailbox) and Settings &#8594; Mail-Import (rules). The checkbox enables the import right away; senders/keywords stay switchable on/off without data loss.",
+  use_mi_note: "Mail account and import rules are configured after saving: Settings &#8594; Mail (mailbox) and Settings &#8594; Services &#8594; Mail-Import (rules). The checkbox enables the import right away; senders/keywords stay switchable on/off without data loss.",
   nav_pp: "Paperless-ngx",
   nav_ebk: "ezBookkeeping",
   op_test: "Test functions",
@@ -8189,6 +8303,17 @@ en: {
   set_back: "Close",
   nav_general: "General",
   nav_updates: "Updates",
+  nav_services: "Services",
+  svc_soon: "Coming soon",
+  svc_sel: "Selection",
+  svc_map: "Assignment",
+  svc_actual: "Actual Budget",
+  sel_mi_note: "The switch is applied with 'Save &amp; restart the service'.",
+  sel_no_svc_note: "The switch is saved immediately.",
+  gen_book_lbl: "Booking behaviour",
+  tz_hint: "Timezone for booking dates (e.g. Europe/Berlin).",
+  ab_hint: "Coming soon (work in progress) - fields are locked. Actual Budget as another booking target (REST wrapper container, similar to Firefly III).",
+  sel_hint: "Activate which services Paperledger should use and pick the booking target. Disabled services keep their credentials and reappear as soon as they are activated again.",
   totp_hdr: "Two-factor authentication (2FA)",
   totp_label: "2FA code (6 digits)",
   totp_on: "Enable",
@@ -8455,10 +8580,30 @@ function applyI18n(){
   document.getElementById("lblImapPass").textContent = t("imap_pass");
   document.getElementById("mailSave").textContent = t("mail_save");
   document.getElementById("mailTest").textContent = t("mail_test");
-  document.getElementById("navMailImport").textContent = t("mi_nav");
-  document.getElementById("navPaperless").textContent = t("nav_pp");
-  document.getElementById("navEbk").textContent = t("nav_booking");
+  document.getElementById("navServices").textContent = t("nav_services");
+  document.getElementById("svcSel").textContent = t("svc_sel");
+  document.getElementById("svcMailImport").textContent = t("mi_nav");
+  document.getElementById("svcPaperless").textContent = t("nav_pp");
+  document.getElementById("svcEbk").textContent = "ezBookkeeping";
+  document.getElementById("svcSparky").textContent = t("sparky");
+  document.getElementById("svcFirefly").textContent = "Firefly III";
+  document.getElementById("svcActual").textContent = t("svc_actual") + " \u2014 " + t("svc_soon");
+  document.getElementById("svcNextcloud").textContent = t("nc_title") + " \u2014 " + t("svc_soon");
+  document.getElementById("svcDirect").textContent = t("di_title") + " \u2014 " + t("svc_soon");
+  document.getElementById("svcMap").textContent = t("svc_map");
   document.getElementById("navBackup").textContent = t("bu_nav");
+  document.getElementById("abHintEl").textContent = t("ab_hint");
+  document.getElementById("abUrlLbl").textContent = t("url");
+  document.getElementById("genBookLbl").textContent = t("gen_book_lbl");
+  document.getElementById("tzLbl").textContent = t("tz_lbl");
+  document.getElementById("tzHintEl").textContent = t("tz_hint");
+  document.getElementById("maxLbl").textContent = t("max_lbl");
+  document.getElementById("maxHintEl").textContent = t("max_hint");
+  document.getElementById("dryLbl").textContent = t("dry_lbl");
+  document.getElementById("strictLbl").textContent = t("strict_lbl");
+  document.getElementById("attLbl").textContent = t("att_lbl");
+  document.getElementById("attHintEl").textContent = t("att_hint");
+  document.getElementById("genSave").textContent = t("sv_save");
   document.getElementById("buHint").textContent = t("bu_hint");
   document.getElementById("buCreate").textContent = t("bu_create");
   document.getElementById("noteTitle").textContent = t("note_title");
@@ -8475,7 +8620,6 @@ function applyI18n(){
   document.getElementById("ncHint").textContent = t("nc_hint");
   document.getElementById("ncUrlLbl").textContent = t("nc_url_lbl");
   document.getElementById("ncFolderLbl").textContent = t("nc_folder_lbl");
-  document.getElementById("miEnabledLbl").textContent = t("mi_enabled");
   document.getElementById("miIntervalLbl").textContent = t("mi_interval");
   document.getElementById("miSinceLbl").textContent = t("mi_since");
   document.getElementById("miModeLbl").textContent = t("mi_mode");
@@ -8579,7 +8723,7 @@ async function loadMailImport(){
   let r;
   try { r = await api("/api/mailimport"); } catch (e) { return; }
   if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
-  document.getElementById("miEnabled").checked = !!r.enabled;
+  document.getElementById("miSelEnabled") && (document.getElementById("miSelEnabled").checked = !!r.enabled);
   document.getElementById("miInterval").value = r.interval || 300;
   document.getElementById("miSince").value = r.since_days || 7;
   document.getElementById("miSenders").value = r.blocked || "";
@@ -8603,8 +8747,9 @@ async function saveMailImport(){
   if (b.disabled) return;
   b.disabled = true;
   try {
+    const mseEl = document.getElementById("miSelEnabled");
     const r = await api("/api/mailimport", {
-      enabled: document.getElementById("miEnabled").checked,
+      enabled: mseEl ? mseEl.checked : undefined,
       interval: parseInt(document.getElementById("miInterval").value, 10) || 300,
       since_days: parseInt(document.getElementById("miSince").value, 10) || 7,
       blocked: document.getElementById("miSenders").value.trim(),
@@ -8852,12 +8997,25 @@ async function saveSelf(){
 }
 function updNavVis(){
   // Dienste-Reiter erst nach der Ersteinrichtung anbieten (vorher liegt
-  // die Konfiguration im Assistenten auf der Hauptseite)
-  const hideSv = !perm("services") || !((data.state || {}).configured);
+  // die Konfiguration im Assistenten auf der Hauptseite); Mail-Import
+  // ist auch vorher erreichbar (eigenes Recht).
+  const st = data.state || {};
+  const configured = !!st.configured;
+  const svcPerm = perm("services");
+  const showSvc = (svcPerm && configured) || perm("mailimport");
   document.getElementById("navMail").classList.toggle("hidden", !perm("mail"));
-  document.getElementById("navMailImport").classList.toggle("hidden", !perm("mailimport"));
-  document.getElementById("navPaperless").classList.toggle("hidden", hideSv);
-  document.getElementById("navEbk").classList.toggle("hidden", hideSv);
+  document.getElementById("navServices").classList.toggle("hidden", !showSvc);
+  // Untermenü: Auswahl immer, Dienst-Unterseiten nur für aktive Dienste;
+  // Work-in-Progress-Dienste bleiben ausgegraut sichtbar (Coming Soon).
+  document.getElementById("svcSel").classList.toggle("hidden", false);
+  document.getElementById("svcMailImport").classList.toggle(
+    "hidden", !(perm("mailimport") && !!st.mailimport_enabled));
+  const svcOn = svcPerm && configured;
+  document.getElementById("svcPaperless").classList.toggle("hidden", !(svcOn && ppEnabled()));
+  document.getElementById("svcEbk").classList.toggle("hidden", !(svcOn && activeEbk()));
+  document.getElementById("svcSparky").classList.toggle("hidden", !(svcOn && activeSparky()));
+  document.getElementById("svcFirefly").classList.toggle("hidden", !(svcOn && activeFirefly()));
+  document.getElementById("svcMap").classList.toggle("hidden", !svcOn);
   // Backups enthalten die Dienste-Konfiguration -> Recht 'services';
   // vor der Ersteinrichtung gibt es aber auch schon was zu sichern.
   document.getElementById("navBackup").classList.toggle("hidden", !perm("services"));
@@ -8865,30 +9023,50 @@ function updNavVis(){
   // Reset loescht die Dienste-Konfiguration -> Recht 'services'; ohne
   // Konfiguration gibt es nichts zurueckzusetzen.
   document.getElementById("rstOpen").classList.toggle(
-    "hidden", !perm("services") || !((data.state || {}).configured));
+    "hidden", !perm("services") || !configured);
   document.getElementById("rstHint").classList.toggle(
-    "hidden", !perm("services") || !((data.state || {}).configured));
+    "hidden", !perm("services") || !configured);
 }
+
+const SVC_PAGES = ["svcsel", "mailimport", "paperless", "svcebk", "svcsparky",
+                   "svcfirefly", "svcactual", "svcnextcloud", "svcdirect", "svcmap"];
 
 function showSetPage(p){
   document.getElementById("pageGeneral").classList.toggle("hidden", p !== "general");
   document.getElementById("pageUpdates").classList.toggle("hidden", p !== "updates");
   document.getElementById("pageMail").classList.toggle("hidden", p !== "mail");
   document.getElementById("pageMailImport").classList.toggle("hidden", p !== "mailimport");
+  document.getElementById("pageSvcSel").classList.toggle("hidden", p !== "svcsel");
   document.getElementById("pagePaperless").classList.toggle("hidden", p !== "paperless");
-  document.getElementById("pageEbk").classList.toggle("hidden", p !== "ebk");
+  document.getElementById("pageSvcEbk").classList.toggle("hidden", p !== "svcebk");
+  document.getElementById("pageSvcSparky").classList.toggle("hidden", p !== "svcsparky");
+  document.getElementById("pageSvcFirefly").classList.toggle("hidden", p !== "svcfirefly");
+  document.getElementById("pageSvcActual").classList.toggle("hidden", p !== "svcactual");
+  document.getElementById("pageSvcNextcloud").classList.toggle("hidden", p !== "svcnextcloud");
+  document.getElementById("pageSvcDirect").classList.toggle("hidden", p !== "svcdirect");
+  document.getElementById("pageSvcMap").classList.toggle("hidden", p !== "svcmap");
   document.getElementById("pageBackup").classList.toggle("hidden", p !== "backup");
   document.getElementById("pageAccounts").classList.toggle("hidden", p !== "accounts");
+  document.getElementById("svcNav").classList.toggle("hidden", !SVC_PAGES.includes(p));
   document.getElementById("navGeneral").classList.toggle("on", p === "general");
   document.getElementById("navUpdates").classList.toggle("on", p === "updates");
   document.getElementById("navMail").classList.toggle("on", p === "mail");
-  document.getElementById("navMailImport").classList.toggle("on", p === "mailimport");
-  document.getElementById("navPaperless").classList.toggle("on", p === "paperless");
-  document.getElementById("navEbk").classList.toggle("on", p === "ebk");
+  document.getElementById("navServices").classList.toggle("on", SVC_PAGES.includes(p));
   document.getElementById("navBackup").classList.toggle("on", p === "backup");
   document.getElementById("navAccounts").classList.toggle("on", p === "accounts");
+  document.getElementById("svcSel").classList.toggle("on", p === "svcsel");
+  document.getElementById("svcMailImport").classList.toggle("on", p === "mailimport");
+  document.getElementById("svcPaperless").classList.toggle("on", p === "paperless");
+  document.getElementById("svcEbk").classList.toggle("on", p === "svcebk");
+  document.getElementById("svcSparky").classList.toggle("on", p === "svcsparky");
+  document.getElementById("svcFirefly").classList.toggle("on", p === "svcfirefly");
+  document.getElementById("svcActual").classList.toggle("on", p === "svcactual");
+  document.getElementById("svcNextcloud").classList.toggle("on", p === "svcnextcloud");
+  document.getElementById("svcDirect").classList.toggle("on", p === "svcdirect");
+  document.getElementById("svcMap").classList.toggle("on", p === "svcmap");
   if (p === "mail" && data.logged) loadMail(false);
   if (p === "mailimport") loadMailImport();
+  if (p === "svcsel") loadMailImport();
   if (p === "backup") loadBackups();
   if (p === "accounts"){
     totpLoad();
@@ -8909,16 +9087,25 @@ document.getElementById("logoutBtn").onclick = logout;
 document.getElementById("navGeneral").onclick = () => showSetPage("general");
 document.getElementById("navUpdates").onclick = () => showSetPage("updates");
 document.getElementById("navMail").onclick = () => showSetPage("mail");
-document.getElementById("navMailImport").onclick = () => showSetPage("mailimport");
-document.getElementById("navPaperless").onclick = () => showSetPage("paperless");
-document.getElementById("navEbk").onclick = () => showSetPage("ebk");
+document.getElementById("navServices").onclick = () => showSetPage("svcsel");
 document.getElementById("navBackup").onclick = () => showSetPage("backup");
 document.getElementById("navAccounts").onclick = () => showSetPage("accounts");
+document.getElementById("svcSel").onclick = () => showSetPage("svcsel");
+document.getElementById("svcMailImport").onclick = () => showSetPage("mailimport");
+document.getElementById("svcPaperless").onclick = () => showSetPage("paperless");
+document.getElementById("svcEbk").onclick = () => showSetPage("svcebk");
+document.getElementById("svcSparky").onclick = () => showSetPage("svcsparky");
+document.getElementById("svcFirefly").onclick = () => showSetPage("svcfirefly");
+document.getElementById("svcActual").onclick = () => showSetPage("svcactual");
+document.getElementById("svcNextcloud").onclick = () => showSetPage("svcnextcloud");
+document.getElementById("svcDirect").onclick = () => showSetPage("svcdirect");
+document.getElementById("svcMap").onclick = () => showSetPage("svcmap");
 document.getElementById("selfSave").onclick = saveSelf;
 document.getElementById("acctCreate").onclick = createAccount;
 document.getElementById("mailSave").onclick = saveMail;
 document.getElementById("mailTest").onclick = testMail;
 document.getElementById("miSave").onclick = saveMailImport;
+document.getElementById("genSave").onclick = () => save("genSaveStatus");
 document.getElementById("miTest").onclick = testMailImport;
 document.getElementById("miForce").onclick = forceMailImport;
 document.getElementById("totpOn").onclick = totpStart;
@@ -9260,13 +9447,6 @@ function stepNav(n){
 
 function perm(p){ return ((data.state || {}).perms || {})[p] !== false; }
 
-function usePpNow(){
-  const el = document.getElementById("usePp") || document.getElementById("usePpCfg");
-  if (el) return el.checked;
-  const c = (data.state || {}).config || {};
-  return c.use_paperless !== false;
-}
-
 function ppEnabled(){
   const st = data.state || {};
   if (typeof st.paperless_enabled !== "undefined") return !!st.paperless_enabled;
@@ -9352,12 +9532,6 @@ function wtokHtml(){
 function attHtml(){
   return '<div class="check"><input type="checkbox" id="ebkAtt"><label style="margin:0" for="ebkAtt">' + t("att_lbl") + '</label></div>' +
    '<div class="hint">' + t("att_hint") + '</div>';
-}
-
-function maxHtml(){
-  return '<div class="row"><div><label>' + t("max_lbl") + '</label><input type="text" id="maxEur" placeholder="0"></div></div>' +
-   '<div class="hint">' + t("max_hint") + '</div>' +
-   attHtml();
 }
 
 function wtokMaxHtml(){
@@ -9497,49 +9671,73 @@ function render(){
 
   // Dienste-Konfiguration: im Betrieb in den Einstellungen, sonst leer
   const ppBody = document.getElementById("ppPageBody");
-  const ebkBody = document.getElementById("ebkPageBody");
+  const selBody = document.getElementById("selPageBody");
+  const ebkB = document.getElementById("ebkSvcBody");
+  const spB = document.getElementById("spSvcBody");
+  const ffB = document.getElementById("ffSvcBody");
+  const mapB = document.getElementById("mapSvcBody");
   if (configured && svcPerm){
-    ppBody.innerHTML =
+    // Untermenü "Auswahl": Dienste-Schalter + Buchungsziel an einem Ort
+    selBody.innerHTML =
+     '<div class="hint" style="margin-top:0">' + t("sel_hint") + '</div>' +
      '<div class="check"><input type="checkbox" id="usePpCfg"' + (ppEnabled() ? " checked" : "") + '><label style="margin:0" for="usePpCfg">' + t("use_pp_toggle") + '</label></div>' +
      '<div class="hint' + (ppEnabled() ? " hidden" : "") + '" id="ppOffNote">' + t("pp_off") + '</div>' +
-     '<hr><button id="ppSave">' + t("sv_save") + '</button>' +
-     '<div id="ppSaveStatus" class="status"></div>' +
-     '<div id="ppCfgRest"' + (ppEnabled() ? "" : ' class="hidden"') + '>' +
-     '<hr>' + ppSectionHtml() + '<hr>' + docFieldsHtml() +
-     wtokHtml() +
-     '<div id="wfCfg">' + wfHtml() + '</div>' +
-     '</div>';
-    ebkBody.innerHTML =
-     '<div><label>' + t("tgt_lbl") + '</label>' +
-     '<div class="check"><input type="radio" name="btargetCfg" id="tgtEbkCfg" value="ebk"' + (bookingTarget() !== "sparky" ? ' checked' : '') + '><label style="margin:0" for="tgtEbkCfg">' + t("tgt_ebk") + '</label></div>' +
+     (perm("mailimport") ?
+       '<div class="check"><input type="checkbox" id="miSelEnabled"' + (((data.state || {}).mailimport_enabled) ? " checked" : "") + '><label style="margin:0" for="miSelEnabled">' + t("mi_enabled") + '</label></div>' +
+       '<div class="hint">' + t("sel_mi_note") + '</div>' : "") +
+     '<label>' + t("tgt_lbl") + '</label>' +
+     '<div class="check"><input type="radio" name="btargetCfg" id="tgtEbkCfg" value="ebk"' + (bookingTarget() !== "sparky" && bookingTarget() !== "firefly" && bookingTarget() !== "all" ? ' checked' : '') + '><label style="margin:0" for="tgtEbkCfg">' + t("tgt_ebk") + '</label></div>' +
      '<div class="check"><input type="radio" name="btargetCfg" id="tgtSparkyCfg" value="sparky"' + (bookingTarget() === "sparky" ? ' checked' : '') + '><label style="margin:0" for="tgtSparkyCfg">' + t("tgt_sparky") + '</label></div>' +
      '<div class="check"><input type="radio" name="btargetCfg" id="tgtBothCfg" value="both"' + (bookingTarget() === "both" ? ' checked' : '') + '><label style="margin:0" for="tgtBothCfg">' + t("tgt_both") + '</label></div>' +
      '<div class="check"><input type="radio" name="btargetCfg" id="tgtFireflyCfg" value="firefly"' + (bookingTarget() === "firefly" ? ' checked' : '') + '><label style="margin:0" for="tgtFireflyCfg">Firefly III (API-Token)</label></div>' +
      '<div class="check"><input type="radio" name="btargetCfg" id="tgtAllCfg" value="all"' + (bookingTarget() === "all" ? ' checked' : '') + '><label style="margin:0" for="tgtAllCfg">' + t("tgt_all") + '</label></div>' +
-     '<div class="check"><input type="radio" name="btargetCfg" id="tgtActualCfg" value="actual" disabled><label style="margin:0;opacity:0.6" for="tgtActualCfg">Actual Budget — ' + t("ff_soon") + '</label></div></div>' +
+     '<div class="check"><input type="radio" name="btargetCfg" id="tgtActualCfg" value="actual" disabled><label style="margin:0;opacity:0.6" for="tgtActualCfg">Actual Budget — ' + t("ff_soon") + '</label></div>' +
      '<div class="hint">' + t("ff_note") + '</div>' +
      '<div class="hint">' + t("use_tgt_note") + '</div>' +
-     (activeEbk() ? '<hr>' + ebkSectionHtml() : '') +
-     (activeSparky() ? '<hr>' + sparkySectionHtml() : '') +
-     (activeFirefly() ? '<hr>' + fireflySectionHtml() : '') +
-     (activeFirefly() ? '<hr>' + fireflySectionHtml() : '') + '<hr>' +
-     '<div class="row' + (activeEbk() ? '' : ' hidden') + '"><div><label>' + t("acc_lbl") + '</label><select id="acc"></select></div>' +
+     '<hr><button id="selSave">' + t("sv_save") + '</button>' +
+     '<div id="selSaveStatus" class="status"></div>';
+    // Paperless: nur noch die Konfiguration (der Schalter liegt in der Auswahl)
+    ppBody.innerHTML =
+     ppSectionHtml() + '<hr>' + docFieldsHtml() +
+     wtokHtml() +
+     '<div id="wfCfg">' + wfHtml() + '</div>' +
+     '<hr><button id="ppSave">' + t("sv_save") + '</button>' +
+     '<div id="ppSaveStatus" class="status"></div>';
+    ebkB.innerHTML =
+     ebkSectionHtml() + '<hr>' +
+     '<div class="row"><div><label>' + t("acc_lbl") + '</label><select id="acc"></select></div>' +
      '<div><label>' + t("defcat_lbl") + '</label><select id="defcat"></select></div></div>' +
-     '<div class="row' + (activeSparky() ? '' : ' hidden') + '"><div><label>' + t("sp_acc_lbl") + '</label><select id="spAcc"></select></div>' +
-     '<div><label>' + t("sp_defcat_lbl") + '</label><select id="spDefcat"></select></div></div>' +
-     '<div class="row' + (activeFirefly() ? '' : ' hidden') + '"><div><label>' + t("ff_acc_lbl") + '</label><select id="ffAcc"></select></div>' +
-     '<div><label>' + t("ff_defcat_lbl") + '</label><select id="ffDefcat"></select></div></div>' +
-     '<div class="hint">' + t("cat_hint") + '</div>' +
-     '<div class="row"><div><label>' + t("tz_lbl") + '</label><input type="text" id="tz" value="Europe/Berlin"></div></div>' +
-     maxHtml() +
-     '<div class="check"><input type="checkbox" id="dry"><label style="margin:0" for="dry">' + t("dry_lbl") + '</label></div>' +
-     '<div class="check"><input type="checkbox" id="strict"><label style="margin:0" for="strict">' + t("strict_lbl") + '</label></div>' +
-     '<hr>' + catSectionHtml() +
      '<hr><button id="ebkSave">' + t("sv_save") + '</button>' +
      '<div id="ebkSaveStatus" class="status"></div>';
-  } else {
+    spB.innerHTML =
+     sparkySectionHtml() + '<hr>' +
+     '<div class="row"><div><label>' + t("sp_acc_lbl") + '</label><select id="spAcc"></select></div>' +
+     '<div><label>' + t("sp_defcat_lbl") + '</label><select id="spDefcat"></select></div></div>' +
+     '<hr><button id="spSave">' + t("sv_save") + '</button>' +
+     '<div id="spSaveStatus" class="status"></div>';
+    ffB.innerHTML =
+     fireflySectionHtml() + '<hr>' +
+     '<div class="row"><div><label>' + t("ff_acc_lbl") + '</label><select id="ffAcc"></select></div>' +
+     '<div><label>' + t("ff_defcat_lbl") + '</label><select id="ffDefcat"></select></div></div>' +
+     '<hr><button id="ffSave">' + t("sv_save") + '</button>' +
+     '<div id="ffSaveStatus" class="status"></div>';
+    mapB.innerHTML =
+     catSectionHtml() +
+     '<hr><button id="mapSave">' + t("sv_save") + '</button>' +
+     '<div id="mapSaveStatus" class="status"></div>';
+  } else if (!svcPerm && perm("mailimport")){
+    // Nur das Mail-Import-Recht: die Auswahl zeigt den Aktiv-Schalter,
+    // der sofort gespeichert wird (kein /api/save ohne Dienste-Recht).
+    selBody.innerHTML =
+     '<div class="check"><input type="checkbox" id="miSelEnabled"' + (((data.state || {}).mailimport_enabled) ? " checked" : "") + '><label style="margin:0" for="miSelEnabled">' + t("mi_enabled") + '</label></div>' +
+     '<div class="hint">' + t("sel_no_svc_note") + '</div>' +
+     '<div class="status" id="selSaveStatus"></div>';
     ppBody.innerHTML = "";
-    ebkBody.innerHTML = "";
+    ebkB.innerHTML = ""; spB.innerHTML = ""; ffB.innerHTML = ""; mapB.innerHTML = "";
+  } else {
+    selBody.innerHTML = "";
+    ppBody.innerHTML = "";
+    ebkB.innerHTML = ""; spB.innerHTML = ""; ffB.innerHTML = ""; mapB.innerHTML = "";
   }
 
   if (svcPerm){
@@ -9559,12 +9757,15 @@ function render(){
     } else {
       const upc = document.getElementById("usePpCfg");
       if (upc) upc.onchange = function(){
-        document.getElementById("ppCfgRest").classList.toggle("hidden", !this.checked);
         document.getElementById("ppOffNote").classList.toggle("hidden", this.checked);
       };
+      document.getElementById("selSave").onclick = () => save("selSaveStatus");
       document.getElementById("ppSave").onclick = () => save("ppSaveStatus");
       document.getElementById("ebkSave").onclick = () => save("ebkSaveStatus");
-      ["tgtEbkCfg","tgtSparkyCfg","tgtBothCfg"].forEach(id => {
+      document.getElementById("spSave").onclick = () => save("spSaveStatus");
+      document.getElementById("ffSave").onclick = () => save("ffSaveStatus");
+      document.getElementById("mapSave").onclick = () => save("mapSaveStatus");
+      ["tgtEbkCfg","tgtSparkyCfg","tgtBothCfg","tgtFireflyCfg","tgtAllCfg"].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.onchange = function(){
           data.target = this.value;
@@ -9584,6 +9785,20 @@ function render(){
     if (document.getElementById("reveal")) document.getElementById("reveal").onclick = reveal;
   } else {
     document.getElementById("logoutNoSvc").onclick = logout;
+  }
+  // Nur Mail-Import-Recht (ohne Dienste-Recht): der Aktiv-Schalter in
+  // der Auswahl speichert sofort via /api/mailimport (Teil-Payload -
+  // der Server laesst fehlende Regeln unveraendert).
+  {
+    const mse = document.getElementById("miSelEnabled");
+    if (mse && !svcPerm) mse.onchange = async function(){
+      const st = document.getElementById("selSaveStatus");
+      try {
+        const r = await api("/api/mailimport", {enabled: this.checked});
+        if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
+        st.className = "status ok"; st.textContent = t("mi_saved");
+      } catch (e) { st.className = "status err"; st.textContent = String(e); }
+    };
   }
   if (logPerm){
     document.getElementById("logBtn").onclick = loadLog;
@@ -9809,7 +10024,7 @@ async function loadCorrespondents(){
   }
   out.className = "status"; out.textContent = t("testing");
   try {
-    // ppUrl/ppTok liegen im Paperless-Tab; auf der Buchhaltungs-Seite
+    // ppUrl/ppTok liegen im Paperless-Untermenü; auf der Zuordnungs-Seite
     // greift der Aufruf auf die gespeicherte Konfiguration zurueck.
     const g = (id, key) => {
       const el = document.getElementById(id);
@@ -10036,50 +10251,82 @@ function genTok(){
 }
 
 function cfg(){
-  // Defensiv: je Modus liegen die Felder im Assistenten oder in den
-  // Einstellungs-Unterseiten - fehlende Felder zaehlen als leer.
-  const g = (id) => { const el = document.getElementById(id); return el ? el.value : ""; };
-  const chk = (id, dflt) => { const el = document.getElementById(id); return el ? el.checked : dflt; };
-  const c = {
-    use_paperless: usePpNow(),
-    paperless_url: g("ppUrl").trim(),
-    paperless_token: g("ppTok").trim(),
-    ebk_url: g("ebkUrl").trim(),
-    ebk_token: g("ebkTok").trim(),
-    ebk_token_expiry: expiryDateFromDays(parseInt(g("tokExp"), 10)),
-    account_id: g("acc"),
-    // Achtung: die Bridge matcht nackte Unterkategorie-Namen ('bare'),
-    // nicht den vollen Pfad aus der Anzeige
-    default_category: ((data.categories || []).find(c =>
-      String(c.id) === String(g("defcat"))) || {}).bare || "",
-    category_map: buildCatMap(),
-    tag_name: g("tag").trim() || "Paperless",
-    required_document_type: g("reqtype").trim(),
-    timezone: g("tz").trim() || "Europe/Berlin",
-    webhook_token: g("wtok").trim(),
-    dry_run: chk("dry", true),
-    amount_strict: chk("strict", true),
-    max_booking_eur: g("maxEur").trim() || "0",
-    ebk_attachments: chk("ebkAtt", false),
-    update_channel: g("selChan") || "main",
-    booking_target: bookingTarget(),
-    sparky_url: g("spUrl").trim(),
-    sparky_user: g("spUser").trim(),
-    sparky_pass: g("spPass").trim(),
-    sparky_account_id: g("spAcc"),
-    sparky_default_category: ((data.spCategories || []).find(c =>
-      String(c.id) === String(g("spDefcat"))) || {}).bare || "",
-    account_name: (data.accNames || {})[String(g("spAcc"))] || "",
-    firefly_url: g("ffUrl"),
-    firefly_token: g("ffTok"),
-    firefly_account_id: g("ffAcc"),
-    firefly_default_category: ((data.ffCategories || []).find(c =>
-      String(c.id) === String(g("ffDefcat"))) || {}).bare || ""
+  // Defensiv: Jede Einstellungs-Seite zeigt nur ihre eigenen Felder.
+  // Existiert ein Element nicht im DOM, wird der Key gar nicht geschickt
+  // - der Server behaelt dann den gespeicherten Wert (Datenverlust-
+  // Schutz). Im Assistenten existieren alle Felder, er schickt alles wie
+  // bisher.
+  const val = (id, fn) => {
+    const el = document.getElementById(id);
+    return el ? fn(el.value) : undefined;
   };
-  // Assistent: der Mail-Import-Haken aktiviert den Import dauerhaft;
-  // im Betrieb verwaltet die Mail-Import-Seite den Schalter selbst
-  // (Feld existiert dann nicht - der Server laesst die .env unveraendert).
-  const um = document.getElementById("useMi");
+  const chkv = (id) => {
+    const el = document.getElementById(id);
+    return el ? el.checked : undefined;
+  };
+  const el = (id) => document.getElementById(id);
+  const c = {
+    category_map: buildCatMap(),
+    update_channel: val("selChan", v => v) || "main",
+    booking_target: bookingTarget()
+  };
+  const set = (k, v) => { if (v !== undefined) c[k] = v; };
+  const upEl = el("usePp") || el("usePpCfg");
+  if (upEl) c.use_paperless = upEl.checked;
+  set("paperless_url", val("ppUrl", v => v.trim()));
+  set("paperless_token", val("ppTok", v => v.trim()));
+  set("ebk_url", val("ebkUrl", v => v.trim()));
+  set("ebk_token", val("ebkTok", v => v.trim()));
+  set("ebk_token_expiry",
+      el("tokExp") ? expiryDateFromDays(parseInt(el("tokExp").value, 10)) : undefined);
+  set("account_id", val("acc", v => v));
+  // Achtung: die Bridge matcht nackte Unterkategorie-Namen ('bare'),
+  // nicht den vollen Pfad aus der Anzeige
+  if (el("defcat"))
+    c.default_category = ((data.categories || []).find(x =>
+      String(x.id) === String(el("defcat").value)) || {}).bare || "";
+  set("tag_name", val("tag", v => v.trim() || "Paperless"));
+  set("required_document_type", val("reqtype", v => v.trim()));
+  // Buchungs-Verhalten: im Assistenten die Wizard-Felder (tz/dry/...),
+  // im Betrieb die Allgemein-Seite (genTz/genDry/...). setAny nimmt das
+  // erste existierende Element - die IDs sind bewusst getrennt, weil
+  // die Einstellungs-Karte im DOM vor dem Assistenten steht.
+  const setAny = (k, ids, fn) => {
+    for (const id of ids){
+      const e2 = document.getElementById(id);
+      if (e2){ c[k] = fn(e2.value); return; }
+    }
+  };
+  const chkAny = (k, ids) => {
+    for (const id of ids){
+      const e2 = document.getElementById(id);
+      if (e2){ c[k] = e2.checked; return; }
+    }
+  };
+  setAny("timezone", ["tz", "genTz"], v => v.trim() || "Europe/Berlin");
+  chkAny("dry_run", ["dry", "genDry"]);
+  chkAny("amount_strict", ["strict", "genStrict"]);
+  setAny("max_booking_eur", ["maxEur", "genMax"], v => v.trim() || "0");
+  chkAny("ebk_attachments", ["ebkAtt", "genAtt"]);
+  set("webhook_token", val("wtok", v => v.trim()));
+  set("sparky_url", val("spUrl", v => v.trim()));
+  set("sparky_user", val("spUser", v => v.trim()));
+  set("sparky_pass", val("spPass", v => v.trim()));
+  set("sparky_account_id", val("spAcc", v => v));
+  if (el("spDefcat"))
+    c.sparky_default_category = ((data.spCategories || []).find(x =>
+      String(x.id) === String(el("spDefcat").value)) || {}).bare || "";
+  if (el("spAcc"))
+    c.account_name = (data.accNames || {})[el("spAcc").value] || "";
+  set("firefly_url", val("ffUrl", v => v));
+  set("firefly_token", val("ffTok", v => v));
+  set("firefly_account_id", val("ffAcc", v => v));
+  if (el("ffDefcat"))
+    c.firefly_default_category = ((data.ffCategories || []).find(x =>
+      String(x.id) === String(el("ffDefcat").value)) || {}).bare || "";
+  // Assistent oder Dienst-Auswahl: der Mail-Import-Haken aktiviert den
+  // Import dauerhaft; ohne das Feld bleibt der gespeicherte Zustand.
+  const um = el("useMi") || el("miSelEnabled");
   if (um) c.mailimport_enabled = um.checked;
   return c;
 }
@@ -10555,17 +10802,27 @@ function prefillForm(){
   if (c.sparky_url) setVal("spUrl", c.sparky_url);
   if (c.sparky_user) setVal("spUser", c.sparky_user);
   if (c.firefly_url) setVal("ffUrl", c.firefly_url);
-  if (typeof c.max_booking_eur !== "undefined")
+  if (typeof c.max_booking_eur !== "undefined"){
     setVal("maxEur", c.max_booking_eur || "0");
-  if (typeof c.ebk_attachments !== "undefined")
+    setVal("genMax", c.max_booking_eur || "0");
+  }
+  if (typeof c.ebk_attachments !== "undefined"){
     setChk("ebkAtt", c.ebk_attachments);
+    setChk("genAtt", c.ebk_attachments);
+  }
   setVal("tag", c.tag_name || "Paperless");
   setVal("reqtype", c.required_document_type || "");
   setVal("tz", c.timezone || "Europe/Berlin");
+  setVal("genTz", c.timezone || "Europe/Berlin");
   try { data.savedCatMap = JSON.parse(c.category_map || "[]"); } catch (e) { data.savedCatMap = []; }
   if (data.state.dry_run !== null && data.state.dry_run !== undefined)
     setChk("dry", data.state.dry_run);
-  if (c.amount_strict !== undefined) setChk("strict", c.amount_strict);
+  if (data.state.dry_run !== null && data.state.dry_run !== undefined)
+    setChk("genDry", data.state.dry_run);
+  if (c.amount_strict !== undefined){
+    setChk("strict", c.amount_strict);
+    setChk("genStrict", c.amount_strict);
+  }
   if (c.update_channel) setVal("selChan", c.update_channel);
   ["ppTok", "ebkTok", "spPass", "ffTok", "wtok"].forEach(id => {
     const el = document.getElementById(id);
@@ -11018,6 +11275,9 @@ class Handler(BaseHTTPRequestHandler):
                              "paperless_enabled": (env_read("PAPERLESS_ENABLED") or "true")
                                                    .strip().lower()
                                                    not in ("0", "false", "no", "off"),
+                             "mailimport_enabled": (env_read("MAILIMPORT_ENABLED")
+                                                    or "false").lower()
+                             in ("1", "true", "yes", "on"),
                              "dry_run": (env_read("DRY_RUN") or "true").lower() != "false"
                                         if configured else None,
                              "token_expiry": token_expiry_info(),
@@ -11673,7 +11933,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0v' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0w' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

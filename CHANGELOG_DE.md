@@ -132,6 +132,34 @@ und dieses Projekt folgt
   Zustand downgraded nicht mehr auf main und rollt zurueck: der
   Bruecken-Neustart entfaellt, der Healthcheck prueft stattdessen den
   Einrichtungsserver.
+### Geändert
+- **Einstellungs-Menü umgebaut**: Die Reiter sind jetzt Allgemein -
+  Account - Mail - Dienste - Backups - Updates. Alles Dienst-Bezogene
+  liegt unter "Dienste" mit Untermenü: "Auswahl" (Dienst-Schalter und
+  Buchungsziel an einem Ort), je aktiver Dienst eine Unterseite
+  (Mail-Import, Paperless-ngx, ezBookkeeping, SparkyBudget, Firefly
+  III) plus eine "Zuordnung"-Seite für die Absender-Tabelle
+  (Kategorien & Ziele). Inaktive Dienste behalten ihre Zugangsdaten
+  und verschwinden aus dem Untermenü, bis sie wieder aktiviert werden;
+  Work-in-Progress-Dienste (Actual Budget, Nextcloud, direkter
+  PDF-/Foto-Import) erscheinen ausgegraut als "Kommt bald"-Einträge
+  mit gesperrten Feldern. Der Reset-Button ist auf die Backups-Seite
+  gewandert, das Buchungs-Verhalten (Zeitzone, Maximalbetrag, Dry-Run,
+  strenge Beträge, Beleg-Anhänge) auf Allgemein.
+- Das Speichern einer Einstellungs-Seite schickt nur noch die Felder,
+  die auf dieser Seite existieren - der Server behält für alles andere
+  den gespeicherten Wert (zuvor setzte z. B. das Speichern der
+  Paperless-Seite still den Dry-Run-Schalter und den Maximalbetrag
+  auf die Defaults zurück).
+### Behoben
+- Die Buchungsziele "Firefly III" und "alle drei" ließen sich nicht
+  speichern: Der Einrichtungsserver lehnte sie mit "booking_target
+  must be 'ebk', 'sparky' or 'both'" ab, obwohl die UI sie anbietet.
+  Beide Ziele sind jetzt gültig, die nötigen Zugangsdaten werden je
+  aktivem Ziel geprüft und die Firefly-URL bekommt dieselben
+  TLS-Korrekturen wie die anderen.
+- Die Firefly-III-Sektion wurde auf der Buchhaltungs-Seite doppelt
+  gerendert.
 ### Behoben
 - Die Buchungs-Backends werden jetzt nach den vorhandenen Zugangsdaten
   gebaut statt nur nach dem globalen Buchungsziel. Zuvor konnte eine

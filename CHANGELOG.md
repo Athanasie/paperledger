@@ -125,6 +125,31 @@ and this project adheres to
   it. A console update in the unconfigured state no longer downgrades
   to main and rolls back: it skips the bridge restart and health-checks
   the setup server instead.
+### Changed
+- **Settings menu restructured**: the settings tabs are now General -
+  Account - Mail - Services - Backups - Updates. Everything service
+  related lives under "Services" with a sub menu: "Selection" (service
+  on/off switches and the booking target in one place), one sub page
+  per active service (Mail-Import, Paperless-ngx, ezBookkeeping,
+  SparkyBudget, Firefly III) plus a "Assignment" page for the
+  per-sender categories/targets table. Inactive services keep their
+  credentials and disappear from the sub menu until re-activated;
+  work-in-progress services (Actual Budget, Nextcloud, direct PDF/photo
+  import) show as grayed "coming soon" entries with locked fields.
+  The reset button moved to the Backups page, the booking behaviour
+  (timezone, max amount, dry-run, strict amounts, receipt attachments)
+  moved to General.
+- Saving from a settings page now only sends the fields that exist on
+  that page - the server keeps the stored value for everything else
+  (previously saving the Paperless page silently reset e.g. the
+  dry-run flag and the max amount to their defaults).
+### Fixed
+- Booking target "Firefly III" and "all three" could not be saved:
+  the setup server rejected them with "booking_target must be 'ebk',
+  'sparky' or 'both'" although the UI offers them. Both targets are
+  now valid, the required credentials are checked per active target
+  and the Firefly URL gets the same TLS fixups as the others.
+- The Firefly III section was rendered twice on the booking page.
 ### Fixed
 - The booking backends are now built from the stored credentials
   instead of only from the global booking target. Previously a
