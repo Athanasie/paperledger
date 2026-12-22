@@ -8,8 +8,8 @@
 #  owner. No warranty - test with DRY_RUN first.
 # ----------------------------------------------------------------------------
 #  Creates a small unprivileged LXC and installs the paperledger service
-#  (paperledger.py, Python stdlib only), which books documents from
-#  Paperless-ngx into ezBookkeeping.
+#  (paperledger.py, Python stdlib only), which books invoices from documents
+#  (Paperless-ngx) and mails into ezBookkeeping or SparkyBudget.
 #
 #  Run on the PVE host as root:
 #      bash paperledger-installer.sh
@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0"
+VERSION="0.1.1"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -988,11 +988,19 @@ fi
 msg_info "Installing python3 in the container (waiting for network)..."
 APT_OK=""
 for i in $(seq 1 6); do
-  if run_capture pct exec "$CTID" -- sh -c 'apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq python3'; then APT_OK=1; break; fi
+  if run_capture pct exec "$CTID" -- sh -c 'apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq python3 poppler-utils'; then APT_OK=1; break; fi
   msg_info "apt not ready yet, waiting..."; sleep 10
 done
 [ -n "$APT_OK" ] || die "python3 installation in the container failed."
 msg_ok "python3 ready in the container."
+# poppler-utils (pdftoppm): rendert Rechnungs-PDFs zu PNG, damit sie als
+# Buchungsbeleg an ezBookkeeping angehaengt werden koennen (EBK nimmt nur
+# Bilder). Fehlt es, bucht die Bruecke trotzdem - nur ohne Beleg.
+if run_capture pct exec "$CTID" -- sh -c 'command -v pdftoppm >/dev/null'; then
+  msg_ok "poppler-utils (pdftoppm) ready in the container."
+else
+  msg_info "WARNING: poppler-utils could not be installed - bookings will work, but no receipts can be attached to ezBookkeeping bookings."
+fi
 
 # ---------------------------------------------------------------------------
 # 5) Stage all files
@@ -1036,10 +1044,14 @@ import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
+import subprocess
 import sys
+import tempfile
 import threading
 import time
+import uuid
 from datetime import datetime, date, timedelta
 from datetime import time as dtime
 from email import message_from_bytes
@@ -1100,13 +1112,15 @@ class Config:
             self.paperless_token = os.environ.get("PAPERLESS_TOKEN", "").strip()
         self.booking_target = (os.environ.get("BOOKING_TARGET")
                                or "ebk").strip().lower()
-        if self.booking_target not in ("ebk", "sparky", "both"):
+        if self.booking_target not in ("ebk", "sparky", "firefly", "both",
+                                      "all", "ebk_firefly", "sparky_firefly"):
             raise ConfigError(
-                "BOOKING_TARGET muss 'ebk', 'sparky' oder 'both' sein.")
+                "BOOKING_TARGET muss 'ebk', 'sparky', 'firefly', 'both', "
+                "'all', 'ebk_firefly' oder 'sparky_firefly' sein.")
         # ezBookkeeping-Zugangsdaten sind nur Pflicht, wenn auch dorthin
         # gebucht wird - im Sparky-Modus bleiben vorhandene Werte erhalten
         # (Umschalten ohne Datenverlust).
-        if self.booking_target in ("ebk", "both"):
+        if self.booking_target in ("ebk", "both", "all", "ebk_firefly"):
             self.ebk_url = self._req("EBK_URL").rstrip("/")
             self.ebk_token = self._req("EBK_TOKEN")
             self.ebk_account_id = self._req("EBK_ACCOUNT_ID")
@@ -1122,7 +1136,7 @@ class Config:
             "SPARKY_ACCOUNT_ID", "").strip()
         self.sparky_account_name = os.environ.get(
             "SPARKY_ACCOUNT_NAME", "").strip()
-        if self.booking_target in ("sparky", "both"):
+        if self.booking_target in ("sparky", "both", "all", "sparky_firefly"):
             for name, value in (("SPARKY_URL", self.sparky_url),
                                 ("SPARKY_USER", self.sparky_user),
                                 ("SPARKY_PASS", self.sparky_pass),
@@ -1130,20 +1144,62 @@ class Config:
                 if not value:
                     raise ConfigError(
                         "Erforderliche Umgebungsvariable %s ist nicht "
-                        "gesetzt (Buchungsziel %s)." % (name, self.booking_target))
+                        "gesetzt (Buchungsziel %s)."
+                        % (name, self.booking_target))
+        # Firefly III: REST-API v1 mit Personal Access Token (PAT).
+        # Nur Pflicht, wenn Firefly ein aktives Buchungsziel ist.
+        self.firefly_url = os.environ.get("FIREFLY_URL", "").strip().rstrip("/")
+        self.firefly_token = os.environ.get("FIREFLY_TOKEN", "").strip()
+        self.firefly_account_id = os.environ.get(
+            "FIREFLY_ACCOUNT_ID", "").strip()
+        self.firefly_account_name = os.environ.get(
+            "FIREFLY_ACCOUNT_NAME", "").strip()
+        if self.booking_target in ("firefly", "all", "ebk_firefly",
+                                   "sparky_firefly"):
+            for name, value in (("FIREFLY_URL", self.firefly_url),
+                                ("FIREFLY_TOKEN", self.firefly_token),
+                                ("FIREFLY_ACCOUNT_ID", self.firefly_account_id)):
+                if not value:
+                    raise ConfigError(
+                        "Erforderliche Umgebungsvariable %s ist nicht "
+                        "gesetzt (Buchungsziel %s)."
+                        % (name, self.booking_target))
         self.default_category = os.environ.get("EBK_DEFAULT_CATEGORY", "").strip()
-        self.tag_name = os.environ.get("EBK_TAG_NAME", "Paperless").strip() or "Paperless"
+        # Basis-Tag aller Buchungen: 'paperledger'. Der fruehere Standard
+        # 'Paperless' (altes Ein-Tag-Schema) wird als Altlast migriert -
+        # jede Buchung erhaelt zusaetzlich noch den Quellen-Tag
+        # ('paperless' oder 'mail').
+        self.tag_name = (os.environ.get("EBK_TAG_NAME", "").strip()
+                         or "paperledger")
+        if self.tag_name.lower() == "paperless":
+            self.tag_name = "paperledger"
         self.required_document_type = os.environ.get("REQUIRED_DOCUMENT_TYPE", "").strip()
         self.state_db = os.environ.get("STATE_DB", "state.db")
         self.dry_run = os.environ.get("DRY_RUN", "").strip().lower() in ("1", "true", "yes", "on")
         self.strict_amount = os.environ.get("AMOUNT_STRICT", "true").strip().lower() not in ("0", "false", "no", "off")
+        # Kategorie-Heuristik (bekannte Absender + Inhalts-Keywords),
+        # abschaltbar - explizite Absender-Regeln schlagen sie immer.
+        self.category_hints = (
+            os.environ.get("CATEGORY_HINTS", "true").strip().lower()
+            not in ("0", "false", "no", "off"))
         self.category_map = self._parse_category_map(os.environ.get("CATEGORY_MAP", "").strip())
         # Standard-Unterkategorie fuer SparkyBudget: eigene Vorgabe, sonst
         # die gleiche wie bei ezBookkeeping (Namen muessen dort existieren).
         self.sparky_default_category = os.environ.get(
             "SPARKY_DEFAULT_CATEGORY", "").strip() or self.default_category
-        if not self.default_category and not self.category_map:
-            raise ConfigError("Weder EBK_DEFAULT_CATEGORY noch CATEGORY_MAP konfiguriert.")
+        # Standard-Kategorie fuer Firefly III: eigene Vorgabe, sonst die
+        # gleiche wie bei ezBookkeeping (Namen muessen dort existieren).
+        self.firefly_default_category = os.environ.get(
+            "FIREFLY_DEFAULT_CATEGORY", "").strip() or self.default_category
+        # Kategorie-Pflicht nur, wenn ezBookkeeping ein aktives Ziel ist:
+        # Sparky und Firefly buchen notfalls ohne Kategorie (Firefly
+        # laesst sie weg, Sparky protokolliert nur). Ohne EBK im Ziel
+        # darf eine fehlende Kategorie den Start nicht mehr blockieren.
+        if not self.default_category and not self.category_map \
+                and self.booking_target in ("ebk", "both", "all", "ebk_firefly"):
+            raise ConfigError(
+                "Weder EBK_DEFAULT_CATEGORY noch CATEGORY_MAP konfiguriert "
+                "(Buchungsziel %s)." % self.booking_target)
         # Betragsschranke: 0 = ausgeschaltet. Groessere Betraege werden
         # bewusst NICHT gebucht, sondern nur protokolliert.
         try:
@@ -1151,6 +1207,16 @@ class Config:
                 (os.environ.get("MAX_BOOKING_EUR") or "0").strip().replace(",", "."))
         except ValueError:
             self.max_booking_eur = 0.0
+        # Buchungsbelege: das Rechnungs-PDF (bzw. eine Rendering der Mail)
+        # wird als PNG an die ezBookkeeping-Buchung angehaengt. ezBookkeeping
+        # nimmt nur Bilder - PDFs werden im Container per poppler-utils
+        # (pdftoppm) konvertiert. Bedingung: die EBK-Instanz muss per
+        # https erreichbar sein - unverschlusselt werden keine Belege
+        # versendet (auch nicht im eigenen LAN).
+        self.ebk_attachments = (
+            os.environ.get("EBK_ATTACHMENTS", "false").strip().lower()
+            in ("1", "true", "yes", "on")
+            and self.ebk_url.lower().startswith("https://"))
         self.max_booking_cents = int(round(self.max_booking_eur * 100))
 
     @staticmethod
@@ -1180,9 +1246,11 @@ class Config:
             account_id = str(entry.get("account_id", "") or "").strip()
             sparky_category = str(
                 entry.get("sparky_category", "") or "").strip()
+            firefly_category = str(
+                entry.get("firefly_category", "") or "").strip()
             # Regel gilt, wenn ein Ziel versorgt wird: die EBK-Kategorie,
-            # die Sparky-Kategorie oder eine Ziel-Vorgabe ('target').
-            if matches and (category or sparky_category
+            # die Sparky-/Firefly-Kategorie oder eine Ziel-Vorgabe ('target').
+            if matches and (category or sparky_category or firefly_category
                             or str(entry.get("target", "")).strip()):
                 rules.append({
                     "category": category, "match": matches,
@@ -1190,6 +1258,9 @@ class Config:
                     "sparky_category": sparky_category,
                     "sparky_account_id": str(
                         entry.get("sparky_account_id", "") or "").strip(),
+                    "firefly_category": firefly_category,
+                    "firefly_account_id": str(
+                        entry.get("firefly_account_id", "") or "").strip(),
                     "target": str(entry.get("target", "") or "").strip().lower(),
                 })
         return rules
@@ -1213,13 +1284,22 @@ class Config:
 
 def booking_targets(cfg, rule: dict) -> list:
     """Aktive Buchungsziele: die Absender-Regel schlaegt das globale Ziel
-    (BOOKING_TARGET). 'both' bucht parallel in beide Systeme."""
+    (BOOKING_TARGET). 'both' bucht parallel in EBK + Sparky, 'all' in
+    alle drei Ziele."""
     t = str((rule or {}).get("target")
             or getattr(cfg, "booking_target", "ebk") or "ebk").strip().lower()
     if t == "both":
         return ["ebk", "sparky"]
+    if t == "all":
+        return ["ebk", "sparky", "firefly"]
+    if t == "ebk_firefly":
+        return ["ebk", "firefly"]
+    if t == "sparky_firefly":
+        return ["sparky", "firefly"]
     if t == "sparky":
         return ["sparky"]
+    if t == "firefly":
+        return ["firefly"]
     return ["ebk"]
 
 
@@ -1233,9 +1313,148 @@ def booking_fields(cfg, rule: dict, target: str):
         account = (rule.get("sparky_account_id")
                    or cfg.sparky_account_id) or ""
         return category, account
+    if target == "firefly":
+        category = (rule.get("firefly_category")
+                    or getattr(cfg, "firefly_default_category", "")
+                    or cfg.default_category) or ""
+        account = (rule.get("firefly_account_id")
+                   or getattr(cfg, "firefly_account_id", "")) or ""
+        return category, account
     category = (rule.get("category") or cfg.default_category) or ""
     account = (rule.get("account_id") or cfg.ebk_account_id) or ""
     return category, account
+
+
+# ---------------------------------------------------------------------------
+# Kategorie-Erkennung (Heuristik, abschaltbar via CATEGORY_HINTS=false):
+# bekannte Absender und Inhalts-Keywords sagen die Kategorie-Absicht
+# ('food', 'drinks', ...) - aufgeloest gegen die Kategorienamen des
+# jeweiligen Buchungsziels. Explizite Absender-Regeln schlagen das immer.
+# ---------------------------------------------------------------------------
+
+SENDER_HINTS = [
+    ("lidl", "food"), ("rewe", "food"), ("netto", "food"), ("aldi", "food"),
+    ("edeka", "food"), ("penny", "food"), ("kaufland", "food"),
+    ("famila", "food"), ("tegut", "food"), ("globus", "food"),
+    ("flaschenpost", "drinks"), ("dursty", "drinks"),
+    ("rossmann", "drogerie"), ("müller", "drogerie"), ("budni", "drogerie"),
+    ("shell", "fuel"), ("aral", "fuel"), ("esso", "fuel"), ("jet", "fuel"),
+    ("o2", "telecom"), ("telekom", "telecom"), ("vodafone", "telecom"),
+    ("mnet", "telecom"),
+    ("zalando", "clothing"), ("h&m", "clothing"), ("c&a", "clothing"),
+    ("kik", "clothing"), ("ernsting", "clothing"),
+    ("apotheke", "pharmacy"), ("docmorris", "pharmacy"),
+    ("shop-apotheke", "pharmacy"),
+    ("mindfactory", "tech"), ("cyberport", "tech"),
+    ("notebooksbilliger", "tech"),
+    ("thalia", "books"), ("weltbild", "books"),
+]
+
+CONTENT_HINTS = [
+    ("shirt", "clothing"), ("hoodie", "clothing"), ("pullover", "clothing"),
+    ("jeans", "clothing"), ("jacke", "clothing"), ("schuhe", "clothing"),
+    ("sneaker", "clothing"), ("socken", "clothing"),
+    ("pizza", "food"), ("brot", "food"), ("milch", "food"), ("käse", "food"),
+    ("joghurt", "food"), ("obst", "food"), ("gemüse", "food"),
+    ("nudeln", "food"), ("banane", "food"), ("butter", "food"),
+    ("bier", "drinks"), ("cola", "drinks"), ("saft", "drinks"),
+    ("wein", "drinks"), ("sekt", "drinks"), ("limonade", "drinks"),
+    ("mineralwasser", "drinks"),
+    ("benzin", "fuel"), ("diesel", "fuel"), ("tanken", "fuel"),
+    ("strom", "utilities"), ("erdgas", "utilities"),
+    ("mobilfunk", "telecom"), ("datenvolumen", "telecom"),
+    ("laptop", "tech"), ("smartphone", "tech"), ("usb", "tech"),
+    ("taschenbuch", "books"), ("roman", "books"),
+]
+
+INTENT_WORDS = {
+    "food": ["lebensmittel", "einkauf", "supermarkt", "groceries",
+             "food", "nahrung", "vorrat"],
+    "drinks": ["getränk", "getraenk", "drinks"],
+    "clothing": ["kleidung", "mode", "clothing", "apparel", "textil"],
+    "drogerie": ["drogerie", "kosmetik", "hygiene", "pflege"],
+    "fuel": ["tanken", "kraftstoff", "fuel", "sprit", "tankstelle"],
+    "telecom": ["mobilfunk", "telefon", "telecom", "handy", "internet",
+                "netz"],
+    "tech": ["technik", "elektronik", "electronics", "computer",
+             "hardware"],
+    "pharmacy": ["apotheke", "pharmacy", "gesundheit", "arznei",
+                 "medikament"],
+    "books": ["bücher", "buecher", "books", "lektüre", "lektuere"],
+    "utilities": ["strom", "gas", "energie", "utilities", "versorger"],
+}
+
+
+def _intent_from_haystacks(haystacks, table):
+    """Erster Treffer aus der Hint-Tabelle; kurze Muster muessen als
+    eigenstaendiges Wort vorkommen (Token-Gleichheit), laengere duerfen
+    Substring sein."""
+    for hay in haystacks:
+        if not hay:
+            continue
+        low = str(hay).lower()
+        tokens = set(re.split(r"[^a-z0-9&]+", low))
+        for pattern, intent in table:
+            if pattern in tokens or (len(pattern) > 4 and pattern in low):
+                return intent
+    return ""
+
+
+def infer_intent(sender, title, text):
+    """(Intent, Quelle) - Absender-Muster gehen vor Inhalts-Keywords."""
+    intent = _intent_from_haystacks([sender], SENDER_HINTS)
+    if intent:
+        return intent, "sender"
+    intent = _intent_from_haystacks([title, text], CONTENT_HINTS)
+    if intent:
+        return intent, "content"
+    return "", ""
+
+
+def resolve_intent_category(intent, names):
+    """Intent -> passender Kategoriename (kleingeschrieben) oder ''."""
+    for name in names or []:
+        name = str(name).lower()
+        for word in INTENT_WORDS.get(intent, []):
+            if word in name:
+                return name
+    return ""
+
+
+def enrich_rule_with_hints(cfg, backends, rule, todo, sender, title, text):
+    """Regel um heuristisch erkannte Kategorien ergaenzen - nur fuer
+    Ziele ohne explizite Kategorie. Gibt die (ggf. kopierte) Regel
+    zurueck; alles Bestehende bleibt unberuehrt."""
+    if not getattr(cfg, "category_hints", True):
+        return rule
+    explicit = {
+        "ebk": (rule or {}).get("category", ""),
+        "sparky": (rule or {}).get("sparky_category", ""),
+        "firefly": (rule or {}).get("firefly_category", ""),
+    }
+    missing = [t for t in (todo or []) if not explicit.get(t)]
+    if not missing:
+        return rule
+    intent, source = infer_intent(sender, title, text)
+    if not intent:
+        return rule
+    pools = {}
+    if "ebk" in missing and backends.get("ebk"):
+        pools["ebk"] = backends["ebk"].categories().keys()
+    if "sparky" in missing and backends.get("sparky"):
+        pools["sparky"] = backends["sparky"].subcategories()
+    if "firefly" in missing and backends.get("firefly"):
+        pools["firefly"] = backends["firefly"].categories()
+    keys = {"ebk": "category", "sparky": "sparky_category",
+            "firefly": "firefly_category"}
+    for tgt, names in pools.items():
+        name = resolve_intent_category(intent, names)
+        if name:
+            rule = dict(rule or {})
+            rule[keys[tgt]] = name
+            LOG.info("Kategorie heuristisch erkannt (%s, Intent '%s') "
+                      "fuer Ziel %s: '%s'", source, intent, tgt, name)
+    return rule
 
 
 def pack_txids(txids) -> str:
@@ -1280,6 +1499,229 @@ def http_json(method: str, url: str, headers=None, payload=None, timeout: int = 
     if isinstance(parsed, dict) and parsed.get("success") is False:
         raise RuntimeError("API-Fehlerantwort: %s" % parsed.get("errorMessage", parsed))
     return parsed
+
+
+# ---------------------------------------------------------------------------
+# Buchungsbelege: PDF -> PNG und Mail -> PDF (pure Standardbibliothek)
+# ---------------------------------------------------------------------------
+
+_PDFTOPPM_MISSING_LOGGED = False
+
+
+def pdf_to_png_pages(pdf_bytes: bytes, max_pages: int = 3,
+                     dpi: int = 110):
+    """Konvertiert die ersten Seiten eines PDF in JPEG-Bytes [(name, bytes)].
+
+    ezBookkeeping akzeptiert fuer Buchungsbelege nur Bilder - PDFs werden
+    darum im Container per poppler-utils (pdftoppm) gerendert. JPEG statt
+    PNG: gescannte Seiten werden damit 5-10x kleiner - grosse Request-
+    Bodies lassen manche Reverse Proxys (nginx: client_max_body_size,
+    Standard 1 MB) die Verbindung mitten im Upload abbrechen, was sich
+    clientseitig als SSL-EOF-Fehler tarnt. Fehlt das Werkzeug oder
+    schlaegt die Konvertierung fehl, wird [] geliefert: die Buchung
+    laeuft dann ohne Beleg weiter (Best effort, nie blockierend)."""
+    global _PDFTOPPM_MISSING_LOGGED
+    if not pdf_bytes:
+        return []
+    if shutil.which("pdftoppm") is None:
+        if not _PDFTOPPM_MISSING_LOGGED:
+            _PDFTOPPM_MISSING_LOGGED = True
+            LOG.warning("Buchungsbelege: 'pdftoppm' (poppler-utils) fehlt im "
+                        "Container - an ezBookkeeping werden keine Belege "
+                        "angehaengt. Installation: apt-get install "
+                        "poppler-utils")
+        return []
+    out = []
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            in_path = os.path.join(tmp, "beleg.pdf")
+            with open(in_path, "wb") as fh:
+                fh.write(pdf_bytes)
+            # -jpegopt gibt es erst in neueren poppler-Versionen: ohne
+            # die Option noch einmal versuchen (dann Standardqualitaet).
+            last_exc = None
+            for extra in (["-jpegopt", "quality=85"], []):
+                try:
+                    subprocess.run(
+                        ["pdftoppm", "-jpeg", "-r", str(dpi),
+                         "-l", str(max_pages)] + extra +
+                        [in_path, os.path.join(tmp, "seite")],
+                        check=True, capture_output=True, timeout=120)
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+            if last_exc is not None:
+                raise last_exc
+            for i in range(1, max_pages + 1):
+                p = os.path.join(tmp, "seite-%d.jpg" % i)
+                if not os.path.exists(p):
+                    break
+                with open(p, "rb") as fh:
+                    out.append(("seite-%d.jpg" % i, fh.read()))
+    except Exception as exc:
+        LOG.warning("Buchungsbelege: PDF konnte nicht zu JPEG konvertiert "
+                    "werden (%s) - die Buchung erhaelt keinen Beleg.", exc)
+        return []
+    return out
+
+
+def pdf_text_extract(pdf_bytes: bytes) -> str:
+    """Extrahiert den Text eines PDF (poppler-utils: pdftotext). Fuer
+    textbasierte PDFs (keine Scans) - die Grundlage der Direktverarbeitung
+    im Mail-Import, wenn Paperless-ngx deaktiviert ist. Fehlt das Werkzeug
+    oder schlaegt es fehl (z.B. gescanntes PDF): ''."""
+    if not pdf_bytes or shutil.which("pdftotext") is None:
+        return ""
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            in_path = os.path.join(tmp, "beleg.pdf")
+            with open(in_path, "wb") as fh:
+                fh.write(pdf_bytes)
+            r = subprocess.run(["pdftotext", "-layout", in_path, "-"],
+                               check=True, capture_output=True, timeout=60)
+            return r.stdout.decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
+def _pdf_text_bytes(text: str) -> bytes:
+    """Text als PDF-Literalstring: cp1252 (WinAnsiEncoding deckt Umlaute
+    ab), Sonderzeichen als Oktal-Escape, Klammern/Backslash maskiert."""
+    out = bytearray()
+    for ch in text.encode("cp1252", "replace"):
+        if ch in (0x28, 0x29, 0x5C):          # ( ) und Backslash
+            out += b"\\" + bytes([ch])
+        elif ch < 0x20 or ch > 0x7E:          # Steuer- und High-Bytes
+            out += ("\\%03o" % ch).encode("ascii")
+        else:
+            out.append(ch)
+    return bytes(out)
+
+
+def mail_to_pdf_bytes(subject: str, from_addr: str, date_s: str,
+                      body_text: str) -> bytes:
+    """Rendert eine Mail als einfaches mehrseitiges PDF (A4, Helvetica,
+    Kopf mit Betreff/Absender/Datum, darunter der Mailtext) - die
+    'Screenshot'-Grundlage fuer den Mail-Buchungsbeleg. Nur Standard-
+    bibliothek: das PDF ist unkomprimiert und wird anschliessend per
+    pdftoppm zu PNG konvertiert."""
+    import textwrap
+    subj = (subject or "(ohne Betreff)")[:95]
+    head_lines = [
+        ("F2", 12, "Betreff:  " + subj),
+        ("F1", 9, "Absender: " + (from_addr or "unbekannt")),
+        ("F1", 9, "Datum:    " + (date_s or "")),
+    ]
+    # Zeilenumbruch fuer den Mailtext (Helvetica 10pt, ~95 Zeichen je Zeile)
+    body_lines = []
+    for raw in (body_text or "").splitlines():
+        body_lines.extend(textwrap.wrap(raw, width=95,
+                                        break_long_words=True) or [""])
+    page_w, page_h, margin = 595.0, 842.0, 50.0
+    leading, per_page = 14.0, 48
+    pages = [body_lines[i:i + per_page]
+             for i in range(0, len(body_lines), per_page)] or [[""]]
+    objects = {}     # Objektnummer -> Bytes
+    kids = []
+    # 1: Catalog, 2: Pages, 3: Helvetica, 4: Helvetica-Bold
+    page_no = 5
+    content_ids = []
+    for idx, lines in enumerate(pages):
+        parts = ["q"]
+        y = page_h - margin - 12
+        for font, size, line in head_lines:
+            parts.append("BT /%s %s Tf 1 0 0 1 %.1f %.1f Tm (%s) Tj ET"
+                         % (font, size, margin, y, _pdf_text_bytes(line)
+                            .decode("latin-1")))
+            y -= size + 5
+        y -= 4
+        parts.append("%.1f %.1f %.1f 0.8 re S" % (margin, y, page_w - 2 * margin))
+        y -= 22
+        parts.append("BT /F1 10 Tf %.1f TL 1 0 0 1 %.1f %.1f Tm"
+                     % (leading, margin, y))
+        for line in lines:
+            parts.append("(%s) Tj T*" % _pdf_text_bytes(line)
+                         .decode("latin-1"))
+        parts.append("ET Q")
+        stream = "\n".join(parts).encode("latin-1")
+        objects[page_no] = (b"<< /Type /Page /Parent 2 0 R /MediaBox "
+                            b"[0 0 595 842] /Resources << /Font << /F1 3 0 R "
+                            b"/F2 4 0 R >> >> /Contents %d 0 R >>"
+                            % (page_no + 1))
+        objects[page_no + 1] = (b"<< /Length %d >>\nstream\n" % len(stream)
+                                + stream + b"\nendstream")
+        kids.append("%d 0 R" % page_no)
+        content_ids.append(page_no)
+        page_no += 2
+    objects[1] = b"<< /Type /Catalog /Pages 2 0 R >>"
+    objects[2] = ("<< /Type /Pages /Kids [%s] /Count %d >>"
+                  % (" ".join(kids), len(pages))).encode("ascii")
+    objects[3] = (b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica "
+                  b"/Encoding /WinAnsiEncoding >>")
+    objects[4] = (b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold "
+                  b"/Encoding /WinAnsiEncoding >>")
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = {}
+    for num in sorted(objects):
+        offsets[num] = len(out)
+        out += ("%d 0 obj\n" % num).encode("ascii") + objects[num] + b"\nendobj\n"
+    xref_pos = len(out)
+    max_obj = max(objects)
+    out += ("xref\n0 %d\n" % (max_obj + 1)).encode("ascii")
+    out += b"0000000000 65535 f \n"
+    for num in range(1, max_obj + 1):
+        if num in offsets:
+            out += ("%010d 00000 n \n" % offsets[num]).encode("ascii")
+        else:
+            out += b"0000000000 65535 f \n"
+    out += ("trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n"
+            % (max_obj + 1, xref_pos)).encode("ascii")
+    return bytes(out)
+
+
+def ebk_attach_pictures(cfg: "Config", backends: dict, pages: list) -> list:
+    """Laedt die Bild-Seiten als ezBookkeeping-Bilder hoch und liefert die
+    pictureIds - Best effort: bei einem Fehler wird ohne (vollstaendigen)
+    Beleg weitergebucht, die Buchung selbst bleibt unberuehrt."""
+    if not (cfg.ebk_attachments and pages and "ebk" in backends):
+        return []
+    ids = []
+    for name, img in pages:
+        size_kb = max(1, len(img) // 1024)
+        try:
+            pid = backends["ebk"].upload_picture(img, name)
+            if pid:
+                ids.append(pid)
+            else:
+                LOG.warning("Buchungsbelege: ezBookkeeping lieferte zu "
+                            "'%s' keine Bild-ID - Bild wird uebersprungen "
+                            "(alte ezBookkeeping-Version?).", name)
+        except HTTPError as exc:
+            # 413: Request-Body zu gross (Reverse Proxy /
+            # client_max_body_size); 404: Transaktionsbilder in der
+            # ezbookkeeping.ini nicht aktiviert ([features]
+            # enable_transaction_picture = true) oder zu alte Version.
+            LOG.warning("Buchungsbelege: Bild '%s' (%d KB) wurde von "
+                        "ezBookkeeping abgewiesen (HTTP %s) - die Buchung "
+                        "erfolgt ohne (vollstaendigen) Beleg. %s",
+                        name, size_kb, exc.code,
+                        "Bei 413: Body-Limit des Reverse Proxys pruefen "
+                        "(nginx: client_max_body_size)."
+                        if exc.code == 413 else
+                        "Bei 404: in der ezbookkeeping.ini [features] "
+                        "'enable_transaction_picture = true' setzen (und "
+                        "ezBookkeeping neu starten) - alte Versionen "
+                        "unterstuetzen keine Transaktionsbilder.")
+        except Exception as exc:
+            LOG.warning("Buchungsbelege: Bild '%s' (%d KB) konnte nicht zu "
+                        "ezBookkeeping hochgeladen werden (%s: %s) - die "
+                        "Buchung erfolgt ohne (vollstaendigen) Beleg. "
+                        "Abgebrochene Verbindungen mitten im Upload "
+                        "deuten auf ein Body-Limit des Reverse Proxys "
+                        "(nginx: client_max_body_size).",
+                        name, size_kb, type(exc).__name__, exc)
+    return ids
 
 
 # ---------------------------------------------------------------------------
@@ -1331,33 +1773,71 @@ class EzBookkeeping:
 
     def tags(self) -> dict:
         if self._tags is None:
-            result = self._get("transaction/tags/list.json").get("result") or []
-            self._tags = {
-                str(t.get("name", "")).strip().lower(): str(t.get("id"))
-                for t in result or []
-                if t.get("name")
-            }
+            data = self._get("transaction/tags/list.json")
+            result = data.get("result") if isinstance(data, dict) else None
+            flat = {}
+
+            def walk(items):
+                for item in items or []:
+                    if not isinstance(item, dict):
+                        continue
+                    name = str(item.get("name", "")).strip()
+                    if name and item.get("id") is not None:
+                        # Erster Eintrag gewinnt - echte Tags vor
+                        # gleichnamigen Gruppen-Objekten.
+                        flat.setdefault(name.lower(), str(item.get("id")))
+                    # Verschachtelung: Tag-Gruppen enthalten ihre Tags
+                    for key in ("tags", "subTags", "children"):
+                        walk(item.get(key))
+
+            if isinstance(result, list):
+                walk(result)
+            elif isinstance(result, dict):
+                walk([result])
+                for value in result.values():
+                    walk(value if isinstance(value, list) else [value])
+            self._tags = flat
         return self._tags
 
     def ensure_tag(self, name: str) -> str:
-        """Liefert die Tag-ID; legt das Tag an, falls es nicht existiert."""
+        """Liefert die Tag-ID; legt das Tag an, falls es nicht existiert.
+        Nach dem Anlegen wird die ID ueber die Tag-LISTE verifiziert:
+        Die Anlege-Antwort mancher ezBookkeeping-Versionen liefert einen
+        Wert, den das Backend bei transactions/add.json nicht auf ein
+        Tag aufloesen kann - die Web-Oberflaeche zeigt dann '# <ID>'
+        statt des Namens. Die Liste ist dieselbe Quelle, aus der die UI
+        die Tags liest; ihr ID ist verbindlich."""
         tag_id = self.tags().get(name.lower())
         if tag_id:
             return tag_id
         result = self._post("transaction/tags/add.json", {"name": name})
-        tag_id = None
+        resp_id = None
         if isinstance(result, dict):
             inner = result.get("result")
             if isinstance(inner, dict):
-                tag_id = inner.get("id")
-        if not tag_id:
-            raise RuntimeError("Tag '%s' konnte nicht erzeugt werden: %s" % (name, result))
+                resp_id = inner.get("id")
         self._tags = None  # Cache neu laden
-        LOG.info("Tag '%s' in ezBookkeeping angelegt (ID %s).", name, tag_id)
-        return str(tag_id)
+        list_id = self.tags().get(name.lower())
+        if list_id:
+            LOG.info("Tag '%s' in ezBookkeeping angelegt (ID %s).", name,
+                     list_id)
+            if resp_id is not None and str(resp_id) != str(list_id):
+                LOG.warning("Tag '%s': ID der Anlege-Antwort (%s) weicht "
+                            "von der Tag-Liste ab (%s) - es gilt der ID "
+                            "aus der Liste.", name, resp_id, list_id)
+            return str(list_id)
+        if resp_id:
+            LOG.info("Tag '%s' in ezBookkeeping angelegt (ID %s, nicht in "
+                     "der Liste verifizierbar).", name, resp_id)
+            LOG.warning("Tag '%s' nach dem Anlegen nicht in der Tag-Liste "
+                        "gefunden - nutze den ID aus der Anlege-Antwort "
+                        "(%s).", name, resp_id)
+            return str(resp_id)
+        raise RuntimeError("Tag '%s' konnte nicht erzeugt werden: %s" % (name, result))
 
     def add_expense(self, amount_cents: int, when: datetime, category_id: str,
-                    account_id: str, tag_ids, comment: str) -> str:
+                    account_id: str, tag_ids, comment: str,
+                    picture_ids=None) -> str:
         payload = {
             "type": 3,  # Expense
             "time": int(when.timestamp()),
@@ -1369,6 +1849,8 @@ class EzBookkeeping:
         }
         if tag_ids:
             payload["tagIds"] = [str(t) for t in tag_ids]
+        if picture_ids:
+            payload["pictureIds"] = [str(p) for p in picture_ids if p]
         result = self._post("transactions/add.json", payload)
         tx_id = None
         if isinstance(result, dict):
@@ -1376,6 +1858,35 @@ class EzBookkeeping:
             if isinstance(inner, dict):
                 tx_id = inner.get("id")
         return str(tx_id) if tx_id else ""
+
+    def upload_picture(self, image_bytes: bytes, filename: str) -> str:
+        """Laedt ein Bild (JPEG) als Buchungsbeleg hoch und liefert die
+        pictureId zurueck (multipart/form-data, Feld 'picture'). Pfad
+        lt. ezBookkeeping-Quelle (cmd/webserver.go): SINGULAR 'transaction'
+        - '/api/v1/transaction/pictures/upload.json'. Die Route existiert
+        nur, wenn in der ezbookkeeping.ini [features]
+        enable_transaction_picture = true gesetzt ist (Standard: aus)."""
+        boundary = "----paperledger" + uuid.uuid4().hex
+        head = ("--%s\r\nContent-Disposition: form-data; name=\"picture\"; "
+                "filename=\"%s\"\r\nContent-Type: image/jpeg\r\n\r\n"
+                % (boundary, filename)).encode("ascii")
+        tail = ("\r\n--%s--\r\n" % boundary).encode("ascii")
+        req = urlreq.Request(
+            self.base + "/transaction/pictures/upload.json",
+            data=head + image_bytes + tail, method="POST")
+        req.add_header("Content-Type",
+                       "multipart/form-data; boundary=%s" % boundary)
+        for key, value in self._auth.items():
+            req.add_header(key, value)
+        with urlreq.urlopen(req, timeout=120) as resp:
+            body = resp.read().decode("utf-8", "replace")
+        parsed = json.loads(body or "{}")
+        inner = parsed.get("result") if isinstance(parsed, dict) else None
+        pid = None
+        if isinstance(inner, dict):
+            pid = (inner.get("pictureId") or inner.get("pictureID")
+                   or inner.get("id"))
+        return str(pid) if pid else ""
 
 
 # ---------------------------------------------------------------------------
@@ -1522,6 +2033,83 @@ class SparkyBudget:
 # Paperless-ngx-Client
 # ---------------------------------------------------------------------------
 
+class FireflyIII:
+    """Minimaler Firefly-III-Client: Ausgaben per REST-API v1 anlegen.
+
+    Auth: Personal Access Token (PAT) als Bearer. Kategorien werden dem
+    Namen nach referenziert ('category_name') - fehlt die Kategorie in
+    Firefly III, wird die Buchung trotzdem angelegt (Firefly legt die
+    Kategorie dann selbst an); der Brueckendienst warnt vorher im Log."""
+
+    def __init__(self, cfg: "Config"):
+        self.cfg = cfg
+        self.base = cfg.firefly_url + "/api/v1"
+        self._categories = None
+        self._auth = {"Authorization": "Bearer %s" % cfg.firefly_token}
+
+    def _get(self, path: str):
+        return http_json("GET", self.base + "/" + path, headers=self._auth)
+
+    def _post(self, path: str, payload: dict):
+        return http_json("POST", self.base + "/" + path,
+                         headers=self._auth, payload=payload)
+
+    def categories(self) -> set:
+        """Kategorienamen (kleingeschrieben), paginiert gelesen."""
+        if self._categories is None:
+            names = set()
+            page = 1
+            while page <= 10:
+                try:
+                    data = self._get(
+                        "categories?page=%d" % page).get("data") or []
+                except Exception:
+                    break
+                if not data:
+                    break
+                for entry in data:
+                    name = str(((entry.get("attributes") or {})
+                                .get("name") or "")).strip()
+                    if name:
+                        names.add(name.lower())
+                page += 1
+            self._categories = names
+        return self._categories
+
+    def add_expense(self, amount_cents: int, when: datetime,
+                    category_name: str, account_id: str,
+                    description: str, payee: str, comment: str,
+                    tags=None) -> str:
+        """Legt eine Ausgabe (withdrawal) an und liefert die Transaktions-
+        ID. Der Absender wird als Gegenkonto (expense account) benannt -
+        Firefly III legt fehlende Gegenkonten selbst an."""
+        tx = {
+            "type": "withdrawal",
+            "date": when.strftime("%Y-%m-%dT%H:%M:%S"),
+            "amount": "%.2f" % (amount_cents / 100.0),
+            "description": description or "Paperledger",
+            "source_id": str(account_id),
+            "destination_name": payee or "Paperledger",
+            "notes": comment,
+            "tags": [t for t in (tags or ["paperledger"]) if t],
+        }
+        if category_name:
+            tx["category_name"] = category_name
+        result = self._post("transactions", {"transactions": [tx]})
+        # Firefly III antwortet auf POST /transactions je nach Version
+        # mit 'data' als Objekt (die angelegte Transaktion) ODER als
+        # Liste - beide Formate akzeptieren.
+        data = result.get("data")
+        if isinstance(data, dict):
+            first = data
+        elif isinstance(data, list) and data and isinstance(data[0], dict):
+            first = data[0]
+        else:
+            first = {}
+        tx_id = first.get("id")
+        return str(tx_id) if tx_id else ""
+
+
 class Paperless:
     def __init__(self, cfg: Config):
         self.cfg = cfg
@@ -1572,6 +2160,15 @@ class Paperless:
         with urlreq.urlopen(req, timeout=60) as resp:
             if resp.status not in (200, 201, 202):
                 raise RuntimeError("Paperless-Upload: HTTP %s" % resp.status)
+
+    def download_document(self, doc_id: int) -> bytes:
+        """Laedt die Original-Datei eines Dokuments (PDF) herunter - die
+        Grundlage fuer den Buchungsbeleg bei ezBookkeeping."""
+        req = urlreq.Request(
+            self.base + "/api/documents/%d/download/" % doc_id, method="GET")
+        req.add_header("Authorization", "Token %s" % self.cfg.paperless_token)
+        with urlreq.urlopen(req, timeout=120) as resp:
+            return resp.read()
 
 
 # ---------------------------------------------------------------------------
@@ -1801,6 +2398,18 @@ class State:
                 " name TEXT PRIMARY KEY,"
                 " value INTEGER)"
             )
+            # Interne Absender-Datenbank: JEDE beim Import gesehene Mail
+            # traegt ihren Absender hier ein - auch ignorierte und
+            # nicht gebuchte. 'Absender erkennen' auf der Einrichtungs-
+            # Seite liest daraus, damit sich Zuordnungen auch ohne
+            # Paperless-ngx und ohne bereits gebuchte Mails anlegen
+            # lassen.
+            self.conn.execute(
+                "CREATE TABLE IF NOT EXISTS mail_senders ("
+                " sender TEXT PRIMARY KEY,"
+                " first_seen TEXT,"
+                " last_seen TEXT)"
+            )
             self.conn.commit()
 
     def already_booked(self, paperless_id: int) -> bool:
@@ -1827,6 +2436,28 @@ class State:
                 "SELECT ebk_transaction_id FROM bookings "
                 "WHERE paperless_id = ?", (paperless_id,)).fetchone()
         return unpack_txids(row[0]) if row else {}
+
+    def remember_sender(self, from_addr: str) -> None:
+        """Traegt den Absender in die interne Absender-Datenbank ein
+        (first_seen bleibt beim ersten Sehen, last_seen wird je Lauf
+        aktualisiert). Idempotent und bewusst still: ein Fehler hier
+        darf den Import-Lauf nie abbrechen."""
+        addr = (from_addr or "").strip()
+        if not addr:
+            return
+        now = datetime.now().isoformat(timespec="seconds")
+        try:
+            with self.lock:
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO mail_senders "
+                    "(sender, first_seen, last_seen) VALUES (?, ?, ?)",
+                    (addr, now, now))
+                self.conn.execute(
+                    "UPDATE mail_senders SET last_seen = ? WHERE sender = ?",
+                    (now, addr))
+                self.conn.commit()
+        except sqlite3.Error:
+            pass
 
     def mail_already_booked(self, message_id: str) -> bool:
         with self.lock:
@@ -1935,6 +2566,16 @@ class State:
                 "SELECT value FROM counters WHERE name = ?", (name,)).fetchone()
         return int(row[0]) if row and row[0] is not None else 0
 
+    def counter_set(self, name: str, value: int) -> None:
+        """Zaehler auf einen festen Wert setzen (z. B. Zeitstempel der
+        zuletzt versendeten Info-Mail)."""
+        with self.lock:
+            self.conn.execute(
+                "INSERT INTO counters VALUES (?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET value = ?",
+                (name, value, value))
+            self.conn.commit()
+
 
 # ---------------------------------------------------------------------------
 # Verarbeitungslogik
@@ -2017,6 +2658,8 @@ def process_document(cfg: Config, state: State, backends: dict,
     targets = booking_targets(cfg, rule)
     booked = state.booked_targets(doc_id)
     todo = [t for t in targets if t not in booked]
+    rule = enrich_rule_with_hints(cfg, backends, rule, todo,
+                                  correspondent, title, content)
     if not todo:
         return {"status": "duplicate", "document_id": doc_id}
 
@@ -2047,6 +2690,22 @@ def process_document(cfg: Config, state: State, backends: dict,
 
     txids = dict(booked)
     booked_now = []
+    # Buchungsbelege (nur ezBookkeeping, nur mit https-EBK-URL): das
+    # Original-PDF des Dokuments wird zu PNG konvertiert und als Bild
+    # an die Buchung angehaengt - Best effort, nie blockierend.
+    picture_ids = []
+    if cfg.ebk_attachments and "ebk" in todo:
+        try:
+            pages = pdf_to_png_pages(paperless.download_document(doc_id))
+            picture_ids = ebk_attach_pictures(cfg, backends, pages)
+            if picture_ids:
+                LOG.info("Buchungsbelege: %d Seite(n) von Dokument %d an "
+                         "die ezBookkeeping-Buchung angehaengt.",
+                         len(picture_ids), doc_id)
+        except Exception as exc:
+            LOG.warning("Buchungsbelege: Dokument %d konnte nicht geladen "
+                        "werden (%s) - die Buchung erhaelt keinen Beleg.",
+                        doc_id, exc)
     try:
         for tgt in todo:
             category_name, account_id = booking_fields(cfg, rule, tgt)
@@ -2060,11 +2719,13 @@ def process_document(cfg: Config, state: State, backends: dict,
                             category_name,
                             ", ".join(sorted(categories)) or "-"))
                 tag_id = backends["ebk"].ensure_tag(cfg.tag_name)
+                src_tag_id = backends["ebk"].ensure_tag("paperless")
                 txids["ebk"] = backends["ebk"].add_expense(
                     amount_cents=amount_cents, when=when,
                     category_id=category_id, account_id=account_id,
-                    tag_ids=[tag_id], comment=comment)
-            else:
+                    tag_ids=[tag_id, src_tag_id], comment=comment,
+                    picture_ids=picture_ids)
+            elif tgt == "sparky":
                 if category_name and category_name.lower() not in \
                         backends["sparky"].subcategories():
                     LOG.warning("Kategorie '%s' existiert (noch) nicht in "
@@ -2077,6 +2738,20 @@ def process_document(cfg: Config, state: State, backends: dict,
                     subcategory=category_name or "",
                     account_id=account_id,
                     account_name=cfg.sparky_account_name)
+            elif tgt == "firefly":
+                if category_name and category_name.lower() not in \
+                        backends["firefly"].categories():
+                    LOG.warning("Kategorie '%s' existiert (noch) nicht in "
+                                "Firefly III - die Buchung wird trotzdem "
+                                "angelegt.", category_name)
+                txids["firefly"] = backends["firefly"].add_expense(
+                    amount_cents=amount_cents, when=when,
+                    category_name=category_name,
+                    account_id=account_id,
+                    description=title or "Paperless #%d" % doc_id,
+                    payee=correspondent or "unbekannter Absender",
+                    comment=comment,
+                    tags=[cfg.tag_name, "paperless"])
             booked_now.append(tgt)
     except Exception:
         # Teilerfolg sichern: bereits gebuchte Ziele bleiben gebucht -
@@ -2161,6 +2836,63 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send(404, {"error": "not found"})
 
     def do_POST(self):  # noqa: N802
+        if self.path == "/internal/mailforce":
+            # Test-Button der Einrichtungsseite (Nightly): verarbeitet alle
+            # Mails im Postfach erneut - OHNE Dubletten-Sperre, mit echter
+            # Buchung. Geschuetzt wie der Webhook (X-Webhook-Token), nur
+            # aus dem Container selbst erreichbar gedacht.
+            expected = self.cfg.webhook_token.encode("utf-8")
+            received = (self.headers.get("X-Webhook-Token") or "").encode("utf-8")
+            if not expected or not hmac.compare_digest(expected, received):
+                LOG.warning("Mailforce-Aufruf mit ungueltigem Token abgewiesen (%s).",
+                            self.client_address[0])
+                self._send(401, {"error": "unauthorized"})
+                return
+            LOG.info("Mailforce: verarbeite ALLE Mails erneut (Test, ohne "
+                     "Dubletten-Sperre).")
+            try:
+                result = mail_run_once(self.cfg, self.state, self.backends,
+                                      mark_seen=True, dry=False,
+                                      readonly=False, force=True)
+                self._send(200, result)
+            except Exception as exc:  # noqa: BLE001 - durchreichen genuegt
+                LOG.exception("Mailforce-Lauf fehlgeschlagen: %s", exc)
+                notify_error(self.state, "mailforce", str(exc))
+                self._send(500, {"error": str(exc)})
+            return
+        if self.path == "/import/doc":
+            # Direkt-Import (WIP): nimmt eine hochgeladene PDF/Foto-
+            # Rechnung entgegen (roher Body, X-Webhook-Token wie beim
+            # Webhook). Skelett: Datei wird angenommen, Hash gegen
+            # Dubletten geprueft und protokolliert - die Verarbeitung
+            # durch die Buchungs-Pipeline wird mit dem Entsperrnen des
+            # Features ergaenzt.
+            expected = self.cfg.webhook_token.encode("utf-8")
+            received = (self.headers.get("X-Webhook-Token") or "").encode("utf-8")
+            if not expected or not hmac.compare_digest(expected, received):
+                LOG.warning("Direkt-Import mit ungueltigem Token abgewiesen (%s).",
+                            self.client_address[0])
+                self._send(401, {"error": "unauthorized"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+                if not (0 < length <= 10 * 1024 * 1024):
+                    self._send(400, {"error": "invalid size (max 10 MB)"})
+                    return
+                body = self.rfile.read(length)
+                digest = hashlib.sha256(body).hexdigest()
+                filename = urlparse.unquote(
+                    self.headers.get("X-Filename") or "upload.pdf")
+                LOG.info("Direkt-Import (WIP): '%s' (%d Bytes, SHA256 %s...) "
+                         "entgegengenommen - Verarbeitung folgt mit dem "
+                         "Entsperren des Features.", filename, length,
+                         digest[:12])
+                self._send(200, {"status": "received_wip",
+                                 "sha256": digest, "filename": filename})
+            except Exception as exc:  # noqa: BLE001
+                LOG.exception("Direkt-Import fehlgeschlagen: %s", exc)
+                self._send(500, {"error": str(exc)})
+            return
         if self.path != "/webhook/paperless":
             self._send(404, {"error": "not found"})
             return
@@ -2332,6 +3064,21 @@ def _html_to_text(h: str) -> str:
     return "\n".join(ln.strip() for ln in h.splitlines() if ln.strip())
 
 
+def decode_mime_header(raw: str) -> str:
+    """Dekodiert MIME encoded-words (=?UTF-8?B?...?= oder Q) in
+    Kopfzeilen wie dem Betreff. Ohne Dekodierung schlagen die
+    Betreff-Keywords fehl, sobald ein Mailer base64 nutzt (der
+    Betreff ist dann fuer die Regelpruefung unlesbar), und Log/UI
+    zeigen die rohen Kodierbloecke."""
+    if "=?" not in (raw or ""):
+        return raw or ""
+    try:
+        from email.header import decode_header, make_header
+        return str(make_header(decode_header(raw)))
+    except Exception:  # noqa: BLE001 - im Zweifel den Rohstring behalten
+        return raw
+
+
 def mail_body_text(msg) -> str:
     """Textkoerper einer Mail: text/plain-Teile; wenn es die nicht
     gibt, HTML-Teile zu Text konvertiert. Die Zeilenstruktur bleibt
@@ -2386,7 +3133,14 @@ def _mail_send_ini(ini: dict, to_addr: str, subject: str, body: str) -> None:
     except ValueError:
         port = 587
     mode = (ini.get("smtp_tls") or "starttls").strip()
-    from_addr = (ini.get("mail_from") or ini.get("smtp_user") or "").strip()
+    # Gleiche Fallback-Logik wie mail_config() der Einrichtungsseite:
+    # leere smtp_*-Felder fallen auf das gemeinsame Postfach-Login
+    # (mail_user/mail_pass) zurueck - ohne das wuerde der SMTP-Login
+    # still ausbleiben und der Server mit '530 Authentication required'
+    # ablehnen.
+    smtp_user = (ini.get("smtp_user") or ini.get("mail_user") or "").strip()
+    smtp_pass = (ini.get("smtp_pass") or ini.get("mail_pass") or "").strip()
+    from_addr = (ini.get("mail_from") or smtp_user or "").strip()
     if not from_addr:
         raise RuntimeError("mail account not configured (sender address)")
     domain = from_addr.split("@")[-1] if "@" in from_addr else "paperledger.local"
@@ -2405,9 +3159,8 @@ def _mail_send_ini(ini: dict, to_addr: str, subject: str, body: str) -> None:
         if mode == "starttls":
             server.starttls()
             server.ehlo()
-        if (ini.get("smtp_user") or "").strip():
-            server.login(ini["smtp_user"].strip(),
-                        (ini.get("smtp_pass") or "").strip())
+        if smtp_user:
+            server.login(smtp_user, smtp_pass)
         server.sendmail(from_addr, [to_addr], msg.encode("utf-8"))
     finally:
         try:
@@ -2445,6 +3198,228 @@ def notify_error(state, context: str, exc_text: str) -> None:
         LOG.warning("Fehler-Mail konnte nicht gesendet werden: %s", exc)
 
 
+# ---------------------------------------------------------------------------
+# Info-Mail (Protokoll): gebuchte Rechnungen, Statistik, Updates, Log
+# ---------------------------------------------------------------------------
+
+def _digest_flag(name: str, default: str = "false") -> bool:
+    return (os.environ.get(name) or default).strip().lower() \
+        in ("1", "true", "yes", "on")
+
+
+def _digest_since(state: State) -> datetime:
+    """Zeitpunkt der letzten versendeten Info-Mail; ohne je gesendete
+    Mail greift der letzte Tag (die erste Mail ist nie leer)."""
+    ts = state.counter_get("digest_last_sent")
+    if ts > 0:
+        try:
+            return datetime.fromtimestamp(ts)
+        except (ValueError, OSError):
+            pass
+    return datetime.now() - timedelta(days=1)
+
+
+def _digest_version() -> str:
+    try:
+        with open(os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), "VERSION"),
+                "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return "?"
+
+
+def _digest_journal(since: datetime, units, pattern=None, limit=15):
+    """Journal-Zeilen seit einem Zeitpunkt (leer, wenn journalctl fehlt
+    oder fehlschlaegt - die Info-Mail bleibt trotzdem versendbar)."""
+    try:
+        cmd = ["journalctl", "--no-pager",
+               "--since", since.strftime("%Y-%m-%d %H:%M:%S")]
+        for u in units:
+            cmd += ["-u", u]
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        lines = [ln.rstrip() for ln in (out.stdout or "").splitlines()
+                 if ln.strip()]
+        if pattern:
+            lines = [ln for ln in lines if re.search(pattern, ln)]
+        return lines[-limit:]
+    except Exception:
+        return []
+
+
+def build_digest(state: State, since: datetime, test: bool = False,
+                 flags: dict = None):
+    """Betreff und Text der Info-Mail aus den aktivierten Bausteinen.
+    `flags` (Baustein -> bool) ueberschreibt die Umgebung - der Test-
+    Button der Mail-Seite gibt den aktuellen Stand der Checkboxen
+    mit, die der Setup-Server-Prozess sonst erst nach einem Neustart
+    der Dienste in seiner Umgebung haette."""
+    ov = flags or {}
+
+    def flag(name: str) -> bool:
+        v = ov.get(name)
+        if isinstance(v, bool):
+            return v
+        return _digest_flag(name)
+
+    since_s = since.strftime("%Y-%m-%d %H:%M")
+    parts = []
+    # --- Protokoll gebuchter Rechnungen (seit der letzten Mail) ---
+    if flag("DIGEST_BOOKINGS"):
+        lines = []
+        try:
+            cutoff = since.isoformat(timespec="seconds")
+            rows = []
+            with state.lock:
+                for booked_at, title, sender, cents, category in \
+                        state.conn.execute(
+                            "SELECT booked_at, subject, from_addr, "
+                            "amount_cents, category FROM mail_bookings "
+                            "WHERE booked_at >= ? ORDER BY booked_at",
+                            (cutoff,)).fetchall():
+                    rows.append((booked_at, title, sender, cents, category))
+                for booked_at, title, cents, category in \
+                        state.conn.execute(
+                            "SELECT booked_at, title, amount_cents, "
+                            "category FROM bookings "
+                            "WHERE booked_at >= ? ORDER BY booked_at",
+                            (cutoff,)).fetchall():
+                    rows.append((booked_at, title, "", cents, category))
+            rows.sort(key=lambda r: r[0] or "")
+            for booked_at, title, sender, cents, category in rows:
+                amount = "%.2f" % ((cents or 0) / 100.0)
+                info = title or "(ohne Betreff)"
+                if sender:
+                    info += " <%s>" % sender
+                lines.append("  %s  %s EUR  %s  |  %s" % (
+                    (booked_at or "")[:16], amount, category or "-", info))
+        except Exception as exc:
+            lines.append("  (Fehler beim Auslesen: %s)" % exc)
+        parts.append("== Gebuchte Rechnungen seit %s ==" % since_s)
+        parts.extend(lines if lines else ["  (keine)"])
+        parts.append("")
+    # --- Statistiken ---
+    if flag("DIGEST_STATS"):
+        try:
+            st = state.stats()
+            total = "%.2f" % ((st.get("total_cents") or 0) / 100.0)
+            stats_lines = [
+                "  Buchungen aus Paperless-ngx: %d" % st.get("bookings", 0),
+                "  Buchungen aus dem Mail-Import: %d" % st.get("mail_bookings", 0),
+                "  Summe insgesamt: %s EUR" % total,
+                "  Letzte Buchung: %s" % (st.get("last") or "-"),
+                "  Fehler (Zaehler): %d" % state.counter_get("errors"),
+            ]
+        except Exception as exc:
+            stats_lines = ["  (Fehler beim Auslesen: %s)" % exc]
+        parts.append("== Statistiken ==")
+        parts.extend(stats_lines)
+        parts.append("")
+    # --- Updates: durchgefehrt / ausstehend ---
+    if flag("DIGEST_UPDATES"):
+        up_lines = ["  Installierte Version: %s (Kanal: %s)" % (
+            _digest_version(),
+            (os.environ.get("UPDATE_CHANNEL") or "main").strip())]
+        try:
+            with open(os.path.join(
+                    os.path.dirname(os.path.abspath(__file__)),
+                    "update-notice"), "r", encoding="utf-8") as fh:
+                notice = dict(
+                    ln.split("=", 1) for ln in fh.read().splitlines()
+                    if "=" in ln)
+            if notice.get("from") and notice.get("to"):
+                up_lines.append("  Letztes Update: %s -> %s (%s)" % (
+                    notice.get("from"), notice.get("to"),
+                    notice.get("date", "?")))
+        except Exception:
+            pass
+        jl = _digest_journal(
+            since, ["paperledger-update", "paperledger-autoupdate"],
+            pattern=r"Update complete|rolled? ?back|New version|"
+                    r"health check failed|Kein Update|no update")
+        if jl:
+            up_lines.append("  Update-Journal seit %s:" % since_s)
+            up_lines += ["  " + ln for ln in jl]
+        parts.append("== Updates ==")
+        parts.extend(up_lines)
+        parts.append("")
+    # --- Wichtige Log-Eintraege (Warnungen und Fehler) ---
+    if flag("DIGEST_LOG"):
+        jl = _digest_journal(since, ["paperledger"], pattern=None, limit=20)
+        jl = [ln for ln in jl
+              if re.search(r"WARNING|ERROR|Failed|Traceback", ln)]
+        parts.append("== Wichtige Log-Eintraege seit %s ==" % since_s)
+        parts.extend(["  " + ln for ln in jl] if jl else ["  (keine)"])
+        parts.append("")
+    if not parts:
+        parts = ["(Kein Baustein aktiviert - in den Mail-Einstellungen "
+                 "laesst sich waehlen, was die Info-Mail enthalten soll.)", ""]
+    body = ("Paperledger Info-Mail\n"
+            "Zeitraum: seit %s\n"
+            "Version: %s\n\n%s" % (since_s, _digest_version(),
+                                   "\n".join(parts)))
+    subject = "Paperledger Info-Mail %s%s" % (
+        datetime.now().strftime("%Y-%m-%d"), " (Test)" if test else "")
+    return subject, body
+
+
+def send_digest(state: State, test: bool = False, flags: dict = None) -> dict:
+    """Info-Mail zusammenstellen und an notify_to senden. `test` versendet
+    sofort, ohne den Zeitstempel (und damit den Zeitraum) zu veraendern.
+    `flags` siehe build_digest (Baustein-Override, z.B. Test-Button)."""
+    ini = _ini_mail_section()
+    to = (ini.get("notify_to") or "").strip()
+    if not to:
+        return {"error": "kein Empfaenger: 'Fehler-Mail an' (notify_to) "
+                         "in den Mail-Einstellungen ist leer"}
+    subject, body = build_digest(state, _digest_since(state), test,
+                                 flags=flags)
+    _mail_send_ini(ini, to, subject, body)
+    if not test:
+        state.counter_set("digest_last_sent", int(time.time()))
+    return {"ok": True, "to": to, "subject": subject}
+
+
+def digest_due(state: State, freq: str) -> bool:
+    """Faelligkeit: taeglich = neues Kalendertag, woechentlich = 7 Tage,
+    monatlich = neuer Kalendermonat seit der letzten Mail."""
+    last = state.counter_get("digest_last_sent")
+    now = datetime.now()
+    if last <= 0:
+        return True
+    last_dt = datetime.fromtimestamp(last)
+    if freq == "daily":
+        return last_dt.date() < now.date()
+    if freq == "weekly":
+        return (now - last_dt).days >= 7
+    if freq == "monthly":
+        return (last_dt.year, last_dt.month) != (now.year, now.month)
+    return False
+
+
+def digest_loop(cfg, state) -> None:
+    """Hintergrund-Thread der Info-Mail: prueft alle 10 Minuten, ob laut
+    DIGEST_FREQ eine neue faellig ist. Wie der Mail-Loop darf ein Fehler
+    hier den Thread nie still_toeten."""
+    while True:
+        try:
+            time.sleep(600)
+            freq = (os.environ.get("DIGEST_FREQ") or "never").strip().lower()
+            if freq not in ("daily", "weekly", "monthly"):
+                continue
+            if not digest_due(state, freq):
+                continue
+            r = send_digest(state)
+            if r.get("ok"):
+                LOG.info("Info-Mail versendet an %s (Haeufigkeit: %s).",
+                         r.get("to"), freq)
+            else:
+                LOG.warning("Info-Mail nicht versendet: %s",
+                            r.get("error"))
+        except Exception as exc:
+            LOG.warning("Info-Mail fehlgeschlagen: %s", exc)
+
+
 def mail_pdf_attachment(msg):
     """Ersten PDF-Anhang als (Dateiname, Bytes) liefern oder None."""
     for part in (msg.walk() if msg.is_multipart() else (msg,)):
@@ -2457,29 +3432,42 @@ def mail_pdf_attachment(msg):
 
 
 def process_mail(cfg: Config, state: State, backends, msg,
-                dry=None, mode="auto") -> dict:
+                dry=None, mode="auto", force: bool = False) -> dict:
     """Analysiert EINE Mail und bucht sie gemaess den Regeln. `dry`
     erzwingt den Probelauf unabhaengig von DRY_RUN; Modus 'auto':
-    PDF-Anhang -> Paperless-Upload, sonst Mailtext-Direktbuchung."""
+    PDF-Anhang -> Paperless-Upload (bei aktiviertem Paperless-ngx) bzw.
+    Direktverarbeitung des PDF-Textes (bei deaktiviertem Paperless-ngx),
+    sonst Mailtext-Direktbuchung. `force` ueberspringt die Dubletten-
+    Sperre (Message-ID) - NUR fuer den manuellen Test-Button der
+    Einrichtungsseite (Nightly): die gleiche Mail wird dann bewusst
+    erneut gebucht."""
     if dry is None:
         dry = cfg.dry_run
     from_addr = email_utils.parseaddr(str(msg.get("From") or ""))[1]
-    subject = re.sub(r"[\r\n]+", " ", str(msg.get("Subject") or "")).strip()
+    subject = re.sub(r"[\r\n]+", " ",
+                     decode_mime_header(str(msg.get("Subject") or ""))).strip()
     message_id = mail_message_id(msg)
     # Wohin wird gebucht? Absender-Regel vor dem globalen Ziel.
     haystack = "%s %s" % (from_addr, subject)
     rule = cfg.match_rule(haystack)
     targets = booking_targets(cfg, rule)
-    booked = {} if dry else state.mail_booked_targets(message_id)
+    booked = {} if (dry or force) else state.mail_booked_targets(message_id)
     todo = [t for t in targets if t not in booked]
     if not dry and not todo:
         return {"status": "duplicate", "subject": subject, "from": from_addr}
-    # Phase 2: PDF-Anhang -> Paperless (OCR + Workflow uebernehmen die
-    # Buchung). Pro Message-ID genau EIN Weg; Modus 'pdf' verlangt
-    # einen Anhang und ueberspringt Mails ohne PDF.
+    # Phase 2: PDF-Anhang. Pro Message-ID genau EIN Weg; Modus 'pdf'
+    # verlangt einen Anhang und ueberspringt Mails ohne PDF.
+    #   - Paperless-ngx AKTIV: PDF -> Paperless-Upload (OCR + Workflow
+    #     uebernehmen die Buchung).
+    #   - Paperless-ngx DEAKTIVIERT (PAPERLESS_ENABLED=false): Der Upload-
+    #     Weg faellt weg - die Bruecke verarbeitet das PDF selbst
+    #     (pdftotext) und bucht direkt; der Anhang wird als Beleg
+    #     mitgeschickt. Ohne Text im PDF gilt der Mailtext (Modus 'pdf'
+    #     ueberspringt die Mail dann).
+    text = ""
     if mode in ("auto", "pdf"):
         pdf = mail_pdf_attachment(msg)
-        if pdf:
+        if pdf and getattr(cfg, "paperless_enabled", True):
             filename, pdf_bytes = pdf
             if dry:
                 LOG.info("[DRY-RUN] Wuerde PDF '%s' aus '%s' nach "
@@ -2495,21 +3483,40 @@ def process_mail(cfg: Config, state: State, backends, msg,
                      subject, from_addr, filename)
             return {"status": "uploaded", "subject": subject,
                     "from": from_addr, "filename": filename}
-        if mode == "pdf":
+        if not pdf and mode == "pdf":
             return {"status": "skipped", "subject": subject,
                     "from": from_addr, "reason": "no_pdf"}
-    text = mail_body_text(msg)
+        if pdf and not getattr(cfg, "paperless_enabled", True):
+            pdf_text = pdf_text_extract(pdf[1])
+            if pdf_text.strip():
+                text = pdf_text
+                LOG.info("Mail '%s': Paperless-ngx ist deaktiviert - PDF "
+                         "'%s' wird direkt verarbeitet (pdftotext).",
+                         subject, pdf[0])
+            elif mode == "pdf":
+                return {"status": "skipped", "subject": subject,
+                        "from": from_addr, "reason": "no_pdf_text"}
+            # Modus 'auto' ohne PDF-Text: weiter mit dem Mailtext unten.
+    if not text:
+        text = mail_body_text(msg)
+    rule = enrich_rule_with_hints(cfg, backends, rule, todo,
+                                  from_addr, subject, text)
     amount_cents = extract_amount_cents(text, strict=cfg.strict_amount)
     invoice_date, invoice_time = extract_invoice_datetime(text)
-    fallback_date = None
+    # Fallback Datum UND Uhrzeit aus dem Date-Kopf der Mail: steht im
+    # Rechnungstext keine Uhrzeit, bucht die Bruecke sonst 00:00 Uhr -
+    # stattdessen gilt die Empfangszeit der Mail.
+    fallback_date, fallback_time = None, None
     try:
         dt = email_utils.parsedate_to_datetime(msg.get("Date"))
         if dt is not None:
-            fallback_date = dt.astimezone(ZoneInfo(cfg.ebk_timezone)).date()
+            local = dt.astimezone(ZoneInfo(cfg.ebk_timezone))
+            fallback_date = local.date()
+            fallback_time = local.time()
     except (TypeError, ValueError):
         fallback_date = None
     use_date = invoice_date or fallback_date
-    use_time = invoice_time
+    use_time = invoice_time or fallback_time
     if amount_cents is None or use_date is None:
         return {"status": "skipped", "subject": subject, "from": from_addr,
                 "reason": "no_amount" if amount_cents is None else "no_date"}
@@ -2555,6 +3562,29 @@ def process_mail(cfg: Config, state: State, backends, msg,
                 "targets": todo}
     txids = dict(booked)
     booked_now = []
+    # Buchungsbelege (nur ezBookkeeping, nur mit https-EBK-URL): Mails mit
+    # PDF-Anhang liefern die PDF-Seiten, reine Text-Mails ein Rendering
+    # der Mail (Betreff/Absender/Datum/Text als PDF -> PNG). Best effort.
+    picture_ids = []
+    if cfg.ebk_attachments and "ebk" in todo:
+        try:
+            pdf = mail_pdf_attachment(msg)
+            if pdf:
+                pages = pdf_to_png_pages(pdf[1])
+            else:
+                pages = pdf_to_png_pages(
+                    mail_to_pdf_bytes(subject, from_addr,
+                                      when.strftime("%Y-%m-%d %H:%M"), text),
+                    max_pages=2)
+            picture_ids = ebk_attach_pictures(cfg, backends, pages)
+            if picture_ids:
+                LOG.info("Buchungsbelege: %d Seite(n) der Mail '%s' an die "
+                         "ezBookkeeping-Buchung angehaengt.",
+                         len(picture_ids), subject)
+        except Exception as exc:
+            LOG.warning("Buchungsbelege: Mail '%s' konnte nicht als Beleg "
+                        "aufbereitet werden (%s) - die Buchung erhaelt "
+                        "keinen Beleg.", subject, exc)
     try:
         for tgt in todo:
             category_name, account_id = booking_fields(cfg, rule, tgt)
@@ -2566,11 +3596,13 @@ def process_mail(cfg: Config, state: State, backends, msg,
                         "Kategorie '%s' existiert nicht in ezBookkeeping."
                         % category_name, http_status=500)
                 tag_id = backends["ebk"].ensure_tag(cfg.tag_name)
+                src_tag_id = backends["ebk"].ensure_tag("mail")
                 txids["ebk"] = backends["ebk"].add_expense(
                     amount_cents=amount_cents, when=when,
                     category_id=category_id, account_id=account_id,
-                    tag_ids=[tag_id], comment=comment)
-            else:
+                    tag_ids=[tag_id, src_tag_id], comment=comment,
+                    picture_ids=picture_ids)
+            elif tgt == "sparky":
                 if category_name and category_name.lower() not in \
                         backends["sparky"].subcategories():
                     LOG.warning("Kategorie '%s' existiert (noch) nicht in "
@@ -2583,6 +3615,20 @@ def process_mail(cfg: Config, state: State, backends, msg,
                     subcategory=category_name or "",
                     account_id=account_id,
                     account_name=cfg.sparky_account_name)
+            elif tgt == "firefly":
+                if category_name and category_name.lower() not in \
+                        backends["firefly"].categories():
+                    LOG.warning("Kategorie '%s' existiert (noch) nicht in "
+                                "Firefly III - die Mail wird trotzdem "
+                                "gebucht.", category_name)
+                txids["firefly"] = backends["firefly"].add_expense(
+                    amount_cents=amount_cents, when=when,
+                    category_name=category_name,
+                    account_id=account_id,
+                    description=subject or "(ohne Betreff)",
+                    payee=from_addr or subject or "unbekannter Absender",
+                    comment=comment,
+                    tags=[cfg.tag_name, "mail"])
             booked_now.append(tgt)
     except Exception:
         if booked_now:
@@ -2613,9 +3659,13 @@ def mail_connect(mc: MailImportConfig):
 
 
 def mail_run_once(cfg: Config, state: State, backends, mark_seen: bool = True,
-                  dry: bool = False, readonly: bool = False, limit: int = 0) -> dict:
+                  dry: bool = False, readonly: bool = False, limit: int = 0,
+                  force: bool = False) -> dict:
     """Ein Abruf: Mails im Postfach pruefen, passende buchen.
-    Test-Modus: readonly, nichts buchen (dry), nichts markieren."""
+    Test-Modus: readonly, nichts buchen (dry), nichts markieren.
+    `force`: auch bereits verarbeitete Mails (Seen-Flag und Message-ID-
+    Sperre ignorieren) erneut verarbeiten - Test-Button der Einrichtungs-
+    seite, erzeugt bewusst Doppelte Buchungen."""
     mc = MailImportConfig()
     if not mc.ready:
         return {"error": "mail account not configured (IMAP host/user/password)"}
@@ -2627,7 +3677,7 @@ def mail_run_once(cfg: Config, state: State, backends, mark_seen: bool = True,
         if typ != "OK":
             return {"error": "folder '%s' not selectable" % mc.folder}
         criteria = []
-        if mc.unseen_only and not readonly:
+        if mc.unseen_only and not readonly and not force:
             criteria.append("(UNSEEN)")
         since = date.today() - timedelta(days=mc.since_days)
         criteria.append('(SINCE "%s")' % since.strftime("%d-%b-%Y"))
@@ -2638,19 +3688,33 @@ def mail_run_once(cfg: Config, state: State, backends, mark_seen: bool = True,
         if limit and len(nums) > limit:
             nums = nums[-limit:]
         for num in nums:
-            typ, msg_data = im.fetch(num, "(RFC822)")
+            # BODY.PEEK liest die Mail OHNE das Seen-Flag zu setzen -
+            # ein normaler RFC822-Fetch markiert sie bei den meisten
+            # IMAP-Servern implizit als gelesen. Nur wirklich gebuchte
+            # Mails werden unten explizit markiert; ignorierte und
+            # uebersprungene bleiben ungelesen.
+            typ, msg_data = im.fetch(num, "(BODY.PEEK[])")
             if typ != "OK" or not msg_data or not msg_data[0]:
                 continue
             msg = message_from_bytes(msg_data[0][1])
             from_addr = email_utils.parseaddr(str(msg.get("From") or ""))[1]
-            subject = re.sub(r"[\r\n]+", " ", str(msg.get("Subject") or "")).strip()
+            subject = re.sub(r"[\r\n]+", " ",
+                     decode_mime_header(str(msg.get("Subject") or ""))).strip()
+            # Interne Absender-Datenbank: JEDE gesehene Mail traegt ihren
+            # Absender ein - auch Mails, die gleich darauf ignoriert
+            # werden. So lassen sich Zuordnungen anlegen, bevor ueberhaupt
+            # etwas gebucht wurde (und ohne Paperless-ngx). Der Analyse-
+            # Lauf ('Letzte Mails analysieren') passiert ohne State und
+            # bleibt so wirklich read-only.
+            if state is not None:
+                state.remember_sender(from_addr)
             if not mc.matches(from_addr, subject):
                 results.append({"status": "ignored", "subject": subject,
                                 "from": from_addr})
                 continue
             try:
                 r = process_mail(cfg, state, backends, msg, dry=dry,
-                                 mode=mc.mode)
+                                 mode=mc.mode, force=force)
             except Exception as exc:
                 LOG.exception("Mail-Import: Fehler bei '%s': %s", subject, exc)
                 notify_error(state, "mail '%s'" % subject, str(exc))
@@ -2711,9 +3775,19 @@ def mail_loop(cfg: Config, state: State, backends) -> None:
 
 def serve(cfg: Config) -> None:
     state = State(cfg.state_db)
+    # Backends nach vorhandenen Zugangsdaten (nicht nur nach dem globalen
+    # Ziel): eine Absender-Regel darf jedes Ziel waehlen, dessen Daten
+    # hinterlegt sind - das Backend muss also da sein.
     backends = {
-        "ebk": EzBookkeeping(cfg) if cfg.booking_target != "sparky" else None,
-        "sparky": SparkyBudget(cfg) if cfg.booking_target != "ebk" else None,
+        "ebk": (EzBookkeeping(cfg)
+                if (cfg.ebk_url and cfg.ebk_token and cfg.ebk_account_id)
+                else None),
+        "sparky": (SparkyBudget(cfg)
+                   if (cfg.sparky_url and cfg.sparky_user and cfg.sparky_pass)
+                   else None),
+        "firefly": (FireflyIII(cfg)
+                    if (cfg.firefly_url and cfg.firefly_token)
+                    else None),
     }
     paperless = Paperless(cfg)
     BridgeHandler.cfg = cfg
@@ -2737,6 +3811,10 @@ def serve(cfg: Config) -> None:
         else:
             LOG.warning("Mail-Import aktiviert, aber das Postfach ist nicht "
                         "konfiguriert (setup.ini, Abschnitt [mail]).")
+    # Info-Mail (Protokoll): eigener Thread; ohne DIGEST_FREQ laeuft er
+    # leer (prueft nur alle 10 Minuten die .env-Variablen).
+    threading.Thread(target=digest_loop, args=(cfg, state),
+                     daemon=True).start()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -3016,6 +4094,52 @@ def selftest() -> int:
           process_mail(cfg, None, None, pmsg, dry=True,
                        mode="pdf").get("status"), "would_upload")
 
+    # Mailforce (Test-Button, Nightly): die Dubletten-Sperre wird mit
+    # force=True bewusst umgangen - eine bereits gebuchte Message-ID
+    # wird erneut verarbeitet statt als 'duplicate' abgelehnt.
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as _td:
+        _st = State(os.path.join(_td, "state.db"))
+        _mid = mail_message_id(msg)
+        _st.mail_record(_mid, "99", "Ihre Rechnung",
+                        "rechnung@stadtwerke-musterstadt.de", 14387, "Strom")
+        check("Mailforce: verarbeitete Mail -> duplicate ohne force",
+              process_mail(cfg, _st, None, msg, dry=False,
+                           mode="text").get("status"), "duplicate")
+        check("Mailforce: force verarbeitet erneut (trotz Sperre)",
+              process_mail(cfg, _st, None, msg, dry=True, force=True,
+                           mode="text").get("status"), "dry_run")
+        _st.conn.close()
+
+    # Paperless-ngx DEAKTIVIERT: Auto/PDF-Modus darf NICHT mehr nach
+    # Paperless hochladen - die Bruecke verarbeitet das PDF selbst.
+    os.environ["PAPERLESS_ENABLED"] = "false"
+    cfg_pp = Config()
+    check("Mail/PP aus: Konfig nimmt deaktiviertes Paperless an",
+          cfg_pp.paperless_enabled, False)
+    # Anhang des Test-PDF-Mails ist ein Dummy ohne extrahierbaren Text
+    check("Mail/PP aus: PDF-Modus ohne PDF-Text -> skipped",
+          process_mail(cfg_pp, None, None, pmsg, dry=True,
+                       mode="pdf").get("reason"), "no_pdf_text")
+    check("Mail/PP aus: Auto ohne Betrag (Anhang ohne Text, Mailtext "
+          "ohne Betrag) -> skipped",
+          process_mail(cfg_pp, None, None, pmsg, dry=True,
+                       mode="auto").get("reason"), "no_amount")
+    check("Mail/PP aus: Auto mit Betrag im Mailtext -> weiter buchbar",
+          process_mail(cfg_pp, None, None, msg, dry=True,
+                       mode="auto").get("status"), "dry_run")
+    if shutil.which("pdftotext"):
+        _pdf = mail_to_pdf_bytes("Testrechnung", "a@b.example",
+                                 "2026-12-20 14:35", "Rechnungsbetrag: 24,90 EUR")
+        _t = pdf_text_extract(_pdf)
+        check("Mail/PP aus: pdftotext liest den PDF-Text",
+              "24,90 EUR" in _t, True)
+        check("Mail/PP aus: Betrag aus dem PDF-Text",
+              extract_amount_cents(_t, strict=True), 2490)
+    else:
+        print("SKIP  Mail/PP aus: pdftotext nicht vorhanden (Container-Test)")
+    os.environ.pop("PAPERLESS_ENABLED", None)
+
     # Rechnungsnummer + Betragsschranke + Doppelungs-/Statistik-Abfragen
     check("Rechnungsnummer (deutsch)",
           extract_invoice_number("Rechnungsnummer: RG-2026-0815"), "RG-2026-0815")
@@ -3074,6 +4198,45 @@ def selftest() -> int:
           ["ebk", "sparky"])
     check("Ziele: Absender-Regel ueberschreibt",
           booking_targets(_c1, {"target": "sparky"}), ["sparky"])
+    check("Ziele: firefly",
+          booking_targets(types.SimpleNamespace(booking_target="firefly"), {}),
+          ["firefly"])
+    check("Ziele: all",
+          booking_targets(types.SimpleNamespace(booking_target="all"), {}),
+          ["ebk", "sparky", "firefly"])
+    check("Ziele: Absender-Regel firefly",
+          booking_targets(_c1, {"target": "firefly"}), ["firefly"])
+    _ff = types.SimpleNamespace(default_category="Allgemein",
+                                firefly_default_category="FF-Kat",
+                                firefly_account_id="7")
+    check("Felder: firefly Standard",
+          booking_fields(_ff, {}, "firefly"), ("FF-Kat", "7"))
+    check("Felder: firefly Regel",
+          booking_fields(_ff, {"firefly_category": "Reise",
+                               "firefly_account_id": "9"}, "firefly"),
+          ("Reise", "9"))
+    check("Hints: Absender Lidl -> food",
+          infer_intent("Netto Marken-Discount", "", "")[0], "food")
+    check("Hints: Absender Flaschenpost -> drinks",
+          infer_intent("flaschenpost GmbH", "", "")[0], "drinks")
+    check("Hints: Inhalt Shirt -> clothing",
+          infer_intent("", "Deine Bestellung", "1x Shirt, 1x Hose")[0],
+          "clothing")
+    check("Hints: Absender schlaegt Inhalt",
+          infer_intent("REWE Markt GmbH", "Shirt", "Pizza")[1], "sender")
+    check("Hints: Buchhaltung matcht nicht 'buch'",
+          infer_intent("", "Buchhaltung", "Zahlungsbuch")[0], "")
+    check("Hints: Aufloesung gegen Kategorienamen",
+          resolve_intent_category("food",
+                                  ["lebensmittel", "getränke", "kleidung"]),
+          "lebensmittel")
+    check("Hints: Aufloesung ohne Treffer leer",
+          resolve_intent_category("food", ["kleidung", "technik"]), "")
+    check("Hints: Regel mit Kategorie bleibt unberuehrt",
+          enrich_rule_with_hints(
+              types.SimpleNamespace(category_hints=True), {},
+              {"category": "Eigene", "match": ["X"]}, ["ebk"],
+              "Lidl", "", "").get("category"), "Eigene")
     check("Ziele: ebk-Standard",
           booking_targets(types.SimpleNamespace(booking_target="ebk"), {}),
           ["ebk"])
@@ -3096,6 +4259,43 @@ def selftest() -> int:
     check("Sparky: Startseite nicht als Login fehlinterpretiert",
           sparky_is_login_page('<table id="balanceTable"></table>'),
           False)
+
+    # Buchungsbelege: SSL-Bedingung, Mail-Rendering als PDF,
+    # PDF-Escapes und (falls pdftoppm vorhanden) die PNG-Konvertierung
+    for ebk_url, want in (("https://ebk.example", True),
+                          ("http://ebk.example", False)):
+        os.environ["EBK_URL"] = ebk_url
+        os.environ["EBK_ATTACHMENTS"] = "true"
+        check("Belege: SSL-Bedingung (%s)" % ebk_url.split(":")[0],
+              Config().ebk_attachments, want)
+    os.environ["EBK_URL"] = "https://ebk.example"
+    os.environ["EBK_ATTACHMENTS"] = "false"
+    check("Belege: Schalter aus bleibt aus", Config().ebk_attachments, False)
+    os.environ.pop("EBK_ATTACHMENTS", None)
+    os.environ["EBK_URL"] = "http://localhost"
+
+    check("Belege: PDF-Text-Escape (Klammern/Backslash)",
+          _pdf_text_bytes("a(b)\\c"), b"a\\(b\\)\\\\c")
+    check("Belege: PDF-Text-Escape (Umlaut als Oktal)",
+          _pdf_text_bytes("\u00e4"), b"\\344")
+    mail_pdf = mail_to_pdf_bytes(
+        "Ihre Rechnung \u00fcber 24,90 EUR", "rechnung@o2.example",
+        "2026-12-20 14:35", "Guten Tag,\n\nRechnungsbetrag: 24,90 EUR\n")
+    check("Belege: Mail-PDF hat Header", mail_pdf[:5], b"%PDF-")
+    check("Belege: Mail-PDF hat Umlaut (WinAnsi)",
+          b"Rechnungsbetrag: 24,90 EUR" in mail_pdf, True)
+    check("Belege: Mail-PDF hat xref", b"startxref" in mail_pdf, True)
+    long_pdf = mail_to_pdf_bytes("s", "x@y.z", "d", "Zeile\n" * 200)
+    check("Belege: lange Mail wird mehrseitig",
+          long_pdf.count(b"/Type /Page ") > 1, True)
+
+    if shutil.which("pdftoppm"):
+        pics = pdf_to_png_pages(mail_pdf, max_pages=2)
+        check("Belege: pdftoppm liefert JPEG", len(pics) >= 1, True)
+        if pics:
+            check("Belege: JPEG-Signatur (SOI)", pics[0][1][:3], b"\xff\xd8\xff")
+    else:
+        print("SKIP  Belege: pdftoppm nicht vorhanden (Container-Test)")
 
     if failures:
         print("\n%d Test(s) fehlgeschlagen." % len(failures))
@@ -4095,14 +5295,18 @@ def call_api(method, url, headers=None, payload=None, timeout=15, relaxed=False)
     data = json.dumps(payload).encode() if payload is not None else None
     if data:
         h["Content-Type"] = "application/json"
-    r = urllib.request.Request(url, data=data, method=method, headers=h)
-    ctx = None
-    if urllib.parse.urlparse(url).scheme == "https":
-        if relaxed:
-            ctx = ssl._create_unverified_context()
-        else:
-            ctx = get_ctx()
     try:
+        # Der Request-Aufbau liegt MIT im try: eine ungueltige URL
+        # (z. B. leerer EBK_URL) wirft hier ValueError und darf den
+        # Handler nicht abstuerzen lassen (Verbindung ohne Antwort,
+        # im Browser 'NetworkError').
+        r = urllib.request.Request(url, data=data, method=method, headers=h)
+        ctx = None
+        if urllib.parse.urlparse(url).scheme == "https":
+            if relaxed:
+                ctx = ssl._create_unverified_context()
+            else:
+                ctx = get_ctx()
         with urllib.request.urlopen(r, timeout=timeout, context=ctx) as resp:
             body = resp.read().decode("utf-8", "replace") or "{}"
             try:
@@ -4277,6 +5481,31 @@ def env_read(key):
     except OSError:
         pass
     return ""
+
+
+def current_channel():
+    """Aktiver Update-Kanal: .env, sonst die Reset-ueberlebende Datei
+    'update-channel' (faellt nach dem Reset auf main zurueck)."""
+    ch = env_read("UPDATE_CHANNEL")
+    if ch not in ("main", "nightly"):
+        try:
+            with open(os.path.join(APP_DIR, "update-channel"), "r",
+                      encoding="utf-8") as fh:
+                ch = fh.read().strip()
+        except OSError:
+            ch = ""
+    return ch if ch in ("main", "nightly") else "main"
+
+
+def tag_name_read():
+    """Basis-Tag fuer Buchungen: 'paperledger'. Der fruehere Standard
+    'Paperless' (altes Ein-Tag-Schema) wird als Altlast migriert -
+    jede Buchung erhaelt zusaetzlich den Quellen-Tag ('paperless'
+    oder 'mail'); die Bruecke migriert identisch."""
+    name = (env_read("EBK_TAG_NAME") or "").strip() or "paperledger"
+    if name.lower() == "paperless":
+        name = "paperledger"
+    return name
 
 
 def env_update(key, value):
@@ -4464,6 +5693,16 @@ def do_mailconfig_get():
         "mail_pass_set": bool(ini_read("mail", "mail_pass")),
         "smtp_pass_set": bool(ini_read("mail", "smtp_pass")),
         "imap_pass_set": bool(ini_read("mail", "imap_pass")),
+        # Info-Mail (Protokoll): liegt in der .env, nicht in der setup.ini
+        "dig_freq": env_read("DIGEST_FREQ") or "never",
+        "dig_bookings": (env_read("DIGEST_BOOKINGS") or "false").lower()
+                        in ("1", "true", "yes", "on"),
+        "dig_stats": (env_read("DIGEST_STATS") or "false").lower()
+                     in ("1", "true", "yes", "on"),
+        "dig_updates": (env_read("DIGEST_UPDATES") or "false").lower()
+                       in ("1", "true", "yes", "on"),
+        "dig_log": (env_read("DIGEST_LOG") or "false").lower()
+                   in ("1", "true", "yes", "on"),
     }
 
 
@@ -4486,12 +5725,77 @@ def do_mailconfig_post(payload):
         if key == "imap_tls" and value not in ("", "ssl", "starttls", "none"):
             return {"error": "imap_tls must be ssl, starttls or none"}
         updates[key] = value
+    # Info-Mail (Protokoll): DIGEST_* liegt in der .env (surgikal via
+    # env_update), nicht in der setup.ini. Die Bruecke liest die .env
+    # nur beim Start - bei einer Aenderung wird sie einmal neu gestartet.
+    dig_changed = False
+    dig_freq = str(payload.get("dig_freq") or "").strip().lower()
+    if dig_freq:
+        if dig_freq not in ("never", "daily", "weekly", "monthly"):
+            return {"error": "dig_freq must be never, daily, weekly or monthly"}
+        if dig_freq != (env_read("DIGEST_FREQ") or "never"):
+            if not env_update("DIGEST_FREQ", dig_freq):
+                return {"error": "could not write DIGEST_FREQ to the .env"}
+            dig_changed = True
+    for key, envkey in (("dig_bookings", "DIGEST_BOOKINGS"),
+                        ("dig_stats", "DIGEST_STATS"),
+                        ("dig_updates", "DIGEST_UPDATES"),
+                        ("dig_log", "DIGEST_LOG")):
+        if key in payload:
+            new = "true" if payload.get(key) else "false"
+            cur = "true" if ((env_read(envkey) or "false").lower()
+                             in ("1", "true", "yes", "on")) else "false"
+            if new != cur:
+                if not env_update(envkey, new):
+                    return {"error": "could not write %s to the .env" % envkey}
+                dig_changed = True
+    if dig_changed:
+        LOG("Digest settings saved (freq=%s)" % (dig_freq or "(unchanged)"))
+        systemctl("restart", BRIDGE_SERVICE)
     if not mail_write(updates):
         return {"error": "could not write setup.ini"}
     if updates:
         LOG("Mail account settings saved (%s)" % ", ".join(
             sorted(k for k in updates if not k.endswith("_pass"))))
     return do_mailconfig_get()
+
+
+def do_digesttest(payload: dict = None):
+    """Sendet die Info-Mail (Protokoll) sofort an notify_to - Test-Modus:
+    der Zeitstempel der letzten Mail bleibt unberuehrt, der Zeitraum
+    entspricht also genau dem, die naechste echte Mail enthielte.
+    Die Baustein-Checkboxen der Mail-Seite kommen aus dem Request -
+    der Setup-Server-Prozess sieht die gespeicherten DIGEST_*-
+    Werte erst nach einem Dienst-Neustart, ungefiltert wuerde der
+    Test also immer 'Kein Baustein aktiviert' mailen."""
+    payload = payload or {}
+
+    def flag(payload_key: str, env_key: str) -> bool:
+        # Aktuelle Checkbox vom Bildschirm gewinnt; fehlt der Schluessel
+        # (alte, noch offene/gecachte Seite nach einem Update), greift
+        # die GESPEICHERTE Konfiguration (.env) statt 'aus'.
+        if payload_key in payload:
+            return bool(payload.get(payload_key))
+        return (env_read(env_key) or "false").lower() \
+            in ("1", "true", "yes", "on")
+
+    flags = {
+        "DIGEST_BOOKINGS": flag("bookings", "DIGEST_BOOKINGS"),
+        "DIGEST_STATS": flag("stats", "DIGEST_STATS"),
+        "DIGEST_UPDATES": flag("updates", "DIGEST_UPDATES"),
+        "DIGEST_LOG": flag("log", "DIGEST_LOG"),
+    }
+    try:
+        import paperledger as pl
+        state = pl.State(os.path.join(APP_DIR,
+                                     os.environ.get("STATE_DB") or "state.db"))
+        r = pl.send_digest(state, test=True, flags=flags)
+        if r.get("ok"):
+            LOG("Digest test mail sent to %s" % r.get("to"))
+        return r
+    except Exception as exc:
+        LOG("Digest test failed: %s" % exc)
+        return {"error": str(exc)}
 
 
 def do_mailtest(recipient):
@@ -4640,7 +5944,25 @@ def mailimport_rules():
 
 def do_mailimport_save(cfg):
     """Schreibt die Mail-Import-Regeln in die .env (surgikal via
-    env_update) und startet den Brueckendienst neu."""
+    env_update) und startet den Brueckendienst neu. Fehlende Keys
+    (z. B. nur der Aktiv-Schalter aus der Dienst-Auswahl) lassen
+    die gespeicherten Regeln unveraendert."""
+    if cfg.get("enabled") is None:
+        cfg["enabled"] = (env_read("MAILIMPORT_ENABLED") or "false").lower() \
+            in ("1", "true", "yes", "on")
+    if cfg.get("interval") is None:
+        cfg["interval"] = env_read("MAILIMPORT_INTERVAL") or 300
+    if cfg.get("since_days") is None:
+        cfg["since_days"] = env_read("MAILIMPORT_SINCE_DAYS") or 7
+    if cfg.get("blocked") is None:
+        cfg["blocked"] = env_read("MAILIMPORT_BLOCKED") or ""
+    if cfg.get("subjects") is None:
+        cfg["subjects"] = env_read("MAILIMPORT_SUBJECTS") or ""
+    if cfg.get("unseen_only") is None:
+        cfg["unseen_only"] = (env_read("MAILIMPORT_UNSEEN_ONLY")
+                              or "true").lower() in ("1", "true", "yes", "on")
+    if cfg.get("mode") is None:
+        cfg["mode"] = env_read("MAILIMPORT_MODE") or "auto"
     try:
         interval = max(60, int(cfg.get("interval") or 300))
     except (TypeError, ValueError):
@@ -4690,7 +6012,7 @@ def _mailimport_cfg():
     cfg.default_category = (env_read("EBK_DEFAULT_CATEGORY") or "").strip()
     cfg.sparky_default_category = (env_read("SPARKY_DEFAULT_CATEGORY")
                                    or cfg.default_category or "").strip()
-    cfg.tag_name = (env_read("EBK_TAG_NAME") or "Paperless").strip() or "Paperless"
+    cfg.tag_name = tag_name_read()
     cfg.category_map = pl.Config._parse_category_map(env_read("CATEGORY_MAP") or "[]")
     cfg.dry_run = True
     try:
@@ -4699,6 +6021,15 @@ def _mailimport_cfg():
     except ValueError:
         cfg.max_booking_eur = 0.0
     cfg.max_booking_cents = int(round(cfg.max_booking_eur * 100))
+    # Buchungsbelege (Bilder an ezBookkeeping-Buchungen). Wirkt nur mit
+    # https-EBK-URL - das prueft die Bruecke zur Laufzeit selbst.
+    cfg.ebk_attachments = (
+        (env_read("EBK_ATTACHMENTS") or "false").lower()
+        in ("1", "true", "yes", "on"))
+    # Paperless-ngx an/aus: steuert den Auto-Modus des Mail-Imports
+    # (aktiv: PDF -> Paperless-Upload; inaktiv: PDF direkt verarbeiten).
+    cfg.paperless_enabled = (env_read("PAPERLESS_ENABLED")
+                             or "true").lower() not in ("0", "false", "no", "off")
     return cfg
 
 
@@ -4716,6 +6047,25 @@ def do_mailimport_test(limit=10):
                                 readonly=True, limit=limit)
     except Exception as exc:
         return {"error": str(exc)}
+
+
+def do_mailimport_force():
+    """Test-Button (Nightly): verarbeitet ALLE Mails im Postfach erneut -
+    ohne Dubletten-Sperre, mit echter Buchung (bewusst Doppelte). Der Lauf
+    passiert im Brueckendienst, der die echte Konfiguration inklusive
+    Buchungs-Zugriff haelt; hier wird nur der interne Aufruf gereicht."""
+    token = env_read("WEBHOOK_TOKEN") or ""
+    if not token:
+        return {"error": "no webhook token configured"}
+    st, body = call_api(
+        "POST", "http://127.0.0.1:%d/internal/mailforce" % BRIDGE_PORT,
+        headers={"X-Webhook-Token": token}, payload={}, timeout=600)
+    if st == 0:
+        return {"error": "bridge service not reachable (is it running?): %s"
+                % body.get("error", body)}
+    if st != 200:
+        return {"error": body.get("error") or ("HTTP %s" % st)}
+    return body
 
 
 def do_stats():
@@ -4780,7 +6130,16 @@ def _backup_create():
 
 def _backup_list(limit=10):
     """Die letzten Backups, neueste zuerst (Sortierung nach Aenderungszeit,
-    damit umbenannte Backups ihre Position behalten)."""
+    damit umbenannte Backups ihre Position behalten). 'created' wird in der
+    konfigurierten Zeitzone formatiert (EBK_TIMEZONE, wie beim Auto-Update-
+    Timer): Debian-LXC laufen standardmaessig auf UTC, der Nutzer sieht
+    sonst eine um Stunden verschobene Zeit."""
+    zone = None
+    try:
+        from zoneinfo import ZoneInfo
+        zone = ZoneInfo(env_read("EBK_TIMEZONE") or "Europe/Berlin")
+    except Exception:
+        zone = None
     out = []
     try:
         names = [n for n in os.listdir(BACKUP_DIR) if n.endswith(".tar.gz")]
@@ -4795,8 +6154,13 @@ def _backup_list(limit=10):
             continue
     entries.sort(reverse=True)
     for mt, n, sz in entries[:max(1, limit)]:
+        if zone is not None:
+            from datetime import datetime
+            created = datetime.fromtimestamp(mt, zone).strftime("%Y-%m-%d %H:%M")
+        else:
+            created = time.strftime("%Y-%m-%d %H:%M", time.localtime(mt))
         out.append({"name": n,
-                    "created": time.strftime("%Y-%m-%d %H:%M", time.localtime(mt)),
+                    "created": created,
                     "size": sz})
     return out
 
@@ -4966,7 +6330,7 @@ def do_backup(payload):
 def do_history(limit=50):
     """Verlauf: die letzten eigenen Buchungen (Dokumente + Mails) aus der
     state.db - ausschliesslich PaperLedger-Vorgaenge, keine Daten aus
-    Paperless-ngx oder ezBookkeeping."""
+    den angebundenen Diensten."""
     items = []
     try:
         import paperledger as pl
@@ -5016,7 +6380,7 @@ def do_updatecheck(lang="en"):
     file) otherwise.
     """
     out = {"ok": False, "installed": app_version(),
-           "channel": env_read("UPDATE_CHANNEL") or "main",
+           "channel": current_channel(),
            "remote": "", "remote_channel": "", "update_available": None,
            "note": ""}
     tok = ""
@@ -5151,7 +6515,7 @@ def do_updatestart(nightly_confirmed):
             return {"ok": False, "error": "an update is already running"}
     except Exception as e:
         return {"ok": False, "error": "systemctl not usable: %s" % e}
-    channel = env_read("UPDATE_CHANNEL") or "main"
+    channel = current_channel()
     if channel == "nightly" and not nightly_confirmed:
         return {"ok": False,
                 "error": "nightly channel selected - confirmation required"}
@@ -5221,6 +6585,7 @@ def env_write(cfg):
         "",
         "# --- booking target ---",
         "BOOKING_TARGET=%s" % (cfg.get("booking_target") or "ebk"),
+        "ACTIVE_TARGETS=%s" % (cfg.get("active_targets") or ""),
         "",
         "# --- SparkyBudget (alternative booking target) ---",
         "SPARKY_URL=%s" % (cfg.get("sparky_url") or ""),
@@ -5229,6 +6594,12 @@ def env_write(cfg):
         "SPARKY_ACCOUNT_ID=%s" % (cfg.get("sparky_account_id") or ""),
         "SPARKY_ACCOUNT_NAME=%s" % (cfg.get("account_name") or ""),
         "SPARKY_DEFAULT_CATEGORY=%s" % (cfg.get("sparky_default_category") or ""),
+        "",
+        "# --- Firefly III (booking target, REST-API v1 + PAT) ---",
+        "FIREFLY_URL=%s" % (cfg.get("firefly_url") or ""),
+        "FIREFLY_TOKEN=%s" % (cfg.get("firefly_token") or ""),
+        "FIREFLY_ACCOUNT_ID=%s" % (cfg.get("firefly_account_id") or ""),
+        "FIREFLY_DEFAULT_CATEGORY=%s" % (cfg.get("firefly_default_category") or ""),
         "",
         "# --- booking ---",
         "EBK_TAG_NAME=%s" % cfg["tag_name"],
@@ -5240,6 +6611,7 @@ def env_write(cfg):
         "DRY_RUN=%s" % ("true" if cfg["dry_run"] else "false"),
         "AMOUNT_STRICT=%s" % ("true" if cfg["amount_strict"] else "false"),
         "MAX_BOOKING_EUR=%s" % (str(cfg.get("max_booking_eur") or "0").strip() or "0"),
+        "EBK_ATTACHMENTS=%s" % ("true" if cfg.get("ebk_attachments") else "false"),
         "",
         "# --- Mail-Import (Regeln bleiben beim Speichern erhalten) ---",
         "MAILIMPORT_ENABLED=%s" % ("true" if cfg["mailimport_enabled"] else "false"),
@@ -5249,6 +6621,13 @@ def env_write(cfg):
         "MAILIMPORT_UNSEEN_ONLY=%s" % ("true" if cfg["mailimport_unseen_only"] else "false"),
         "MAILIMPORT_MODE=%s" % cfg["mailimport_mode"],
         "MAILIMPORT_SINCE_DAYS=%s" % cfg["mailimport_since_days"],
+        "",
+        "# --- Info-Mail (Protokoll) ---",
+        "DIGEST_FREQ=%s" % (cfg.get("digest_freq") or "never"),
+        "DIGEST_BOOKINGS=%s" % ("true" if cfg.get("digest_bookings") else "false"),
+        "DIGEST_STATS=%s" % ("true" if cfg.get("digest_stats") else "false"),
+        "DIGEST_UPDATES=%s" % ("true" if cfg.get("digest_updates") else "false"),
+        "DIGEST_LOG=%s" % ("true" if cfg.get("digest_log") else "false"),
         "",
         "# --- updates ---",
         "UPDATE_CHANNEL=%s" % (cfg.get("update_channel") or "main"),
@@ -5471,6 +6850,13 @@ def do_scan(subnet):
 
 
 def do_check_paperless(url, token):
+    # Leere URL/Token (Seiten-Reload): gespeicherte Werte aus der .env
+    # verwenden - das Token-Feld zeigt nach dem Speichern nur einen
+    # Platzhalter, der Verbindungstest muss trotzdem funktionieren.
+    if not url:
+        url = env_read("PAPERLESS_URL")
+    if not token:
+        token = env_read("PAPERLESS_TOKEN")
     if not url:
         return {"ok": False, "error": "URL is required"}
     if not url.startswith("http"):
@@ -5511,9 +6897,19 @@ def do_correspondents(url="", token=""):
     pp_enabled = (env_read("PAPERLESS_ENABLED") or "true").strip().lower()         not in ("0", "false", "no", "off")
     if not url or not token or not pp_enabled:
         # Ohne Paperless-ngx gibt es trotzdem Absender: die bereits
-        # verarbeiteten Mail-Absender aus der state.db der Bruecke.
+        # verarbeiteten Mail-Absender aus der state.db der Bruecke -
+        # und alle Absender mit gespeicherter Zuordnung (CATEGORY_MAP),
+        # damit einmal konfigurierte Absender nicht aus der Tabelle
+        # verschwinden, nur weil ihre Quelle gerade abgeschaltet ist.
+        items = _mail_senders()
+        seen = {i["name"].lower() for i in items}
+        for name in _mapped_senders():
+            if name.lower() not in seen:
+                items.append({"id": "", "name": name, "source": "map"})
+                seen.add(name.lower())
+        items.sort(key=lambda x: x["name"].lower())
         return {"ok": True, "notes": [], "mail_only": True,
-                "items": _mail_senders()}
+                "items": items}
     url, notes = resolve_tls(url.rstrip("/"))
     items = []
     page = 1
@@ -5540,31 +6936,83 @@ def do_correspondents(url="", token=""):
     known = {str(i["name"]).lower() for i in items}
     for sender in _mail_senders():
         if sender["name"].lower() not in known:
-            items.append({"id": "", "name": sender["name"], "source": "mail"})
+            items.append({"id": "", "name": sender["name"],
+                          "source": "mail"})
             known.add(sender["name"].lower())
+    # Absender mit gespeicherter Zuordnung bleiben ebenfalls sichtbar -
+    # auch wenn der Paperless-Korrespondent (zwischenzeitlich) geloescht
+    # wurde.
+    for name in _mapped_senders():
+        if name.lower() not in known:
+            items.append({"id": "", "name": name, "source": "map"})
+            known.add(name.lower())
     items.sort(key=lambda x: x["name"].lower())
     return {"ok": True, "notes": notes, "items": items}
 
 
 def _mail_senders():
-    """Bereits verarbeitete Mail-Absender aus der state.db der Bruecke -
-    die Absender-Liste ergaenzt sich so aus dem Mail-Import."""
+    """Bereits gesehene Mail-Absender aus der state.db der Bruecke - die
+    Absender-Liste ergaenzt sich so aus dem Mail-Import. Zwei Quellen:
+    die interne Absender-Datenbank (mail_senders, JEDE gesehene Mail -
+    auch ignorierte) und die Absender bereits gebuchter Mails
+    (mail_bookings) fuer Bestaende aelterer Installationen."""
     out = []
+    seen = set()
     try:
         sdb = os.path.join(APP_DIR, env_read("STATE_DB") or "state.db")
         if os.path.exists(sdb):
             conn = sqlite3.connect(sdb)
-            rows = conn.execute(
-                "SELECT DISTINCT from_addr FROM mail_bookings "
-                "WHERE from_addr != ''").fetchall()
-            conn.close()
-            for (sender,) in rows:
-                sender = str(sender).strip()
-                if sender:
-                    out.append({"id": "", "name": sender, "source": "mail"})
+            try:
+                for tbl, col in (("mail_senders", "sender"),
+                                 ("mail_bookings", "from_addr")):
+                    try:
+                        rows = conn.execute(
+                            "SELECT DISTINCT %s FROM %s "
+                            "WHERE %s != ''" % (col, tbl, col)).fetchall()
+                    except sqlite3.OperationalError:
+                        # Tabelle existiert (noch) nicht - aeltere
+                        # state.db oder Bruecke noch nicht gestartet.
+                        continue
+                    for (sender,) in rows:
+                        sender = str(sender).strip()
+                        if sender and sender.lower() not in seen:
+                            seen.add(sender.lower())
+                            out.append({"id": "", "name": sender,
+                                        "source": "mail"})
+            finally:
+                conn.close()
     except Exception:
         pass
     return out
+
+
+def _mapped_senders():
+    """Absender mit gespeicherter Zuordnung (CATEGORY_MAP) - sie bleiben
+    in der Zuordnungs-Tabelle sichtbar, auch wenn ihre Quelle wegfaellt
+    (Paperless deaktiviert oder Korrespondent geloescht). Unterstuetzt
+    beide Speicherformate: Liste von Regeln (aktuell) und das alte
+    Dict-Format (Kategorie -> Treffer)."""
+    names = []
+    try:
+        data = json.loads(env_read("CATEGORY_MAP") or "[]")
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return names
+    if isinstance(data, dict):
+        data = [{"category": cat, "match": matches}
+                for cat, matches in data.items()]
+    if not isinstance(data, list):
+        return names
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        matches = entry.get("match") or []
+        if isinstance(matches, str):
+            matches = [matches]
+        for m in matches:
+            m = str(m).strip()
+            if m:
+                names.append(m)
+    return names
 
 
 def do_check_ebk(url, token):
@@ -5713,6 +7161,63 @@ def do_check_sparky(url, user, password):
             "default_account_id": ""}
 
 
+def do_check_firefly(url, token):
+    """Firefly III: REST-API v1 mit Personal Access Token. Liefert die
+    Asset-Konten und Kategorien fuer die Auswahllisten der Einrichtungs-
+    seite. Leere Felder (Seiten-Reload): gespeicherte Werte aus der .env."""
+    if not url:
+        url = env_read("FIREFLY_URL")
+    if not token:
+        token = env_read("FIREFLY_TOKEN")
+    if not url or not token:
+        return {"ok": False,
+                "error": "URL and Personal Access Token are required"}
+    url = url.rstrip("/")
+    headers = {"Authorization": "Bearer %s" % token,
+               "Accept": "application/json"}
+    st, body = call_api("GET", "%s/api/v1/about" % url, headers)
+    if st != 200:
+        if st in (401, 403):
+            return {"ok": False, "url": url,
+                    "error": "Personal Access Token rejected (HTTP %d)" % st}
+        if st == 0:
+            return {"ok": False, "url": url,
+                    "error": "Unreachable: %s" % body.get("error", "")}
+        return {"ok": False, "url": url, "error": "Unexpected HTTP %d" % st}
+    accounts = []
+    categories = []
+    try:
+        st, body = call_api(
+            "GET", "%s/api/v1/accounts?type=asset&page=1" % url, headers)
+        for it in (body or {}).get("data") or []:
+            a = it.get("attributes") or {}
+            accounts.append({"id": str(it.get("id")),
+                             "name": a.get("name") or str(it.get("id"))})
+    except (RuntimeError, Exception) as exc:
+        return {"ok": False, "url": url,
+                "error": "Accounts could not be loaded: %s" % exc}
+    try:
+        page = 1
+        while page <= 5:
+            st, body = call_api(
+                "GET", "%s/api/v1/categories?page=%d" % (url, page), headers)
+            data = (body or {}).get("data") or []
+            if not data:
+                break
+            for it in data:
+                c = it.get("attributes") or {}
+                nm = str(c.get("name") or "").strip()
+                if nm:
+                    categories.append({"id": str(it.get("id")),
+                                       "name": nm, "bare": nm})
+            page += 1
+    except (RuntimeError, Exception) as exc:
+        return {"ok": False, "url": url,
+                "error": "Categories could not be loaded: %s" % exc}
+    return {"ok": True, "url": url,
+            "accounts": accounts, "categories": categories}
+
+
 def do_test_sparky(result, keep):
     """SparkyBudget-Verbindungstest: Login, Konto/Kategorie pruefen,
     0.01 EUR-Testbuchung. Ein Loeschen ist nicht moeglich (SparkyBudget
@@ -5817,9 +7322,44 @@ def do_save(cfg):
                 ("webhook_token", "WEBHOOK_TOKEN"),
                 ("account_id", "EBK_ACCOUNT_ID"),
                 ("sparky_account_id", "SPARKY_ACCOUNT_ID"),
-                ("sparky_default_category", "SPARKY_DEFAULT_CATEGORY")):
+                ("sparky_default_category", "SPARKY_DEFAULT_CATEGORY"),
+                ("firefly_url", "FIREFLY_URL"),
+                ("firefly_token", "FIREFLY_TOKEN"),
+                ("firefly_account_id", "FIREFLY_ACCOUNT_ID"),
+                ("firefly_default_category", "FIREFLY_DEFAULT_CATEGORY")):
             if not cfg.get(key):
                 cfg[key] = env_read(envkey) or ""
+    # Datenverlust-Schutz Teil 2: Fehlende Keys (Feld existiert auf der
+    # aufgerufenen Einstellungs-Seite gar nicht) uebernehmen den
+    # GESPEICHERTEN Wert - die Seite schickt sie einfach nicht. Ohne
+    # gespeicherten Wert bleibt der Key weg und die Defaults weiter
+    # unten greifen wie bisher.
+    if os.path.exists(ENV_PATH):
+        for key, envkey in (
+                ("tag_name", "EBK_TAG_NAME"),
+                ("default_category", "EBK_DEFAULT_CATEGORY"),
+                ("category_map", "CATEGORY_MAP"),
+                ("required_document_type", "REQUIRED_DOCUMENT_TYPE"),
+                ("timezone", "EBK_TIMEZONE"),
+                ("max_booking_eur", "MAX_BOOKING_EUR"),
+                ("ebk_token_expiry", "EBK_TOKEN_EXPIRY")):
+            if key not in cfg:
+                v = env_read(envkey)
+                if v:
+                    cfg[key] = v
+        if "dry_run" not in cfg and env_read("DRY_RUN"):
+            cfg["dry_run"] = env_read("DRY_RUN").lower() in ("1", "true", "yes", "on")
+        if "amount_strict" not in cfg and env_read("AMOUNT_STRICT"):
+            cfg["amount_strict"] = env_read("AMOUNT_STRICT").lower() \
+                in ("1", "true", "yes", "on")
+        if "ebk_attachments" not in cfg and env_read("EBK_ATTACHMENTS"):
+            cfg["ebk_attachments"] = env_read("EBK_ATTACHMENTS").lower() \
+                in ("1", "true", "yes", "on")
+        if "use_paperless" not in cfg and env_read("PAPERLESS_ENABLED"):
+            cfg["use_paperless"] = env_read("PAPERLESS_ENABLED").lower() \
+                not in ("0", "false", "no", "off")
+    if "update_channel" not in cfg:
+        cfg["update_channel"] = current_channel()
     # Paperless ist optional: ohne Paperless laeuft die Bruecke als
     # reiner Mail-Import (der Webhook bleibt dann inaktiv).
     use_pp = bool(cfg.get("use_paperless", True))
@@ -5840,22 +7380,57 @@ def do_save(cfg):
     # jeweils ANDEREN Ziels bleiben unangetastet (Umschalten ohne
     # Datenverlust) - sie werden aus der .env uebernommen bzw. leer
     # geschrieben.
+    # Buchungsmodell: 'active_targets' = angehakte Ziele (Komma-Liste),
+    # 'booking_target' = HAUPTZIEL - das Standard-Ziel fuer Absender ohne
+    # eigene Zuordnung. Alte Clients schicken nur booking_target:
+    # Kombinations-Werte werden dann in die Ziel-Menge zerlegt, das
+    # Hauptziel ist das erste davon (ebk vor sparky vor firefly).
     target = str(cfg.get("booking_target")
                  or env_read("BOOKING_TARGET") or "ebk").strip().lower()
-    if target not in ("ebk", "sparky", "both"):
+    combo_sets = {"ebk": ["ebk"], "sparky": ["sparky"],
+                  "firefly": ["firefly"],
+                  "both": ["ebk", "sparky"],
+                  "all": ["ebk", "sparky", "firefly"],
+                  "ebk_firefly": ["ebk", "firefly"],
+                  "sparky_firefly": ["sparky", "firefly"]}
+    if target not in combo_sets:
         return {"ok": False,
-                "error": "booking_target must be 'ebk', 'sparky' or 'both'"}
-    cfg["booking_target"] = target
+                "error": "booking_target must be 'ebk', 'sparky', 'firefly',"
+                         " 'both', 'all', 'ebk_firefly' or 'sparky_firefly'"}
+    active = [s.strip().lower() for s in
+              str(cfg.get("active_targets") or "").split(",") if s.strip()]
+    active = [s for s in active if s in ("ebk", "sparky", "firefly")]
+    if not active:
+        active = list(combo_sets[target])
+    # Hauptziel: einzelner Ziel-Wert innerhalb der aktiven Menge
+    primary = target if target in active else ""
+    if not primary:
+        for cand in ("ebk", "sparky", "firefly"):
+            if cand in active:
+                primary = cand
+                break
+    if len(active) == 1:
+        primary = active[0]
+    if not primary:
+        return {"ok": False,
+                "error": "booking_target must be one of the active targets"}
+    cfg["booking_target"] = primary
+    cfg["active_targets"] = ",".join(active)
     # Konten je Ziel: 'account_id' = ezBookkeeping, 'sparky_account_id' =
     # SparkyBudget. Der Fallback oben hat beide aus der .env uebernommen,
     # wenn die Seite sie nicht schickt - Umschalten ohne Datenverlust.
     cfg["ebk_account_id"] = cfg.get("account_id", "") or ""
     required = ["webhook_token"]
-    if target in ("ebk", "both"):
+    # Zugangsdaten: JEDES aktive Ziel muss konfiguriert sein (es ist
+    # in der Zuordnung auswaehlbar) - nicht nur das Hauptziel.
+    if "ebk" in active:
         required = ["ebk_url", "ebk_token", "ebk_account_id"] + required
-    if target in ("sparky", "both"):
+    if "sparky" in active:
         required = (["sparky_url", "sparky_user", "sparky_pass",
                      "sparky_account_id"] + required)
+    if "firefly" in active:
+        required = ["firefly_url", "firefly_token",
+                    "firefly_account_id"] + required
     if use_pp:
         required = ["paperless_url", "paperless_token"] + required
     for key in required:
@@ -5865,21 +7440,43 @@ def do_save(cfg):
         json.loads(cfg.get("category_map") or "[]")
     except json.JSONDecodeError as e:
         return {"ok": False, "error": "CATEGORY_MAP is not valid JSON: %s" % e}
+    # ezBookkeeping benoetigt je Buchung eine Kategorie: entweder eine
+    # Absender-Regel (CATEGORY_MAP) oder einen Standard. Die Bruecke
+    # verweigert sonst den Start (Restart-Schleife) - genau wie hier.
+    # Sparky/Firefly kommen ohne Kategorie aus, dort gilt die Pruefung
+    # nicht.
+    if "ebk" in active:
+        try:
+            has_rules = bool(json.loads(cfg.get("category_map") or "[]"))
+        except json.JSONDecodeError:
+            has_rules = False
+        if not str(cfg.get("default_category") or "").strip() and not has_rules:
+            return {"ok": False,
+                    "error": "ezBookkeeping needs a default category or at"
+                             " least one sender rule - pick a category on"
+                             " the booking page (Settings -> Services ->"
+                             " ezBookkeeping)"}
     try:
         float(str(cfg.get("max_booking_eur") or "0").strip().replace(",", "."))
     except ValueError:
         return {"ok": False, "error": "max_booking_eur must be a number (0 = off)"}
     if use_pp and cfg["paperless_url"] and not cfg["paperless_url"].startswith("http"):
         cfg["paperless_url"] = "http://" + cfg["paperless_url"]
-    if not cfg["ebk_url"].startswith("http"):
+    if "ebk" in active and cfg["ebk_url"] and \
+            not cfg["ebk_url"].startswith("http"):
         cfg["ebk_url"] = "https://" + cfg["ebk_url"]
     if use_pp:
         cfg["paperless_url"] = cfg["paperless_url"].rstrip("/")
-    cfg["ebk_url"] = cfg["ebk_url"].rstrip("/")
-    if target != "ebk":
+    if "ebk" in active:
+        cfg["ebk_url"] = cfg["ebk_url"].rstrip("/")
+    if "sparky" in active and cfg["sparky_url"]:
         if not cfg["sparky_url"].startswith("http"):
             cfg["sparky_url"] = "http://" + cfg["sparky_url"]
         cfg["sparky_url"] = cfg["sparky_url"].rstrip("/")
+    if "firefly" in active and cfg["firefly_url"]:
+        if not cfg["firefly_url"].startswith("http"):
+            cfg["firefly_url"] = "http://" + cfg["firefly_url"]
+        cfg["firefly_url"] = cfg["firefly_url"].rstrip("/")
     # TLS wie beim Verbindungstest: Adressen, die das Zertifikat nicht
     # abdeckt (z.B. IP statt Hostname), auf den Zertifikatsnamen umschreiben
     # (inkl. /etc/hosts-Eintrag und CA-Bundle), damit der Dienst nie eine
@@ -5890,16 +7487,22 @@ def do_save(cfg):
         if more:
             notes.extend(more)
         cfg["paperless_url"] = fixed_url
-    fixed_url, more = resolve_tls(cfg["ebk_url"])
-    if more:
-        notes.extend(more)
-    cfg["ebk_url"] = fixed_url
-    if target != "ebk" and cfg["sparky_url"]:
+    if "ebk" in active:
+        fixed_url, more = resolve_tls(cfg["ebk_url"])
+        if more:
+            notes.extend(more)
+        cfg["ebk_url"] = fixed_url
+    if "sparky" in active and cfg["sparky_url"]:
         fixed_url, more = resolve_tls(cfg["sparky_url"])
         if more:
             notes.extend(more)
         cfg["sparky_url"] = fixed_url
-    cfg.setdefault("tag_name", "Paperless")
+    if "firefly" in active and cfg["firefly_url"]:
+        fixed_url, more = resolve_tls(cfg["firefly_url"])
+        if more:
+            notes.extend(more)
+        cfg["firefly_url"] = fixed_url
+    cfg.setdefault("tag_name", tag_name_read())
     cfg.setdefault("default_category", "")
     cfg.setdefault("sparky_default_category",
                    env_read("SPARKY_DEFAULT_CATEGORY") or "")
@@ -5926,6 +7529,30 @@ def do_save(cfg):
                    (env_read("MAILIMPORT_UNSEEN_ONLY") or "true").lower() in ("1", "true", "yes", "on"))
     cfg.setdefault("mailimport_mode", env_read("MAILIMPORT_MODE") or "auto")
     cfg.setdefault("mailimport_since_days", env_read("MAILIMPORT_SINCE_DAYS") or "7")
+    # Info-Mail (Protokoll): wird auf der Mail-Seite gepflegt und muss
+    # das Speichern der Dienste-Konfiguration unveraendert ueberstehen.
+    cfg.setdefault("digest_freq", env_read("DIGEST_FREQ") or "never")
+    cfg.setdefault("digest_bookings",
+                   (env_read("DIGEST_BOOKINGS") or "false").lower()
+                   in ("1", "true", "yes", "on"))
+    cfg.setdefault("digest_stats",
+                   (env_read("DIGEST_STATS") or "false").lower()
+                   in ("1", "true", "yes", "on"))
+    cfg.setdefault("digest_updates",
+                   (env_read("DIGEST_UPDATES") or "false").lower()
+                   in ("1", "true", "yes", "on"))
+    cfg.setdefault("digest_log",
+                   (env_read("DIGEST_LOG") or "false").lower()
+                   in ("1", "true", "yes", "on"))
+    # Buchungsbelege (Bilder an ezBookkeeping-Buchungen): kommt mit dem
+    # Booking-Reiter/Assistent mit oder bleibt unveraendert. Wirkt nur
+    # mit https-EBK-URL - das prueft der Brueckendienst zur Laufzeit
+    # selbst (unverschlusselt werden keine Belege versendet).
+    cfg.setdefault("ebk_attachments",
+                   (env_read("EBK_ATTACHMENTS") or "false").lower()
+                   in ("1", "true", "yes", "on"))
+    cfg["ebk_attachments"] = str(cfg.get("ebk_attachments")).lower() in (
+        "1", "true", "yes", "on")
     # Auto-Update-Einstellungen bleiben beim Speichern der Dienste-
     # Konfiguration unveraendert (aktuellen .env-Stand uebernehmen;
     # geaendert werden sie ueber /api/autoupdate).
@@ -5983,12 +7610,86 @@ def do_test(keep):
     target = (env_read("BOOKING_TARGET") or "ebk").strip().lower()
     if target == "sparky":
         return do_test_sparky(result, keep)
+    if target == "firefly":
+        return do_test_firefly(result, keep)
     if target == "both":
         result = do_test_ebk(result, keep)
         if not result.get("error"):
             result = do_test_sparky(result, keep)
         return result
+    if target == "ebk_firefly":
+        result = do_test_ebk(result, keep)
+        if not result.get("error"):
+            result = do_test_firefly(result, keep)
+        return result
+    if target == "sparky_firefly":
+        result = do_test_sparky(result, keep)
+        if not result.get("error"):
+            result = do_test_firefly(result, keep)
+        return result
+    if target == "all":
+        # Parallele Ziele: alle drei testen; beim ersten Fehler stoppen
+        # (die Meldung nennt das betroffene Ziel).
+        for fn in (do_test_ebk, do_test_sparky, do_test_firefly):
+            result = fn(result, keep)
+            if result.get("error"):
+                return result
+        return result
     return do_test_ebk(result, keep)
+
+
+def do_test_firefly(result, keep):
+    """Firefly-III-Verbindungstest: 0.01 EUR-Testbuchung (Withdrawal)
+    auf FIREFLY_ACCOUNT_ID. Ohne 'keep' wird sie sofort wieder
+    geloescht (Firefly III bietet DELETE /transactions/{id}).
+    Fehlende Kategorie legt Firefly III selbst an."""
+    url = env_read("FIREFLY_URL")
+    token = env_read("FIREFLY_TOKEN")
+    acc = env_read("FIREFLY_ACCOUNT_ID")
+    if not url or not token:
+        result["error"] = ("Firefly III is not configured "
+                           "(FIREFLY_URL/FIREFLY_TOKEN)")
+        return result
+    if not acc:
+        result["error"] = "No expense account configured (FIREFLY_ACCOUNT_ID)"
+        return result
+    auth = {"Authorization": "Bearer " + token}
+    cat = (env_read("FIREFLY_DEFAULT_CATEGORY")
+           or env_read("EBK_DEFAULT_CATEGORY"))
+    tx = {"type": "withdrawal",
+          "date": time.strftime("%Y-%m-%dT%H:%M:%S"),
+          "amount": "0.01",
+          "description": "paperledger connection test",
+          "source_id": acc,
+          "destination_name": "Paperledger",
+          "tags": ["paperledger"]}
+    if cat:
+        tx["category_name"] = cat
+    st, body = call_api("POST", url + "/api/v1/transactions", auth,
+                        {"transactions": [tx]})
+    # Firefly III antwortet je nach Version mit 'data' als Objekt
+    # (die angelegte Transaktion) ODER als Liste - beide akzeptieren.
+    data = body.get("data") if isinstance(body, dict) else None
+    if isinstance(data, dict):
+        first = data
+    elif isinstance(data, list) and data and isinstance(data[0], dict):
+        first = data[0]
+    else:
+        first = {}
+    txid = first.get("id")
+    if st != 200 or not txid:
+        detail = ""
+        if isinstance(body, dict):
+            detail = str(body.get("message") or "")[:200]
+        result["error"] = ("Test booking failed (HTTP %s)%s"
+                           % (st, ": " + detail if detail else ""))
+        return result
+    result["firefly_booked_id"] = str(txid)
+    if not keep:
+        st, _ = call_api("DELETE",
+                         url + "/api/v1/transactions/" + str(txid), auth)
+        result["deleted"] = bool(st in (200, 204))
+    return result
 
 
 def do_test_ebk(result, keep):
@@ -5997,6 +7698,11 @@ def do_test_ebk(result, keep):
     acc = env_read("EBK_ACCOUNT_ID")
     def_cat = env_read("EBK_DEFAULT_CATEGORY")
     tz = env_read("EBK_TIMEZONE") or "Europe/Berlin"
+    if not ebk_url:
+        # Klarer Fehler statt Absturz: ohne EBK_URL wuerde der
+        # Kategorien-Abruf eine ungueltige URL bauen.
+        result["error"] = "ezBookkeeping is not configured (EBK_URL)"
+        return result
     auth = {"Authorization": "Bearer " + ebk_tok, "X-Timezone-Name": tz}
     cat_id = None
     st, body = call_api("GET", ebk_url + "/api/v1/transaction/categories/list.json", auth)
@@ -6069,16 +7775,16 @@ def do_log():
     paperledger) MERGED with the journal of the transient update unit
     (paperledger-update) - so update runs (downloads, health check,
     "Update complete") show up in the activity log as well. Only what
-    paperledger itself logged - nothing is read from Paperless-ngx or
-    ezBookkeeping.
+    paperledger itself logged - nothing is read from the connected
+    services.
     """
     out = {"ok": False, "items": [], "dry_run": None}
     out["dry_run"] = (env_read("DRY_RUN") or "true").lower() != "false"
-    if (env_read("BOOKING_TARGET") or "ebk").strip().lower() == "sparky":
-        if not env_read("SPARKY_URL"):
-            out["error"] = "not configured yet"
-            return out
-    elif not env_read("EBK_URL"):
+    # Aktivitaets-Log: ist IRGENDEIN Buchungsziel konfiguriert, reicht
+    # das (firefly-only-Anlagen haetten sonst kein Log - der alte Check
+    # verlangte pauschal EBK_URL).
+    if not (env_read("EBK_URL") or env_read("SPARKY_URL")
+            or env_read("FIREFLY_URL")):
         out["error"] = "not configured yet"
         return out
     try:
@@ -6110,6 +7816,12 @@ def do_log():
             continue
         msg = ent.get("MESSAGE")
         if not isinstance(msg, str) or not msg.strip():
+            continue
+        # journald-Meta-Rauschen wegfiltern: das Abfragen der transienten
+        # Update-Unit (paperledger-update existiert nur WAEHREND eines
+        # Web-Updates als /run/systemd/transient/...-Datei) loggt journald
+        # selbst als 'Failed to open ...' - das ist kein Dienst-Fehler.
+        if "/run/systemd/transient/" in msg and "Failed to open" in msg:
             continue
         ts = None
         try:
@@ -6221,7 +7933,7 @@ def do_logexport():
     head = [
         "# paperledger log export",
         "# version: %s" % app_version(),
-        "# channel: %s" % (env_read("UPDATE_CHANNEL") or "main"),
+        "# channel: %s" % (current_channel()),
         "# dry_run: %s" % r.get("dry_run"),
         "# created: %s" % now,
         "# IP addresses, hostnames/domains and e-mail addresses are",
@@ -6279,6 +7991,25 @@ color:#fff;font:inherit;cursor:pointer;margin-top:10px}
 button.sec{background:var(--tag);color:var(--tx)}
 button.sec.on{border:1px solid var(--acc);color:var(--tx)}
 button.dng{background:var(--err);color:#fff}
+/* Ziel-Mehrfachauswahl in der Absender-Tabelle */
+.msWrap{position:relative}
+button.msBtn{width:100%;text-align:left;background:var(--card);color:var(--tx);
+  border:1px solid var(--line);padding:0 10px;font-size:13px;
+  height:34px;box-sizing:border-box}
+.fltRow td{border:0;padding:0 6px 10px 0}
+.fltRow input[type=text]{height:34px;box-sizing:border-box;padding:0 10px}
+.msPanel{position:absolute;left:0;top:calc(100% + 4px);z-index:40;min-width:190px;
+  background:var(--card);border:1px solid var(--line);border-radius:8px;
+  padding:6px;box-shadow:0 8px 22px rgba(0,0,0,.45)}
+.msOpt{display:flex;gap:8px;align-items:center;padding:5px 8px;border-radius:6px;
+  cursor:pointer;white-space:nowrap;font-size:13px}
+.msOpt:hover{background:var(--bg)}
+.msOff{color:var(--dim);text-align:center}
+/* Felder je Ziel untereinander (statt je Ziel 2 Spalten) */
+.tgtFields{min-width:0}
+.tgtLine{display:flex;gap:6px;align-items:center;margin:3px 0}
+.tgtLine select{flex:1;min-width:90px}
+.tgtName{flex:0 0 auto;min-width:86px;font-size:12px;color:var(--dim)}
 .setnav{margin-bottom:4px;display:flex;gap:8px;flex-wrap:wrap}
 .setnav>div{flex:0 1 auto;min-width:0}
 .setnav button{padding:7px 12px;margin-top:0}
@@ -6350,11 +8081,18 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     <div><button class="sec" id="navGeneral"></button></div>
     <div><button class="sec" id="navAccounts"></button></div>
     <div><button class="sec" id="navMail"></button></div>
-    <div><button class="sec" id="navMailImport"></button></div>
-    <div><button class="sec" id="navPaperless"></button></div>
-    <div><button class="sec" id="navEbk"></button></div>
+    <div><button class="sec" id="navServices"></button></div>
     <div><button class="sec" id="navBackup"></button></div>
     <div><button class="sec" id="navUpdates"></button></div>
+  </div>
+  <div class="setnav hidden" id="svcNav" style="margin:0 0 12px 0">
+    <div><button class="sec" id="svcSel"></button></div>
+    <div><button class="sec" id="svcMap"></button></div>
+    <div><button class="sec" id="svcMailImport"></button></div>
+    <div><button class="sec" id="svcPaperless"></button></div>
+    <div><button class="sec" id="svcEbk"></button></div>
+    <div><button class="sec" id="svcSparky"></button></div>
+    <div><button class="sec" id="svcFirefly"></button></div>
   </div>
   <div id="pageGeneral">
   <div class="row">
@@ -6366,8 +8104,21 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <input type="text" id="warnDays" style="max-width:110px"></div>
   </div>
   <hr>
-  <button class="dng hidden" id="rstOpen"></button>
-  <div class="hint" id="rstHint"></div>
+  <h4 id="genBookLbl"></h4>
+  <div class="row">
+    <div><label id="tzLbl"></label><input type="text" id="genTz" style="max-width:180px"></div>
+  </div>
+  <div class="hint" id="tzHintEl"></div>
+  <div class="row">
+    <div><label id="maxLbl"></label><input type="text" id="genMax" style="max-width:110px"></div>
+  </div>
+  <div class="hint" id="maxHintEl"></div>
+  <div class="check"><input type="checkbox" id="genDry"><label style="margin:0" for="genDry" id="dryLbl"></label></div>
+  <div class="check"><input type="checkbox" id="genStrict"><label style="margin:0" for="genStrict" id="strictLbl"></label></div>
+  <div class="check"><input type="checkbox" id="genAtt"><label style="margin:0" for="genAtt" id="attLbl"></label></div>
+  <div class="hint" id="attHintEl"></div>
+  <button class="sec" id="genSave"></button>
+  <div class="status" id="genSaveStatus"></div>
   </div>
   <div class="hidden" id="pageUpdates">
   <div class="row">
@@ -6433,6 +8184,18 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <div><label id="lblImapUser"></label><input type="text" id="mImapUser" autocomplete="off"></div>
       <div><label id="lblImapPass"></label><input type="password" id="mImapPass" autocomplete="new-password"></div>
     </div>
+    <h3 id="digLbl"></h3>
+    <div class="hint" id="digHint"></div>
+    <div class="row">
+      <div><label id="digFreqLbl"></label>
+        <select id="digFreq"><option value="never" id="digFreqNever"></option><option value="daily" id="digFreqDaily"></option><option value="weekly" id="digFreqWeekly"></option><option value="monthly" id="digFreqMonthly"></option></select></div>
+    </div>
+    <div class="check"><input type="checkbox" id="digBookings"><label style="margin:0" for="digBookings" id="digBookingsLbl"></label></div>
+    <div class="check"><input type="checkbox" id="digStats"><label style="margin:0" for="digStats" id="digStatsLbl"></label></div>
+    <div class="check"><input type="checkbox" id="digUpdates"><label style="margin:0" for="digUpdates" id="digUpdatesLbl"></label></div>
+    <div class="check"><input type="checkbox" id="digLog"><label style="margin:0" for="digLog" id="digLogLbl"></label></div>
+    <div id="digTestBox" class="hidden"><button class="sec" id="digTest"></button></div>
+    <div class="status" id="digStatus"></div>
     <div class="row" style="margin-top:10px">
       <div><button class="sec" id="mailSave"></button></div>
       <div><button class="sec" id="mailTest"></button></div>
@@ -6442,7 +8205,6 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
   </div>
   <div class="hidden" id="pageMailImport">
     <div class="hint" id="miHint" style="margin-top:0"></div>
-    <div class="check"><input type="checkbox" id="miEnabled"><label style="margin:0" for="miEnabled" id="miEnabledLbl"></label></div>
     <div class="row">
       <div><label id="miIntervalLbl"></label><input type="text" id="miInterval" style="max-width:110px"></div>
       <div><label id="miSinceLbl"></label><input type="text" id="miSince" style="max-width:110px"></div>
@@ -6458,12 +8220,17 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     <div class="row" style="margin-top:10px">
       <div><button class="sec" id="miSave"></button></div>
       <div><button class="sec" id="miTest"></button></div>
+      <div id="miForceBox" class="hidden"><button class="sec" id="miForce"></button></div>
     </div>
     <div class="status" id="miStatus"></div>
     <div id="miResults" class="status"></div>
   </div>
+  <div class="hidden" id="pageSvcSel"><div id="selPageBody"></div></div>
   <div class="hidden" id="pagePaperless"><div id="ppPageBody"></div></div>
-  <div class="hidden" id="pageEbk"><div id="ebkPageBody"></div></div>
+  <div class="hidden" id="pageSvcEbk"><div id="ebkSvcBody"></div></div>
+  <div class="hidden" id="pageSvcSparky"><div id="spSvcBody"></div></div>
+  <div class="hidden" id="pageSvcFirefly"><div id="ffSvcBody"></div></div>
+  <div class="hidden" id="pageSvcMap"><div id="mapSvcBody"></div></div>
   <div class="hidden" id="pageBackup">
     <div class="hint" id="buHint" style="margin-top:0"></div>
     <div class="row" style="margin-top:10px">
@@ -6472,6 +8239,9 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
     </div>
     <div class="status" id="buStatus"></div>
     <div id="buList" class="status"></div>
+    <hr>
+    <button class="dng hidden" id="rstOpen"></button>
+    <div class="hint" id="rstHint"></div>
   </div>
   <div class="hidden" id="pageAccounts">
     <h3 id="lblAcctSelf"></h3>
@@ -6543,6 +8313,13 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <button class="sec" id="updGo" disabled></button>
     </div>
   </div>
+  <div class="modal hidden" id="aboutModal">
+    <div class="mcard">
+      <h2 id="aboutTitle"></h2>
+      <div id="aboutBody" style="max-height:60vh;overflow:auto;font-size:0.95em"></div>
+      <button class="sec" id="aboutClose"></button>
+    </div>
+  </div>
   <div class="modal hidden" id="rstModal">
     <div class="mcard">
       <h2 id="rstTitle"></h2>
@@ -6587,9 +8364,9 @@ const PAGE_CHANNEL = "__PL_CHANNEL__";
 const I18N = {
 de: {
   alpha: "BETA-SOFTWARE (v__PL_VERSION__) - IN TESTPHASE.",
-  alpha_text: "Dieses Projekt befindet sich in der Beta-Phase: die Kernfunktionen stehen, Fehler sind dennoch m\u00f6glich. Die Br\u00fccke kann falsche, fehlende oder doppelte Buchungen erzeugen - pr\u00fcfe die Buchungen mit dem Tag 'Paperless', bevor du den Monat abschlie\u00dft.",
+  alpha_text: "Dieses Projekt befindet sich in der Beta-Phase: die Kernfunktionen stehen, Fehler sind dennoch m\u00f6glich. Die Br\u00fccke kann falsche, fehlende oder doppelte Buchungen erzeugen - pr\u00fcfe die Buchungen mit dem Tag 'paperledger', bevor du den Monat abschlie\u00dft.",
   nightly_alpha: "NIGHTLY-BUILD (v__PL_VERSION__) - WENIGER GETESTET.",
-  nightly_alpha_text: "Dies ist ein automatischer Test-Build aus dem Nightly-Kanal: weniger getestet als die Main-Version. Die Br\u00fccke kann falsche, fehlende oder doppelte Buchungen erzeugen - pr\u00fcfe die Buchungen mit dem Tag 'Paperless', bevor du den Monat abschlie\u00dft.",
+  nightly_alpha_text: "Dies ist ein automatischer Test-Build aus dem Nightly-Kanal: weniger getestet als die Main-Version. Die Br\u00fccke kann falsche, fehlende oder doppelte Buchungen erzeugen - pr\u00fcfe die Buchungen mit dem Tag 'paperledger', bevor du den Monat abschlie\u00dft.",
   subtitle: "Einrichtung (Paperless-ngx &#8594; ezBookkeeping)",
   rst_btn: "Zurücksetzen",
   rst_title: "Einrichtung zurücksetzen",
@@ -6621,7 +8398,7 @@ de: {
   au_monthly: "Monatlich (jeweils am 1.)",
   au_time: "Uhrzeit (HH:MM)",
   au_nightly_lbl: "Auto-Updates auch im Nightly-Kanal",
-  au_nightly_hint: "Achtung: Nightly-Builds sind weniger getestet. Mit diesem Schalter installiert der Timer automatisch neue Nightly-Versionen - pr\u00fcfe danach deine Buchungen (Tag 'Paperless'). Ohne den Schalter passiert auf dem Nightly-Kanal nichts.",
+  au_nightly_hint: "Achtung: Nightly-Builds sind weniger getestet. Mit diesem Schalter installiert der Timer automatisch neue Nightly-Versionen - pr\u00fcfe danach deine Buchungen (Tag 'paperledger'). Ohne den Schalter passiert auf dem Nightly-Kanal nichts.",
   au_saved: "Gespeichert - der systemd-Timer wurde angepasst.",
   au_timer_fail: "Hinweis: der Timer konnte im Container nicht neu geschrieben werden - beim n\u00e4chsten 'update'-Lauf wird er nachinstalliert.",
   au_next: "Geplanter n\u00e4chster Lauf: {t}.",
@@ -6633,7 +8410,7 @@ de: {
   ver_available: "Neue Version verf\u00fcgbar: {i} -> {r}. Mit 'Update durchf\u00fchren' direkt hier installieren (oder 'update' in der Container-Konsole).",
   main_btn: "Zur letzten Main-Version wechseln",
   dg_title: "Zur letzten stabilen Version wechseln?",
-  dg_text: "Der Update-Kanal wird auf Main gestellt und der n\u00e4chste 'update'-Lauf im Container installiert die letzte stabile Version - auch wenn sie \u00e4lter ist als die installierte Nightly (Downgrade). Funktionen j\u00fcngerer Nightly-Versionen k\u00f6nnen danach fehlen oder sich anders verhalten. Es wird automatisch ein Backup angelegt und bei einem Fehler zur\u00fcckgerollt; Buchungen in ezBookkeeping werden nicht ver\u00e4ndert. Der Wechsel wird nicht automatisch ausgef\u00fchrt: Starte danach das Update \u00fcber 'Update durchf\u00fchren' auf dieser Seite (oder 'update' in der Container-Konsole).",
+  dg_text: "Der Update-Kanal wird auf Main gestellt und der n\u00e4chste 'update'-Lauf im Container installiert die letzte stabile Version - auch wenn sie \u00e4lter ist als die installierte Nightly (Downgrade). Funktionen j\u00fcngerer Nightly-Versionen k\u00f6nnen danach fehlen oder sich anders verhalten. Es wird automatisch ein Backup angelegt und bei einem Fehler zur\u00fcckgerollt; Buchungen in den Buchungszielen werden nicht ver\u00e4ndert. Der Wechsel wird nicht automatisch ausgef\u00fchrt: Starte danach das Update \u00fcber 'Update durchf\u00fchren' auf dieser Seite (oder 'update' in der Container-Konsole).",
   dg_chk: "Ich m\u00f6chte bewusst zur stabilen Version zur\u00fcckkehren (Downgrade durchf\u00fchren)",
   dg_cancel: "Abbrechen",
   dg_go: "Wechsel durchf\u00fchren",
@@ -6643,7 +8420,7 @@ de: {
   upd_text: "Aktualisiert auf Version {r} (Kanal: {c}). Ablauf: Dateien laden, Syntax pr\u00fcfen, Backup anlegen, Dienste neu starten, Health-Check - bei einem Fehler wird automatisch zur\u00fcckgerollt. W\u00e4hrend des Neustarts verliert diese Seite kurz die Verbindung, das Update l\u00e4uft im Container weiter.",
   upd_chg: "Changelog (neue Abschnitte):",
   upd_nochg: "(Changelog nicht erreichbar)",
-  upd_night: "Ich verstehe: Nightly-Builds sind weniger getestet. Ich pr\u00fcfe danach meine Buchungen (Tag 'Paperless').",
+  upd_night: "Ich verstehe: Nightly-Builds sind weniger getestet. Ich pr\u00fcfe danach meine Buchungen (Tag 'paperledger').",
   upd_start: "Update starten",
   upd_close: "Schlie\u00dfen",
   upd_started: "Update gestartet - Protokoll:",
@@ -6663,20 +8440,45 @@ de: {
   pw_repeat: "Passwort wiederholen",
   create_btn: "Konto anlegen",
   logout: "Abmelden",
-  steps: ["Dienste", "Buchung", "Speichern", "Test &amp; Arbeitsablauf"],
+  steps: ["Dienste", "Buchung", "Speichern", "Test & Arbeitsablauf"],
   use_title: "Welche Dienste soll PaperLedger nutzen?",
   use_pp_lbl: "Paperless-ngx einrichten (Dokumente &#8594; Buchungen \u00fcber den Webhook)",
   use_pp_toggle: "Paperless-ngx nutzen",
   use_mi_lbl: "Mail-Import einrichten (Rechnungen aus dem Postfach buchen)",
-  use_tgt_note: "Das ausgew\u00e4hlte Buchungsziel erh\u00e4lt die Buchungen aus Paperless-ngx und dem Mail-Import. Beim Umschalten bleiben die Zugangsdaten beider Dienste erhalten.",
-  nav_booking: "Buchhaltung",
+  sel_save_hint: "Die Buchungsziele erhalten die erkannten Buchungen aus den ausgew\u00e4hlten Quellen. Beim Umschalten bleiben die Zugangsdaten aller Dienste erhalten.",
+  sel_tgt_none: "Mindestens ein Buchungsziel muss ausgew\u00e4hlt sein.",
+  src_lbl: "Quellen",
+  dst_lbl: "Ziele (Buchhaltung)",
   tgt_lbl: "Buchungsziel",
   tgt_ebk: "ezBookkeeping (API-Token)",
   tgt_sparky: "SparkyBudget (Web-Login)",
-  tgt_both: "beide (parallel buchen)",
-  tgt_std: "wie Standard",
+  ff_soon: "Kommt bald (Work in Progress) - Felder sind gesperrt.",
+  ff_note: "In Arbeit (Coming soon): Actual Budget, Nextcloud (Import-Quelle), direkter PDF-/Foto-Import. Diese Funktionen werden nach und nach freigeschaltet.",
+  ff_tok_lbl: "Personal Access Token (PAT)",
+  ff_hint: "Token in Firefly III erstellen: oben rechts auf den Benutzer -> \"Remote access and tokens\" -> im Abschnitt \"Personal Access Tokens\" auf \"Create new token\" (Name frei wählbar, Token nur einmal sichtbar). Firefly III bucht als Withdrawal auf das gewählte Konto, der Absender wird als Gegenkonto angelegt.",
+  ff_acc_lbl: "Konto f\u00fcr Ausgaben (FIREFLY_ACCOUNT_ID)",
+  ff_defcat_lbl: "Standard-Kategorie (Firefly III)",
+  ff_ok: "Firefly III verbunden: {a} Konten, {c} Kategorien.",
+  tgt_std: "Standard",
   tgt_col: "Ziel",
-  sp_cat_col: "Kategorie (SparkyBudget)",
+  cat_acc_lbl: "Kategorie & Konto je Ziel",
+  filter_senders_lbl: "Absender filtern",
+  filter_tgt_lbl: "Ziel-Filter",
+  filter_all: "alle Ziele",
+  prim_lbl: "Hauptziel (Standard-Ziel für Absender ohne eigene Zuordnung)",
+  err_prim_active: "Das Hauptziel muss eines der aktiven Ziele sein.",
+  err_no_subcat: "Keine Ausgabe-Unterkategorie in ezBookkeeping gefunden. Buchungen benötigen eine Unterkategorie (z. B. 'Ausgaben > Verschiedenes' unter einer Hauptkategorie) - lege zuerst eine in ezBookkeeping an.",
+  err_sparky_nocfg: "SparkyBudget ist nicht konfiguriert (SPARKY_URL)",
+  err_sparky_login: "SparkyBudget-Login fehlgeschlagen: {d}",
+  err_sparky_acc: "Konto '{a}' wurde in SparkyBudget nicht gefunden (vorhanden: {d})",
+  err_sparky_noacc: "Kein Buchungskonto konfiguriert (SPARKY_ACCOUNT_ID)",
+  err_testbook_d: "Testbuchung fehlgeschlagen: {d}",
+  err_testbook_http: "Testbuchung fehlgeschlagen (HTTP {s})",
+  err_testbook_http_d: "Testbuchung fehlgeschlagen (HTTP {s}): {d}",
+  err_paperless_http: "Paperless konnte nicht gelesen werden (HTTP {s})",
+  err_firefly_nocfg: "Firefly III ist nicht konfiguriert (FIREFLY_URL/FIREFLY_TOKEN)",
+  err_firefly_noacc: "Kein Ausgaben-Konto konfiguriert (FIREFLY_ACCOUNT_ID)",
+  err_ebk_nocfg: "ezBookkeeping ist nicht konfiguriert (EBK_URL)",
   sp_acc_lbl: "Konto f\u00fcr Ausgaben (SPARKY_ACCOUNT_ID)",
   sp_defcat_lbl: "Standard-Unterkategorie (SparkyBudget)",
   sparky: "SparkyBudget",
@@ -6687,7 +8489,7 @@ de: {
   acc_lbl_sparky: "Konto f\u00fcr Ausgaben (SparkyBudget)",
   cat_hint_sparky: "SparkyBudget arbeitet mit <b>Unterkategorien</b> - die Buchung setzt die Unterkategorie direkt, der Payee ist der Absender.",
   ct_sparky_nodel: "Testbuchung bleibt in SparkyBudget sichtbar (kein L\u00f6sch-Endpunkt) - bei Bedarf dort entfernen.",
-  use_mi_note: "Mail-Konto und Import-Regeln richtest du nach dem Speichern ein: Einstellungen &#8594; Mail (Postfach) und Einstellungen &#8594; Mail-Import (Regeln). Der Haken aktiviert den Import bereits; Absender/Keywords bleiben dabei als Ein-/Aus-Schalter ohne Datenverlust umstellbar.",
+  use_mi_note: "Mail-Konto und Import-Regeln richtest du nach dem Speichern ein: Einstellungen &#8594; Mail (Postfach) und Einstellungen &#8594; Dienste &#8594; Mail-Import (Regeln). Der Haken aktiviert den Import bereits; Absender/Keywords bleiben dabei als Ein-/Aus-Schalter ohne Datenverlust umstellbar.",
   nav_pp: "Paperless-ngx",
   nav_ebk: "ezBookkeeping",
   op_test: "Testfunktionen",
@@ -6700,8 +8502,8 @@ de: {
   hist_doc: "Dokument",
   hist_mail: "Mail",
   pp_off: "Deaktiviert - der Webhook bleibt inaktiv. Zugangsdaten und Einstellungen bleiben gespeichert; jederzeit wieder einschaltbar.",
-  sv_save: "Speichern &amp; Dienst neu starten",
-  ctest_btn_mail: "Verbindungstest ausf\u00fchren (0,01-EUR-Testbuchung in ezBookkeeping)",
+  sv_save: "Speichern & Dienst neu starten",
+  ctest_btn_mail: "Verbindungstest ausf\u00fchren (0,01-EUR-Testbuchung ins Buchungsziel)",
   bu_nav: "Backups",
   bu_hint: "Ein Backup enth\u00e4lt .env (Dienste + Token), setup.ini (Mail-Konto), setup.auth (Accounts) und state.db (Verlauf) als komprimierte Datei im Container - inklusive Geheimnisse, also nicht aus dem Container kopieren oder weitergeben. Vor jeder Wiederherstellung wird automatisch ein Sicherheits-Backup des aktuellen Zustands angelegt; die Br\u00fccke wird daf\u00fcr kurz neu gestartet.",
   bu_create: "Backup anlegen",
@@ -6720,7 +8522,7 @@ de: {
   bu_rename_title: "Umbenennen",
   bu_delete_title: "L\u00f6schen",
   note_title: "Update durchgef\u00fchrt",
-  note_text: "Version {f} wurde am {d} auf {t} aktualisiert (Kanal {c}). \u00dcberpr\u00fcfe im Zweifel deine Buchungen (Tag 'Paperless').",
+  note_text: "Version {f} wurde am {d} auf {t} aktualisiert (Kanal {c}). \u00dcberpr\u00fcfe im Zweifel deine Buchungen (Tag 'paperledger').",
   note_chg: "Changelog (seit der letzten Version):",
   scan_btn: "Netzwerk durchsuchen (optional)",
   scanning: "Durchsuche das lokale /24-Netzwerk ...",
@@ -6748,27 +8550,28 @@ de: {
   acc_lbl: "Konto f\u00fcr Ausgaben (EBK_ACCOUNT_ID)",
   defcat_lbl: "Standardkategorie f\u00fcr nicht zugeordnete Absender",
   cat_lbl: "Kategorie je Absender (statt CATEGORY_MAP-JSON)",
-  cat_load: "Absender aus Paperless-ngx laden",
-  cat_hint2: "Die Absender werden aus Paperless-ngx geladen; die Kategorie wird anhand des Namens automatisch vorgeschlagen und kann je Absender umgestellt werden. Zusätzlich kann hier je Absender ein abweichendes ezBookkeeping-Konto gewählt werden - Absender ohne Konto-Auswahl werden auf das oben gewhlte Standardkonto gebucht. (Bestehende manuelle Regeln aus der gespeicherten Kategorie-Zuordnung werden beim Laden automatisch angewendet.)",
-  cat_std: "(Standardkategorie)",
+  cat_load: "Absender erkennen",
+  cat_hint2: "Die Absender werden aus allen Quellen erkannt - Korrespondenten aus Paperless-ngx und Absender bereits gesehener Mails (auch ignorierte und nicht gebuchte). Die Kategorie wird anhand des Namens automatisch vorgeschlagen und kann je Absender umgestellt werden. Zusätzlich kann hier je Absender ein abweichendes ezBookkeeping-Konto gewählt werden - Absender ohne Konto-Auswahl werden auf das oben gewhlte Standardkonto gebucht. Je Absender l\u00e4sst sich auch ein abweichendes SparkyBudget-Konto w\u00e4hlen (Spalte 'Konto (SparkyBudget)'). (Bestehende manuelle Regeln aus der gespeicherten Kategorie-Zuordnung werden beim Laden automatisch angewendet.)",
+  cat_std: "(Standard)",
   cat_col_corr: "Absender",
-  cat_col_cat: "Kategorie",
-  acc_col: "Konto",
-  acc_std: "(Standardkonto)",
+  acc_std: "(Standard)",
   sum_acct: "Konten je Absender",
-  cat_none: "Keine Absender in Paperless-ngx gefunden.",
-  cat_need: "Zuerst beide Verbindungen testen (Schritt 1), dann die Absender laden.",
+  cat_none: "Keine Absender gefunden (weder Paperless-ngx noch bereits verarbeitete Mails).",
+  cat_need: "Zuerst die Verbindungen der aktiven Ziele testen (Schritt 1), dann die Absender laden.",
   cat_sugg: "Vorschläge",
   cat_all: "Alle Kategorien",
   tag_lbl: "Tag f\u00fcr automatische Buchungen",
+  tag_hint: "Basis-Tag aller Buchungen. Jede Buchung erh\u00e4lt zus\u00e4tzlich automatisch den Quellen-Tag: paperless oder mail.",
   reqtype_lbl: "Erforderlicher Dokumenttyp (optional)",
   tz_lbl: "Zeitzone",
   wtok_lbl: "Webhook-Token",
   wgen: "Webhook-Token erzeugen",
-  dry_lbl: "Mit DRY_RUN=true starten (nur loggen, nicht buchen)",
+  dry_lbl: "Demo-Modus (DRY_RUN=true): nur loggen, keine echten Buchungen",
   strict_lbl: "AMOUNT_STRICT (nur an Schl\u00fcsselw\u00f6rter gebundene Betr\u00e4ge)",
   max_lbl: "Maximalbetrag pro Buchung (EUR, 0 = aus)",
   max_hint: "Buchungen über diesem Betrag werden NICHT gebucht, sondern nur protokolliert - als Rückhalter gegen falsch erkannte Beträge.",
+  att_lbl: "Belege an ezBookkeeping-Buchungen anhängen",
+  att_hint: "Lädt das Rechnungs-PDF (Dokumente und Mail-Anhänge, bis zu 3 Seiten als JPG) bzw. ein Rendering der Mail (Betreff, Absender, Datum, Text) als Bild zur Buchung hoch. Benötigt poppler-utils im Container (Installer/update installieren es mit) und funktioniert NUR mit https-Adresse von ezBookkeeping - unverschlüsselt werden keine Belege versendet. Bei Fehlern wird ohne Beleg gebucht.",
   stat_line: "Buchungen gesamt: {n} (davon aus Mails: {m}) | Summe: {sum} EUR | Letzte: {last}",
   stat_disk: "Wenig Speicher: nur noch {g} GB frei.",
   save_btn: "Speichern und Br\u00fcckendienst starten",
@@ -6780,6 +8583,8 @@ de: {
   del_test_lbl: "0,01-EUR-Testbuchung danach wieder l\u00f6schen",
   ctest_btn: "Verbindungstest ausf\u00fchren (Paperless-Lesezugriff + 0,01-EUR-Testbuchung)",
   ctest_run: "Verbindungstest l\u00e4uft ...",
+  ctest_timeout: "Verbindungstest abgebrochen: keine Antwort vom Einrichtungsserver (Timeout nach 120 s). Bitte pr\u00fcfen, ob die Ziele erreichbar sind, und das Log kontrollieren.",
+  ctest_err: "Verbindungstest fehlgeschlagen:",
   ct_pp: "Paperless-Lesezugriff", ct_ok: "OK", ct_fail: "FEHLGESCHLAGEN",
   ct_book: "Testbuchung", ct_created: "erstellt (ID {i})", ct_del: "wieder gel\u00f6scht", ct_nodel: "NICHT gel\u00f6scht (bitte manuell entfernen)",
   cat_used: "Testbuchung nutzt Kategorie '{c}' (Standardkategorie nicht gesetzt oder keine Unterkategorie - erste verf\u00fcgbare Unterkategorie verwendet).",
@@ -6805,12 +8610,23 @@ de: {
   log_export: "Exportieren (anonymisiert)",
   log_export_hint: "L\u00e4dt das Protokoll als Textdatei herunter - IP-Adressen, Domains und E-Mail-Adressen werden automatisch anonymisiert ([IP-n], [Host-n], [E-Mail-n]).",
   log_none: "Noch keine Eintr\u00e4ge - der Dienst hat bisher keine Vorg\u00e4nge protokolliert.",
-  log_dry: "Achtung: Der Dienst l\u00e4uft im Dry-Run - es werden keine Buchungen erzeugt.",
+  log_dry: "Achtung: Der Dienst l\u00e4uft im Demo-Modus (DRY_RUN) - es werden keine Buchungen erzeugt.",
   log_cols: ["Zeit", "Vorgang"],
   mail_section: "Mail",
   set_back: "Schlie\u00dfen",
   nav_general: "Allgemein",
   nav_updates: "Updates",
+  nav_services: "Dienste",
+  svc_soon: "Kommt bald",
+  svc_sel: "Auswahl",
+  svc_map: "Zuordnung",
+  svc_actual: "Actual Budget",
+  sel_mi_note: "Der Schalter wird mit 'Speichern & Dienst neu starten' angewendet.",
+  sel_no_svc_note: "Der Schalter wird sofort gespeichert.",
+  gen_book_lbl: "Buchungs-Verhalten",
+  tz_hint: "Zeitzone für Buchungsdaten (z. B. Europe/Berlin).",
+  ab_hint: "Kommt bald (Work in Progress) - Felder sind gesperrt. Actual Budget als weiteres Buchungsziel (REST-Wrapper-Container, analog zu Firefly III).",
+  sel_hint: "Aktiviere hier, welche Dienste Paperledger nutzen soll, und wähle das Buchungsziel. Deaktivierte Dienste bleiben mit ihren Zugangsdaten gespeichert und erscheinen wieder, sobald sie aktiviert werden.",
   totp_hdr: "Zwei-Faktor-Authentifizierung (2FA)",
   totp_label: "2FA-Code (6 Stellen)",
   totp_on: "Aktivieren",
@@ -6851,6 +8667,19 @@ de: {
   mail_save: "Mail-Konto speichern",
   mail_test: "Testmail senden + IMAP pr\u00fcfen",
   mail_saved: "Gespeichert.",
+  dig_lbl: "Info-Mail (Protokoll)",
+  dig_hint: "Paperledger schickt dir automatisch eine Info-Mail an die Adresse aus 'Fehler-Mail an' (Feld oben). Sie fasst zusammen, was seit der letzten Mail passiert ist.",
+  dig_freq_lbl: "Häufigkeit",
+  dig_freq_never: "niemals",
+  dig_freq_daily: "täglich",
+  dig_freq_weekly: "wöchentlich",
+  dig_freq_monthly: "monatlich",
+  dig_bookings: "Protokoll gebuchter Rechnungen",
+  dig_stats: "Statistiken",
+  dig_updates: "durchgeführte und ausstehende Updates",
+  dig_log: "wichtige Log-Einträge (Warnungen/Fehler)",
+  dig_test: "Info-Mail jetzt senden (Test)",
+  dig_sent: "Info-Mail versendet an {a}.",
   mail_err: "Fehler beim Speichern des Mail-Kontos",
   mail_to: "Die Testmail geht an die Login-Adresse des PaperLedger-Kontos. SMTP legt bewusst keine Kopie im Ordner \u201eGesendet\u201c ab - pr\u00fcfe den Posteingang der Login-Adresse (und dort im Zweifel den Spam-Ordner). Ist ein Postfach (IMAP) konfiguriert, sucht der Test die Mail dort selbst.",
   pw_forgot: "Passwort vergessen?",
@@ -6887,16 +8716,16 @@ de: {
   perm_log: "Protokoll",
   perm_mailimport: "Mail-Import",
   mi_nav: "Mail-Import",
-  mi_hint: "Der Brückendienst prüft das Postfach im Intervall auf neue Rechnungsmails und bucht Betrag und Datum aus dem <b>Mailtext</b> direkt in ezBookkeeping (Kategorie und Konto je Absender, Dry-Run gilt auch hier). PDF-Anhänge werden je nach Modus nach Paperless-ngx hochgeladen. <b>Blacklist</b> und <b>Betreff-Keywords</b> schraenken ein, was verarbeitet wird - Keywords greifen immer, mit Standard-Begriffen als Voreinstellung.",
+  mi_hint: "Der Brückendienst prüft das Postfach im Intervall auf neue Rechnungsmails und bucht Betrag und Datum aus dem <b>Mailtext</b> direkt ins Buchungsziel (Kategorie und Konto je Absender, der Demo-Modus gilt auch hier). PDF-Anhänge werden je nach Modus nach Paperless-ngx hochgeladen. <b>Blacklist</b> und <b>Betreff-Keywords</b> schraenken ein, was verarbeitet wird - Keywords greifen immer, mit Standard-Begriffen als Voreinstellung.",
   mi_enabled: "Mail-Import aktivieren",
   mi_interval: "Prüf-Intervall in Sekunden (min. 60)",
   mi_mode: "Verarbeitung von PDF-Anhängen",
   mi_mode_auto: "Auto",
-  mi_mode_auto_tip: "PDF-Anhang wird nach Paperless-ngx hochgeladen (OCR + Workflow buchen); Mails ohne PDF werden aus dem Mailtext gebucht",
+  mi_mode_auto_tip: "PDF-Anhang wird nach Paperless-ngx hochgeladen (OCR + Workflow buchen); Mails ohne PDF werden aus dem Mailtext gebucht. Bei deaktiviertem Paperless-ngx wird der Betrag direkt aus dem PDF gelesen (sofern es Text enthält), sonst aus dem Mailtext.",
   mi_mode_text: "Nur Mailtext",
   mi_mode_text_tip: "Immer aus dem Mailtext buchen - PDF-Anhänge werden ignoriert",
   mi_mode_pdf: "Nur PDF-Anhang",
-  mi_mode_pdf_tip: "Nur Mails mit PDF-Anhang werden nach Paperless-ngx hochgeladen; Mails ohne Anhang werden übersprungen",
+  mi_mode_pdf_tip: "Nur Mails mit PDF-Anhang: werden nach Paperless-ngx hochgeladen (bei aktiviertem Paperless-ngx) bzw. direkt aus dem PDF-Text gebucht (bei deaktiviertem). Mails ohne Anhang oder ohne Text im PDF werden übersprungen.",
   mi_dbl_warn: "Achtung, mögliche Doppelbuchungen: Läuft Paperless-ngx parallel, kann dieselbe Rechnung als Dokument UND aus dem Postfach verarbeitet werden. Der Doppelungs-Hinweis (identischer Betrag innerhalb von 3 Tagen) erscheint dann in Protokoll und Buchungskommentar.",
   mi_r_uploaded: "PDF '{f}' nach Paperless-ngx hochgeladen - der Workflow übernimmt die Buchung",
   mi_r_wouldupload: "würde PDF '{f}' nach Paperless-ngx hochladen",
@@ -6907,6 +8736,20 @@ de: {
   mi_save: "Speichern",
   mi_saved: "Gespeichert - der Brückendienst wurde neu gestartet.",
   mi_test: "Letzte Mails analysieren (ohne Buchung)",
+  mi_force: "ALLE Mails verarbeiten (Test – ohne Dubletten-Schutz)",
+  mi_force_q: "Verarbeitet ALLE Mails im Postfach erneut – ohne Prüfung, ob sie schon gebucht wurden. Blacklist und Betreff-Keywords gelten weiterhin, aber es werden bewusst DOPPELTE Buchungen erzeugt. Wirklich fortfahren?",
+  di_title: "Direkt-Import (PDF/Foto)",
+  di_hint: "Kommt bald (Work in Progress) - Felder sind gesperrt. Rechnung als PDF oder Foto direkt hier hochladen, ganz ohne Paperless-ngx und Postfach.",
+  di_btn: "Hochladen",
+  nc_title: "Nextcloud-Import",
+  nc_hint: "Kommt bald (Work in Progress) - Felder sind gesperrt. Überwachter Nextcloud-Ordner als weitere Bezugsquelle für Rechnungs-PDFs (WebDAV).",
+  nc_url_lbl: "Nextcloud-URL",
+  nc_folder_lbl: "Ordner",
+  about_btn: "Info",
+  about_close: "Schließen",
+  about_title: "Über Paperledger",
+  about_body: "<b>Version:</b> {version} (Kanal: {channel})<br><b>Code &amp; Dokumentation:</b> <a href='https://github.com/Athanasie/paperledger' target='_blank'>github.com/Athanasie/paperledger</a><br><b>Community &amp; Support:</b> <a href='https://discord.gg/xyuwy6znat' target='_blank'>discord.gg/xyuwy6znat</a><hr><b>Datenschutz:</b> Alle Daten bleiben im Container. Es gibt keine Verbindung zu Entwicklern oder Dritten - die einzige Kommunikation läuft zwischen deinen eigenen Diensten (Paperless-ngx, Buchhaltung, Mailserver). Kein Tracking, keine Fehlerberichte nach außen.<br><br><b>Status:</b> Beta-Software. Die Kernfunktionen stehen, aber es können falsche, fehlende oder doppelte Buchungen entstehen - prüfe die Buchungen mit dem Tag 'paperledger', bevor du den Monat abschließt. Keine Garantie; Details in der LICENSE-Datei.<br><br><b>Lizenzen und Danksagung:</b><ul><li>Paperledger (paperledger.py, Installer, Tests, Dokumentation): MIT-Lizenz, Copyright (c) 2026 Athanasie - vollständiger Text in der LICENSE-Datei im Repository</li><li>Python-Standardbibliothek: PSF-Lizenz, Python Software Foundation</li><li>poppler-utils (PDF-Verarbeitung im Container): GPL-2.0, The Poppler Developers</li><li>ezBookkeeping, SparkyBudget, Paperless-ngx, Firefly III, Nextcloud sind eigenständige Projekte ihrer jeweiligen Inhaber; Paperledger ist nicht mit ihnen verbunden</li><li>Der gesamte Code und die gesamte Dokumentation dieses Projekts wurden vollständig von einem KI-Assistenten erstellt (Mistral AI, Agent 'Mistral Vibe'); Details in der NOTICE-Datei im Repository</li></ul>",
+  mi_forced: "{n} Mail(s) geprüft, {m} gebucht.",
   mi_tested: "{n} Mail(s) analysiert - nichts wurde gebucht, keine Flags gesetzt.",
   mi_notready: "Achtung: Das Postfach (IMAP) ist nicht eingerichtet - zuerst auf der Unterseite 'Mail' konfigurieren.",
   mi_ready: "Postfach bereit (Ordner '{f}').",
@@ -6921,15 +8764,15 @@ de: {
   mi_r_dupe: "bereits verarbeitet",
   no_perm_svc: "Kein Recht f\u00fcr die Dienst-Konfiguration",
   no_perm_svc_hint: "Dieser Account darf die Dienste-Konfiguration nicht \u00e4ndern. Ein Account mit dem Recht 'Dienste' kann die Einrichtung sehen und speichern.",
-  log_hint: "Zeigt ausschlie\u00dflich die Meldungen des eigenen Dienstes inklusive Update-L\u00e4ufen (journalctl) - keine Daten aus Paperless-ngx oder ezBookkeeping.",
+  log_hint: "Zeigt ausschlie\u00dflich die Meldungen des eigenen Dienstes inklusive Update-L\u00e4ufen (journalctl) - keine Daten aus den angebundenen Diensten.",
   err_title: "Fehler beim Aufbau der Seite",
   err_hint: "Die Anmeldung war erfolgreich, aber beim Darstellen der Seite ist ein Fehler aufgetreten. Details stehen oben und in der Browser-Konsole (F12) - bitte melde den Fehler, damit er behoben werden kann."
 },
 en: {
   alpha: "BETA SOFTWARE (v__PL_VERSION__) - IN ACTIVE TESTING.",
-  alpha_text: "This project is in beta: the core features work, but bugs are still possible. The bridge may create wrong, missing or duplicate bookings - review the bookings with the tag 'Paperless' before closing the month.",
+  alpha_text: "This project is in beta: the core features work, but bugs are still possible. The bridge may create wrong, missing or duplicate bookings - review the bookings with the tag 'paperledger' before closing the month.",
   nightly_alpha: "NIGHTLY BUILD (v__PL_VERSION__) - LESS TESTED.",
-  nightly_alpha_text: "This is an automatic test build from the nightly channel - less tested than the Main release. The bridge may create wrong, missing or duplicate bookings - review the bookings with the tag 'Paperless' before closing the month.",
+  nightly_alpha_text: "This is an automatic test build from the nightly channel - less tested than the Main release. The bridge may create wrong, missing or duplicate bookings - review the bookings with the tag 'paperledger' before closing the month.",
   subtitle: "setup (Paperless-ngx &#8594; ezBookkeeping)",
   rst_btn: "Reset",
   rst_title: "Reset the setup",
@@ -6961,7 +8804,7 @@ en: {
   au_monthly: "Monthly (on the 1st)",
   au_time: "Time (HH:MM)",
   au_nightly_lbl: "Auto-updates on the nightly channel too",
-  au_nightly_hint: "Warning: nightly builds are less tested. With this switch the timer installs new nightly versions automatically - review your bookings afterwards (tag 'Paperless'). Without the switch nothing happens on the nightly channel.",
+  au_nightly_hint: "Warning: nightly builds are less tested. With this switch the timer installs new nightly versions automatically - review your bookings afterwards (tag 'paperledger'). Without the switch nothing happens on the nightly channel.",
   au_saved: "Saved - the systemd timer was adjusted.",
   au_timer_fail: "Note: the timer could not be rewritten in the container - the next 'update' run installs it.",
   au_next: "Scheduled next run: {t}.",
@@ -6973,7 +8816,7 @@ en: {
   ver_available: "New version available: {i} -> {r}. Install it directly here with 'Perform update' (or run 'update' in the container console).",
   main_btn: "Switch to the latest Main release",
   dg_title: "Switch to the latest stable release?",
-  dg_text: "The update channel is set to Main and the next 'update' run in the container installs the latest stable release - even if it is older than the installed nightly build (downgrade). Features of newer nightly builds may be missing or behave differently afterwards. A backup is created automatically and rolled back on failure; bookings in ezBookkeeping are not changed. The switch is not performed automatically: run the update via 'Perform update' on this page afterwards (or 'update' in the container console).",
+  dg_text: "The update channel is set to Main and the next 'update' run in the container installs the latest stable release - even if it is older than the installed nightly build (downgrade). Features of newer nightly builds may be missing or behave differently afterwards. A backup is created automatically and rolled back on failure; bookings in the booking targets are not changed. The switch is not performed automatically: run the update via 'Perform update' on this page afterwards (or 'update' in the container console).",
   dg_chk: "I knowingly want to return to the stable release (perform the downgrade)",
   dg_cancel: "Cancel",
   dg_go: "Switch now",
@@ -6983,7 +8826,7 @@ en: {
   upd_text: "Updates to version {r} (channel: {c}). Procedure: download the files, syntax check, create a backup, restart the services, health check - on failure it rolls back automatically. This page briefly loses the connection during the restart; the update keeps running in the container.",
   upd_chg: "Changelog (new sections):",
   upd_nochg: "(Changelog unavailable)",
-  upd_night: "I understand: nightly builds are less tested. I will review my bookings afterwards (tag 'Paperless').",
+  upd_night: "I understand: nightly builds are less tested. I will review my bookings afterwards (tag 'paperledger').",
   upd_start: "Start update",
   upd_close: "Close",
   upd_started: "Update started - log:",
@@ -7003,20 +8846,45 @@ en: {
   pw_repeat: "Repeat password",
   create_btn: "Create account",
   logout: "Log out",
-  steps: ["Services", "Booking", "Save", "Test &amp; workflow"],
+  steps: ["Services", "Booking", "Save", "Test & workflow"],
   use_title: "Which services should PaperLedger use?",
   use_pp_lbl: "Set up Paperless-ngx (documents &#8594; bookings via the webhook)",
   use_pp_toggle: "Use Paperless-ngx",
   use_mi_lbl: "Set up mail import (book invoices from the mailbox)",
-  use_tgt_note: "The selected booking target receives the bookings from Paperless-ngx and the mail import. Switching keeps the credentials of both services.",
-  nav_booking: "Booking",
+  sel_save_hint: "The booking targets receive the detected bookings from the selected sources. Switching keeps the credentials of all services.",
+  sel_tgt_none: "At least one booking target must be selected.",
+  src_lbl: "Sources",
+  dst_lbl: "Targets (accounting)",
   tgt_lbl: "Booking target",
   tgt_ebk: "ezBookkeeping (API token)",
   tgt_sparky: "SparkyBudget (web login)",
-  tgt_both: "both (book in parallel)",
-  tgt_std: "like default",
+  ff_soon: "Coming soon (work in progress) - fields are locked.",
+  ff_note: "In the works (coming soon): Actual Budget, Nextcloud (import source), direct PDF/photo import. These features will be unlocked step by step.",
+  ff_tok_lbl: "Personal Access Token (PAT)",
+  ff_hint: "Create the token in Firefly III: click your user icon (top right) -> \"Remote access and tokens\" -> in the \"Personal Access Tokens\" section, click \"Create new token\" (any name, the token is shown only once). Firefly III books as a withdrawal on the selected account; the payee is created as the opposing account.",
+  ff_acc_lbl: "Account for expenses (FIREFLY_ACCOUNT_ID)",
+  ff_defcat_lbl: "Default category (Firefly III)",
+  ff_ok: "Firefly III connected: {a} accounts, {c} categories.",
+  tgt_std: "Standard",
   tgt_col: "Target",
-  sp_cat_col: "Category (SparkyBudget)",
+  cat_acc_lbl: "Category & account per target",
+  filter_senders_lbl: "Filter senders",
+  filter_tgt_lbl: "Target filter",
+  filter_all: "all targets",
+  prim_lbl: "Primary target (default for senders without their own assignment)",
+  err_prim_active: "The primary target must be one of the active targets.",
+  err_no_subcat: "No expense sub-category found in ezBookkeeping. Bookings require a sub-category (e.g. 'Ausgaben > Verschiedenes' below a primary category) - create one in ezBookkeeping first.",
+  err_sparky_nocfg: "SparkyBudget is not configured (SPARKY_URL)",
+  err_sparky_login: "SparkyBudget login failed: {d}",
+  err_sparky_acc: "Account '{a}' not found in SparkyBudget (available: {d})",
+  err_sparky_noacc: "No booking account configured (SPARKY_ACCOUNT_ID)",
+  err_testbook_d: "Test booking failed: {d}",
+  err_testbook_http: "Test booking failed (HTTP {s})",
+  err_testbook_http_d: "Test booking failed (HTTP {s}): {d}",
+  err_paperless_http: "Paperless read failed (HTTP {s})",
+  err_firefly_nocfg: "Firefly III is not configured (FIREFLY_URL/FIREFLY_TOKEN)",
+  err_firefly_noacc: "No expense account configured (FIREFLY_ACCOUNT_ID)",
+  err_ebk_nocfg: "ezBookkeeping is not configured (EBK_URL)",
   sp_acc_lbl: "Account for expenses (SPARKY_ACCOUNT_ID)",
   sp_defcat_lbl: "Default sub-category (SparkyBudget)",
   sparky: "SparkyBudget",
@@ -7027,7 +8895,7 @@ en: {
   acc_lbl_sparky: "Account for expenses (SparkyBudget)",
   cat_hint_sparky: "SparkyBudget works with <b>sub-categories</b> - the booking sets the sub-category directly, the payee is the correspondent.",
   ct_sparky_nodel: "Test booking stays visible in SparkyBudget (no delete endpoint) - remove it there if needed.",
-  use_mi_note: "Mail account and import rules are configured after saving: Settings &#8594; Mail (mailbox) and Settings &#8594; Mail-Import (rules). The checkbox enables the import right away; senders/keywords stay switchable on/off without data loss.",
+  use_mi_note: "Mail account and import rules are configured after saving: Settings &#8594; Mail (mailbox) and Settings &#8594; Services &#8594; Mail-Import (rules). The checkbox enables the import right away; senders/keywords stay switchable on/off without data loss.",
   nav_pp: "Paperless-ngx",
   nav_ebk: "ezBookkeeping",
   op_test: "Test functions",
@@ -7040,8 +8908,8 @@ en: {
   hist_doc: "Document",
   hist_mail: "Mail",
   pp_off: "Disabled - the webhook stays inactive. Credentials and settings stay stored and it can be switched back on at any time.",
-  sv_save: "Save &amp; restart the service",
-  ctest_btn_mail: "Run connection test (0.01 EUR test booking in ezBookkeeping)",
+  sv_save: "Save & restart the service",
+  ctest_btn_mail: "Run connection test (0.01 EUR test booking into the booking target)",
   bu_nav: "Backups",
   bu_hint: "A backup contains .env (services + tokens), setup.ini (mail account), setup.auth (accounts) and state.db (history) as a compressed file inside the container - including secrets, so do not copy it out or share it. Before every restore a safety backup of the current state is created automatically; the bridge service restarts briefly for that.",
   bu_create: "Create backup",
@@ -7060,7 +8928,7 @@ en: {
   bu_rename_title: "Rename",
   bu_delete_title: "Delete",
   note_title: "Update completed",
-  note_text: "Version {f} was updated to {t} on {d} (channel {c}). If in doubt, review your bookings (tag 'Paperless').",
+  note_text: "Version {f} was updated to {t} on {d} (channel {c}). If in doubt, review your bookings (tag 'paperledger').",
   note_chg: "Changelog (since the last version):",
   scan_btn: "Scan network (optional)",
   scanning: "Scanning the local /24 network ...",
@@ -7088,27 +8956,28 @@ en: {
   acc_lbl: "Account for expenses (EBK_ACCOUNT_ID)",
   defcat_lbl: "Default category for unmatched senders",
   cat_lbl: "Category per correspondent (instead of the CATEGORY_MAP JSON)",
-  cat_load: "Load correspondents from Paperless-ngx",
-  cat_hint2: "The correspondents are loaded from Paperless-ngx; the category is suggested automatically by name and can be changed per correspondent. Additionally a different ezBookkeeping account can be selected per correspondent - correspondents without an account selection are booked to the default account chosen above. (Existing manual rules from the stored category map are applied automatically when loading.)",
-  cat_std: "(default category)",
+  cat_load: "Detect senders",
+  cat_hint2: "The senders are detected from all sources - correspondents from Paperless-ngx and the senders of already seen mails (including ignored ones). The category is suggested automatically by name and can be changed per correspondent. Additionally a different ezBookkeeping account can be selected per correspondent - correspondents without an account selection are booked to the default account chosen above. A different SparkyBudget account can be selected per correspondent as well (column 'Account (SparkyBudget)'). (Existing manual rules from the stored category map are applied automatically when loading.)",
+  cat_std: "(Standard)",
   cat_col_corr: "Correspondent",
-  cat_col_cat: "Category",
-  acc_col: "Account",
-  acc_std: "(default account)",
+  acc_std: "(Standard)",
   sum_acct: "Accounts per correspondent",
-  cat_none: "No correspondents found in Paperless-ngx.",
-  cat_need: "Test both connections first (step 1), then load the correspondents.",
+  cat_none: "No senders found (neither Paperless-ngx nor processed mails).",
+  cat_need: "Test the connections of your active targets first (step 1), then load the correspondents.",
   cat_sugg: "Suggestions",
   cat_all: "All categories",
   tag_lbl: "Tag for automatic bookings",
+  tag_hint: "Base tag for every booking. Each booking additionally gets the automatic source tag: paperless or mail.",
   reqtype_lbl: "Required document type (optional)",
   tz_lbl: "Timezone",
   wtok_lbl: "Webhook token",
   wgen: "Generate webhook token",
-  dry_lbl: "Start with DRY_RUN=true (log only, no bookings)",
+  dry_lbl: "Demo mode (DRY_RUN=true): log only, no real bookings",
   strict_lbl: "AMOUNT_STRICT (only keyword-bound amounts)",
   max_lbl: "Maximum per booking (EUR, 0 = off)",
   max_hint: "Bookings above this amount are NOT booked, only logged - a safety net against wrongly detected amounts.",
+  att_lbl: "Attach receipts to ezBookkeeping bookings",
+  att_hint: "Uploads the invoice PDF (documents and mail attachments, up to 3 pages as JPG) or a rendering of the mail (subject, sender, date, text) as a picture with the booking. Requires poppler-utils in the container (installer/update install it) and works ONLY with an https ezBookkeeping address - receipts are never sent unencrypted. On errors the booking goes through without a receipt.",
   stat_line: "Bookings total: {n} (from mails: {m}) | Sum: {sum} EUR | Last: {last}",
   stat_disk: "Low disk space: only {g} GB free.",
   save_btn: "Save and start the bridge service",
@@ -7120,6 +8989,8 @@ en: {
   del_test_lbl: "Delete the 0.01 EUR test booking afterwards",
   ctest_btn: "Run connection test (Paperless read access + 0.01 EUR test booking)",
   ctest_run: "Running connection test ...",
+  ctest_timeout: "Connection test aborted: no response from the setup server (timeout after 120 s). Check that the targets are reachable and inspect the log.",
+  ctest_err: "Connection test failed:",
   ct_pp: "Paperless read", ct_ok: "OK", ct_fail: "FAILED",
   ct_book: "Test booking", ct_created: "created (ID {i})", ct_del: "deleted again", ct_nodel: "NOT deleted (please remove manually)",
   cat_used: "Test booking uses category '{c}' (default category not set or not a sub-category - first available sub-category was used).",
@@ -7145,12 +9016,23 @@ en: {
   log_export: "Export (anonymized)",
   log_export_hint: "Downloads the activity log as a text file - IP addresses, domains and e-mail addresses are anonymized automatically ([IP-n], [Host-n], [E-Mail-n]).",
   log_none: "No entries yet - the service has not logged any activity so far.",
-  log_dry: "Note: the service runs in dry-run mode - no bookings are created.",
+  log_dry: "Note: the service runs in demo mode (DRY_RUN) - no bookings are created.",
   log_cols: ["Time", "Event"],
   mail_section: "Mail",
   set_back: "Close",
   nav_general: "General",
   nav_updates: "Updates",
+  nav_services: "Services",
+  svc_soon: "Coming soon",
+  svc_sel: "Selection",
+  svc_map: "Assignment",
+  svc_actual: "Actual Budget",
+  sel_mi_note: "The switch is applied with 'Save & restart the service'.",
+  sel_no_svc_note: "The switch is saved immediately.",
+  gen_book_lbl: "Booking behaviour",
+  tz_hint: "Timezone for booking dates (e.g. Europe/Berlin).",
+  ab_hint: "Coming soon (work in progress) - fields are locked. Actual Budget as another booking target (REST wrapper container, similar to Firefly III).",
+  sel_hint: "Activate which services Paperledger should use and pick the booking target. Disabled services keep their credentials and reappear as soon as they are activated again.",
   totp_hdr: "Two-factor authentication (2FA)",
   totp_label: "2FA code (6 digits)",
   totp_on: "Enable",
@@ -7191,6 +9073,19 @@ en: {
   mail_save: "Save mail account",
   mail_test: "Send test mail + check IMAP",
   mail_saved: "Saved.",
+  dig_lbl: "Info mail (report)",
+  dig_hint: "Paperledger automatically sends an info mail to the address from 'error mail to' (field above). It summarizes what happened since the last mail.",
+  dig_freq_lbl: "Frequency",
+  dig_freq_never: "never",
+  dig_freq_daily: "daily",
+  dig_freq_weekly: "weekly",
+  dig_freq_monthly: "monthly",
+  dig_bookings: "log of booked invoices",
+  dig_stats: "statistics",
+  dig_updates: "performed and pending updates",
+  dig_log: "important log entries (warnings/errors)",
+  dig_test: "Send the info mail now (test)",
+  dig_sent: "Info mail sent to {a}.",
   mail_err: "Could not save the mail account",
   mail_to: "The test mail goes to the login address of the PaperLedger account. SMTP deliberately puts no copy in the Sent folder - check the inbox of the login address (and, if in doubt, its spam folder). If a mailbox (IMAP) is configured, the test searches for the mail there itself.",
   pw_forgot: "Forgot password?",
@@ -7227,16 +9122,16 @@ en: {
   perm_log: "Log",
   perm_mailimport: "Mail import",
   mi_nav: "Mail import",
-  mi_hint: "The bridge service checks the mailbox at the interval for new mails from approved senders and books amount and date from the <b>mail text</b> directly into ezBookkeeping (category and account per correspondent as usual, dry-run applies here too). PDF attachments are not evaluated yet - that follows in phase 2 via Paperless-ngx. Safety rule: without a sender whitelist nothing is booked.",
+  mi_hint: "The bridge service checks the mailbox at the interval for new invoice mails and books amount and date from the <b>mail text</b> directly into the booking target (category and account per correspondent; demo mode applies here too). Depending on the mode, PDF attachments are uploaded to Paperless-ngx. <b>Blacklist</b> and <b>subject keywords</b> restrict what gets processed - keywords always apply, with default terms preselected.",
   mi_enabled: "Enable the mail import",
   mi_interval: "Check interval in seconds (min. 60)",
   mi_mode: "How to handle PDF attachments",
   mi_mode_auto: "Auto",
-  mi_mode_auto_tip: "PDF attachments are uploaded to Paperless-ngx (OCR + workflow do the booking); mails without PDF are booked from the mail text",
+  mi_mode_auto_tip: "PDF attachments are uploaded to Paperless-ngx (OCR + workflow do the booking); mails without PDF are booked from the mail text. With Paperless-ngx disabled, the amount is read from the PDF directly (if it contains text), otherwise from the mail text.",
   mi_mode_text: "Mail text only",
   mi_mode_text_tip: "Always book from the mail text - PDF attachments are ignored",
   mi_mode_pdf: "PDF attachments only",
-  mi_mode_pdf_tip: "Only mails with a PDF attachment are uploaded to Paperless-ngx; mails without an attachment are skipped",
+  mi_mode_pdf_tip: "Only mails with a PDF attachment: uploaded to Paperless-ngx (when enabled) or booked directly from the PDF text (when disabled). Mails without an attachment or without text in the PDF are skipped.",
   mi_dbl_warn: "Watch out for possible duplicate bookings: with Paperless-ngx running in parallel, the same invoice can be processed as a document AND from the mailbox. The duplicate hint (identical amount within 3 days) then appears in the log and the booking comment.",
   mi_r_uploaded: "PDF '{f}' uploaded to Paperless-ngx - the workflow takes over the booking",
   mi_r_wouldupload: "would upload PDF '{f}' to Paperless-ngx",
@@ -7247,6 +9142,20 @@ en: {
   mi_save: "Save",
   mi_saved: "Saved - the bridge service was restarted.",
   mi_test: "Analyse the last mails (no booking)",
+  mi_force: "Process ALL mails (test – no duplicate protection)",
+  mi_force_q: "Processes ALL mails in the mailbox again – without checking whether they were already booked. Blacklist and subject keywords still apply, but DUPLICATE bookings are created on purpose. Really continue?",
+  di_title: "Direct import (PDF/photo)",
+  di_hint: "Coming soon (work in progress) - fields are locked. Upload an invoice as PDF or photo right here, without Paperless-ngx and without a mailbox.",
+  di_btn: "Upload",
+  nc_title: "Nextcloud import",
+  nc_hint: "Coming soon (work in progress) - fields are locked. A watched Nextcloud folder as another source for invoice PDFs (WebDAV).",
+  nc_url_lbl: "Nextcloud URL",
+  nc_folder_lbl: "Folder",
+  about_btn: "Info",
+  about_close: "Close",
+  about_title: "About Paperledger",
+  about_body: "<b>Version:</b> {version} (channel: {channel})<br><b>Code &amp; documentation:</b> <a href='https://github.com/Athanasie/paperledger' target='_blank'>github.com/Athanasie/paperledger</a><br><b>Community &amp; support:</b> <a href='https://discord.gg/xyuwy6znat' target='_blank'>discord.gg/xyuwy6znat</a><hr><b>Privacy:</b> All data stays in the container. There is no connection to developers or third parties - the only communication runs between your own services (Paperless-ngx, bookkeeping, mail server). No tracking, no outbound error reports.<br><br><b>Status:</b> Beta software. The core features work, but wrong, missing or duplicate bookings can occur - review the bookings with the tag 'paperledger' before closing the month. No warranty; see the LICENSE file.<br><br><b>Licenses and credits:</b><ul><li>Paperledger (paperledger.py, installer, tests, documentation): MIT license, Copyright (c) 2026 Athanasie - full text in the LICENSE file in the repository</li><li>Python standard library: PSF license, Python Software Foundation</li><li>poppler-utils (PDF processing in the container): GPL-2.0, The Poppler Developers</li><li>ezBookkeeping, SparkyBudget, Paperless-ngx, Firefly III, Nextcloud are independent projects of their respective owners; Paperledger is not affiliated with them</li><li>All code and documentation in this project were written entirely by an AI assistant (Mistral AI, agent 'Mistral Vibe'); details in the NOTICE file in the repository</li></ul>",
+  mi_forced: "{n} mail(s) checked, {m} booked.",
   mi_tested: "{n} mail(s) analysed - nothing was booked, no flags set.",
   mi_notready: "Note: the mailbox (IMAP) is not configured - set it up on the 'Mail' sub-page first.",
   mi_ready: "Mailbox ready (folder '{f}').",
@@ -7261,7 +9170,7 @@ en: {
   mi_r_dupe: "already processed",
   no_perm_svc: "No permission for the service configuration",
   no_perm_svc_hint: "This account may not change the service configuration. An account with the 'Services' permission can see and save the setup.",
-  log_hint: "Shows only the messages of the paperledger service itself, including update runs (journalctl) - no data from Paperless-ngx or ezBookkeeping.",
+  log_hint: "Shows only the messages of the paperledger service itself, including update runs (journalctl) - no data from the connected services.",
   err_title: "Error while building the page",
   err_hint: "The login succeeded, but rendering the page failed. Details are shown above and in the browser console (F12) - please report it."
 }};
@@ -7270,6 +9179,39 @@ let LANG = localStorage.getItem("pl_lang");
 if (!LANG) LANG = (navigator.language || "en").toLowerCase().indexOf("de") === 0 ? "de" : "en";
 function t(k){ return (I18N[LANG] && I18N[LANG][k]) !== undefined ? I18N[LANG][k] : (I18N.en[k] !== undefined ? I18N.en[k] : k); }
 function tf(k, repl){ let s = t(k); for (const key in repl) s = s.split("{" + key + "}").join(repl[key]); return s; }
+
+// Server-Fehlermeldungen kommen aus dem Backend in Englisch; bekannte
+// Meldungen werden hier in die UI-Sprache uebersetzt, unbekannte
+// unveraendert durchgereicht. Angewandt zentral in api(), damit alle
+// Anzeigestellen (Test-Buttons, Analyse, Wizard) die uebersetzte
+// Variante sehen.
+function locErr(s){
+  if (typeof s !== "string" || !s) return s;
+  const exact = {
+    "No expense sub-category found in ezBookkeeping. Bookings require a sub-category (e.g. 'Ausgaben > Verschiedenes' below a primary category) - create one in ezBookkeeping first.": t("err_no_subcat"),
+    "SparkyBudget is not configured (SPARKY_URL)": t("err_sparky_nocfg"),
+    "No booking account configured (SPARKY_ACCOUNT_ID)": t("err_sparky_noacc"),
+    "Firefly III is not configured (FIREFLY_URL/FIREFLY_TOKEN)": t("err_firefly_nocfg"),
+    "No expense account configured (FIREFLY_ACCOUNT_ID)": t("err_firefly_noacc"),
+    "ezBookkeeping is not configured (EBK_URL)": t("err_ebk_nocfg"),
+    "booking_target must be one of the active targets": t("err_prim_active")
+  };
+  if (exact[s]) return exact[s];
+  let r = s;
+  r = r.replace(/^Test booking failed \(HTTP (\d+)\): (.*)$/,
+    (m, st, d) => tf("err_testbook_http_d", {s: st, d: d}));
+  r = r.replace(/^Test booking failed \(HTTP (\d+)\)$/,
+    (m, st) => tf("err_testbook_http", {s: st}));
+  r = r.replace(/^Test booking failed: (.*)$/,
+    (m, d) => tf("err_testbook_d", {d: d}));
+  r = r.replace(/^SparkyBudget login failed: (.*)$/,
+    (m, d) => tf("err_sparky_login", {d: d}));
+  r = r.replace(/^Account '(.*)' not found in SparkyBudget \(available: (.*)\)$/,
+    (m, a, d) => tf("err_sparky_acc", {a: a, d: d}));
+  r = r.replace(/^Paperless read failed \(HTTP (\d+)\)$/,
+    (m, st) => tf("err_paperless_http", {s: st}));
+  return r;
+}
 
 function applyTheme(){
   const pref = localStorage.getItem("pl_theme") || "system";
@@ -7289,7 +9231,9 @@ async function api(path, body) {
     body: body ? JSON.stringify(body) : undefined
   });
   if (res.status === 401) { data.logged = false; showLogin(""); throw new Error("not logged in"); }
-  return res.json();
+  const j = await res.json();
+  if (j && typeof j.error === "string") j.error = locErr(j.error);
+  return j;
 }
 
 // Beta-/Nightly-Banner: Auf Nightly-Instanzen (Kanal vom Server in die
@@ -7300,6 +9244,12 @@ function applyBanner(){
   const ch = ((((data.state || {}).config) || {}).update_channel) || PAGE_CHANNEL || "main";
   const key = (ch === "nightly") ? "nightly_alpha" : "alpha";
   document.getElementById("alphaBox").innerHTML = "<b>" + t(key) + "</b> " + t(key + "_text");
+  // Nightly-only-Elemente (z.B. der Mailforce-Test-Button): nur im
+  // Nightly-Kanal anzeigen - Main-Instanzen sehen sie nie.
+  const fb = document.getElementById("miForceBox");
+  if (fb) fb.classList.toggle("hidden", ch !== "nightly");
+  const dt = document.getElementById("digTestBox");
+  if (dt) dt.classList.toggle("hidden", ch !== "nightly");
 }
 
 function applyI18n(){
@@ -7397,12 +9347,39 @@ function applyI18n(){
   document.getElementById("lblImapFolder").textContent = t("imap_folder");
   document.getElementById("lblImapUser").textContent = t("imap_user");
   document.getElementById("lblImapPass").textContent = t("imap_pass");
+  document.getElementById("digLbl").textContent = t("dig_lbl");
+  document.getElementById("digHint").textContent = t("dig_hint");
+  document.getElementById("digFreqLbl").textContent = t("dig_freq_lbl");
+  document.getElementById("digFreqNever").textContent = t("dig_freq_never");
+  document.getElementById("digFreqDaily").textContent = t("dig_freq_daily");
+  document.getElementById("digFreqWeekly").textContent = t("dig_freq_weekly");
+  document.getElementById("digFreqMonthly").textContent = t("dig_freq_monthly");
+  document.getElementById("digBookingsLbl").textContent = t("dig_bookings");
+  document.getElementById("digStatsLbl").textContent = t("dig_stats");
+  document.getElementById("digUpdatesLbl").textContent = t("dig_updates");
+  document.getElementById("digLogLbl").textContent = t("dig_log");
+  document.getElementById("digTest").textContent = t("dig_test");
   document.getElementById("mailSave").textContent = t("mail_save");
   document.getElementById("mailTest").textContent = t("mail_test");
-  document.getElementById("navMailImport").textContent = t("mi_nav");
-  document.getElementById("navPaperless").textContent = t("nav_pp");
-  document.getElementById("navEbk").textContent = t("nav_booking");
+  document.getElementById("navServices").textContent = t("nav_services");
+  document.getElementById("svcSel").textContent = t("svc_sel");
+  document.getElementById("svcMailImport").textContent = t("mi_nav");
+  document.getElementById("svcPaperless").textContent = t("nav_pp");
+  document.getElementById("svcEbk").textContent = "ezBookkeeping";
+  document.getElementById("svcSparky").textContent = t("sparky");
+  document.getElementById("svcFirefly").textContent = "Firefly III";
+  document.getElementById("svcMap").textContent = t("svc_map");
   document.getElementById("navBackup").textContent = t("bu_nav");
+  document.getElementById("genBookLbl").textContent = t("gen_book_lbl");
+  document.getElementById("tzLbl").textContent = t("tz_lbl");
+  document.getElementById("tzHintEl").textContent = t("tz_hint");
+  document.getElementById("maxLbl").textContent = t("max_lbl");
+  document.getElementById("maxHintEl").textContent = t("max_hint");
+  document.getElementById("dryLbl").textContent = t("dry_lbl");
+  document.getElementById("strictLbl").textContent = t("strict_lbl");
+  document.getElementById("attLbl").textContent = t("att_lbl");
+  document.getElementById("attHintEl").textContent = t("att_hint");
+  document.getElementById("genSave").textContent = t("sv_save");
   document.getElementById("buHint").textContent = t("bu_hint");
   document.getElementById("buCreate").textContent = t("bu_create");
   document.getElementById("noteTitle").textContent = t("note_title");
@@ -7410,7 +9387,8 @@ function applyI18n(){
   document.getElementById("noteClose").textContent = "OK";
   document.getElementById("buRestoreLast").textContent = t("bu_restore_last");
   document.getElementById("miHint").innerHTML = t("mi_hint");
-  document.getElementById("miEnabledLbl").textContent = t("mi_enabled");
+  document.getElementById("aboutTitle").textContent = t("about_title");
+  document.getElementById("aboutClose").textContent = t("about_close");
   document.getElementById("miIntervalLbl").textContent = t("mi_interval");
   document.getElementById("miSinceLbl").textContent = t("mi_since");
   document.getElementById("miModeLbl").textContent = t("mi_mode");
@@ -7426,6 +9404,7 @@ function applyI18n(){
   document.getElementById("miUnseenLbl").textContent = t("mi_unseen");
   document.getElementById("miSave").textContent = t("mi_save");
   document.getElementById("miTest").textContent = t("mi_test");
+  document.getElementById("miForce").textContent = t("mi_force");
   document.getElementById("mailTo").textContent = t("mail_to");
 }
 
@@ -7444,6 +9423,13 @@ function fillMail(r){
   document.getElementById("mMailPass").placeholder = r.mail_pass_set ? t("tok_kept") : "";
   document.getElementById("mSmtpPass").placeholder = r.smtp_pass_set ? t("tok_kept") : "";
   document.getElementById("mImapPass").placeholder = r.imap_pass_set ? t("tok_kept") : "";
+  // Info-Mail (Protokoll)
+  document.getElementById("digFreq").value =
+    ["never", "daily", "weekly", "monthly"].indexOf(r.dig_freq) >= 0 ? r.dig_freq : "never";
+  document.getElementById("digBookings").checked = !!r.dig_bookings;
+  document.getElementById("digStats").checked = !!r.dig_stats;
+  document.getElementById("digUpdates").checked = !!r.dig_updates;
+  document.getElementById("digLog").checked = !!r.dig_log;
 }
 async function loadMail(force){
   if (mailLoaded && !force) return;
@@ -7468,7 +9454,12 @@ function mailFields(){
     imap_tls: document.getElementById("mImapTls").value,
     imap_folder: document.getElementById("mImapFolder").value.trim(),
     imap_user: document.getElementById("mImapUser").value.trim(),
-    imap_pass: document.getElementById("mImapPass").value
+    imap_pass: document.getElementById("mImapPass").value,
+    dig_freq: document.getElementById("digFreq").value,
+    dig_bookings: document.getElementById("digBookings").checked,
+    dig_stats: document.getElementById("digStats").checked,
+    dig_updates: document.getElementById("digUpdates").checked,
+    dig_log: document.getElementById("digLog").checked
   };
 }
 async function saveMail(){
@@ -7513,7 +9504,7 @@ async function loadMailImport(){
   let r;
   try { r = await api("/api/mailimport"); } catch (e) { return; }
   if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
-  document.getElementById("miEnabled").checked = !!r.enabled;
+  document.getElementById("miSelEnabled") && (document.getElementById("miSelEnabled").checked = !!r.enabled);
   document.getElementById("miInterval").value = r.interval || 300;
   document.getElementById("miSince").value = r.since_days || 7;
   document.getElementById("miSenders").value = r.blocked || "";
@@ -7537,8 +9528,9 @@ async function saveMailImport(){
   if (b.disabled) return;
   b.disabled = true;
   try {
+    const mseEl = document.getElementById("miSelEnabled");
     const r = await api("/api/mailimport", {
-      enabled: document.getElementById("miEnabled").checked,
+      enabled: mseEl ? mseEl.checked : undefined,
       interval: parseInt(document.getElementById("miInterval").value, 10) || 300,
       since_days: parseInt(document.getElementById("miSince").value, 10) || 7,
       blocked: document.getElementById("miSenders").value.trim(),
@@ -7559,6 +9551,31 @@ function mailImportStatusText(r){
   if (r.status === "would_upload") return tf("mi_r_wouldupload", {f: r.filename || "?"});
   if (r.status === "duplicate") return t("mi_r_dupe");
   return (r.error || r.status || "?");
+}
+
+async function forceMailImport(){
+  const st = document.getElementById("miStatus");
+  const out = document.getElementById("miResults");
+  const b = document.getElementById("miForce");
+  if (b.disabled) return;
+  if (!window.confirm(t("mi_force_q"))) return;
+  b.disabled = true;
+  st.className = "status"; st.textContent = t("testing");
+  out.textContent = "";
+  try {
+    const r = await api("/api/mailimporttest", {force: true});
+    if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
+    st.className = "status ok";
+    st.textContent = tf("mi_forced", {n: r.checked || 0, m: r.booked || 0});
+    let html = '<table class="log"><tr><th>' + esc(t("mi_col_subj")) + '</th><th>' +
+      esc(t("mi_col_from")) + '</th><th>' + esc(t("mi_col_state")) + '</th></tr>';
+    (r.results || []).forEach(x => {
+      html += "<tr><td>" + esc(x.subject || "") + "</td><td>" + esc(x.from || "") +
+        "</td><td>" + esc(mailImportStatusText(x)) + "</td></tr>";
+    });
+    html += "</table>";
+    out.innerHTML = html;
+  } finally { b.disabled = false; }
 }
 
 async function testMailImport(){
@@ -7761,12 +9778,31 @@ async function saveSelf(){
 }
 function updNavVis(){
   // Dienste-Reiter erst nach der Ersteinrichtung anbieten (vorher liegt
-  // die Konfiguration im Assistenten auf der Hauptseite)
-  const hideSv = !perm("services") || !((data.state || {}).configured);
+  // die Konfiguration im Assistenten auf der Hauptseite); Mail-Import
+  // ist auch vorher erreichbar (eigenes Recht).
+  const st = data.state || {};
+  const configured = !!st.configured;
+  const svcPerm = perm("services");
+  const showSvc = (svcPerm && configured) || perm("mailimport");
   document.getElementById("navMail").classList.toggle("hidden", !perm("mail"));
-  document.getElementById("navMailImport").classList.toggle("hidden", !perm("mailimport"));
-  document.getElementById("navPaperless").classList.toggle("hidden", hideSv);
-  document.getElementById("navEbk").classList.toggle("hidden", hideSv);
+  document.getElementById("navServices").classList.toggle("hidden", !showSvc);
+  // Untermenü: Auswahl und Zuordnung immer, Dienst-Unterseiten fuer
+  // AKTIVE Dienste. Massgeblich ist der LIVE-Zustand der Schalter in
+  // der Auswahl - ein frisch angeklickter Dienst ist sofort da (auch
+  // vor dem Speichern), damit er konfiguriert werden kann.
+  document.getElementById("svcSel").classList.toggle("hidden", false);
+  const miEl = document.getElementById("miSelEnabled");
+  const miOn = miEl ? miEl.checked : !!st.mailimport_enabled;
+  document.getElementById("svcMailImport").classList.toggle(
+    "hidden", !(perm("mailimport") && miOn));
+  const svcOn = svcPerm && configured;
+  const ppEl = document.getElementById("usePpCfg");
+  const ppOn = ppEl ? ppEl.checked : ppEnabled();
+  document.getElementById("svcPaperless").classList.toggle("hidden", !(svcOn && ppOn));
+  document.getElementById("svcEbk").classList.toggle("hidden", !(svcOn && activeEbk()));
+  document.getElementById("svcSparky").classList.toggle("hidden", !(svcOn && activeSparky()));
+  document.getElementById("svcFirefly").classList.toggle("hidden", !(svcOn && activeFirefly()));
+  document.getElementById("svcMap").classList.toggle("hidden", !svcOn);
   // Backups enthalten die Dienste-Konfiguration -> Recht 'services';
   // vor der Ersteinrichtung gibt es aber auch schon was zu sichern.
   document.getElementById("navBackup").classList.toggle("hidden", !perm("services"));
@@ -7774,30 +9810,44 @@ function updNavVis(){
   // Reset loescht die Dienste-Konfiguration -> Recht 'services'; ohne
   // Konfiguration gibt es nichts zurueckzusetzen.
   document.getElementById("rstOpen").classList.toggle(
-    "hidden", !perm("services") || !((data.state || {}).configured));
+    "hidden", !perm("services") || !configured);
   document.getElementById("rstHint").classList.toggle(
-    "hidden", !perm("services") || !((data.state || {}).configured));
+    "hidden", !perm("services") || !configured);
 }
+
+const SVC_PAGES = ["svcsel", "mailimport", "paperless", "svcebk", "svcsparky",
+                   "svcfirefly", "svcmap"];
 
 function showSetPage(p){
   document.getElementById("pageGeneral").classList.toggle("hidden", p !== "general");
   document.getElementById("pageUpdates").classList.toggle("hidden", p !== "updates");
   document.getElementById("pageMail").classList.toggle("hidden", p !== "mail");
   document.getElementById("pageMailImport").classList.toggle("hidden", p !== "mailimport");
+  document.getElementById("pageSvcSel").classList.toggle("hidden", p !== "svcsel");
   document.getElementById("pagePaperless").classList.toggle("hidden", p !== "paperless");
-  document.getElementById("pageEbk").classList.toggle("hidden", p !== "ebk");
+  document.getElementById("pageSvcEbk").classList.toggle("hidden", p !== "svcebk");
+  document.getElementById("pageSvcSparky").classList.toggle("hidden", p !== "svcsparky");
+  document.getElementById("pageSvcFirefly").classList.toggle("hidden", p !== "svcfirefly");
+  document.getElementById("pageSvcMap").classList.toggle("hidden", p !== "svcmap");
   document.getElementById("pageBackup").classList.toggle("hidden", p !== "backup");
   document.getElementById("pageAccounts").classList.toggle("hidden", p !== "accounts");
+  document.getElementById("svcNav").classList.toggle("hidden", !SVC_PAGES.includes(p));
   document.getElementById("navGeneral").classList.toggle("on", p === "general");
   document.getElementById("navUpdates").classList.toggle("on", p === "updates");
   document.getElementById("navMail").classList.toggle("on", p === "mail");
-  document.getElementById("navMailImport").classList.toggle("on", p === "mailimport");
-  document.getElementById("navPaperless").classList.toggle("on", p === "paperless");
-  document.getElementById("navEbk").classList.toggle("on", p === "ebk");
+  document.getElementById("navServices").classList.toggle("on", SVC_PAGES.includes(p));
   document.getElementById("navBackup").classList.toggle("on", p === "backup");
   document.getElementById("navAccounts").classList.toggle("on", p === "accounts");
+  document.getElementById("svcSel").classList.toggle("on", p === "svcsel");
+  document.getElementById("svcMailImport").classList.toggle("on", p === "mailimport");
+  document.getElementById("svcPaperless").classList.toggle("on", p === "paperless");
+  document.getElementById("svcEbk").classList.toggle("on", p === "svcebk");
+  document.getElementById("svcSparky").classList.toggle("on", p === "svcsparky");
+  document.getElementById("svcFirefly").classList.toggle("on", p === "svcfirefly");
+  document.getElementById("svcMap").classList.toggle("on", p === "svcmap");
   if (p === "mail" && data.logged) loadMail(false);
   if (p === "mailimport") loadMailImport();
+  if (p === "svcsel") loadMailImport();
   if (p === "backup") loadBackups();
   if (p === "accounts"){
     totpLoad();
@@ -7818,17 +9868,42 @@ document.getElementById("logoutBtn").onclick = logout;
 document.getElementById("navGeneral").onclick = () => showSetPage("general");
 document.getElementById("navUpdates").onclick = () => showSetPage("updates");
 document.getElementById("navMail").onclick = () => showSetPage("mail");
-document.getElementById("navMailImport").onclick = () => showSetPage("mailimport");
-document.getElementById("navPaperless").onclick = () => showSetPage("paperless");
-document.getElementById("navEbk").onclick = () => showSetPage("ebk");
+document.getElementById("navServices").onclick = () => showSetPage("svcsel");
 document.getElementById("navBackup").onclick = () => showSetPage("backup");
 document.getElementById("navAccounts").onclick = () => showSetPage("accounts");
+document.getElementById("svcSel").onclick = () => showSetPage("svcsel");
+document.getElementById("svcMailImport").onclick = () => showSetPage("mailimport");
+document.getElementById("svcPaperless").onclick = () => showSetPage("paperless");
+document.getElementById("svcEbk").onclick = () => showSetPage("svcebk");
+document.getElementById("svcSparky").onclick = () => showSetPage("svcsparky");
+document.getElementById("svcFirefly").onclick = () => showSetPage("svcfirefly");
+document.getElementById("svcMap").onclick = () => showSetPage("svcmap");
 document.getElementById("selfSave").onclick = saveSelf;
 document.getElementById("acctCreate").onclick = createAccount;
 document.getElementById("mailSave").onclick = saveMail;
 document.getElementById("mailTest").onclick = testMail;
+document.getElementById("digTest").onclick = async function(){
+  const st = document.getElementById("digStatus");
+  const b = document.getElementById("digTest");
+  if (b.disabled) return;
+  b.disabled = true;
+  st.className = "status"; st.textContent = t("testing");
+  try {
+    const r = await api("/api/digesttest", {
+      bookings: document.getElementById("digBookings").checked,
+      stats: document.getElementById("digStats").checked,
+      updates: document.getElementById("digUpdates").checked,
+      log: document.getElementById("digLog").checked
+    });
+    if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
+    st.className = "status ok"; st.textContent = tf("dig_sent", {a: r.to || "?"});
+  } catch (e) { st.className = "status err"; st.textContent = String(e); }
+  finally { b.disabled = false; }
+};
 document.getElementById("miSave").onclick = saveMailImport;
+document.getElementById("genSave").onclick = () => save("genSaveStatus");
 document.getElementById("miTest").onclick = testMailImport;
+document.getElementById("miForce").onclick = forceMailImport;
 document.getElementById("totpOn").onclick = totpStart;
 document.getElementById("totpOff").onclick = totpAskOff;
 document.getElementById("totpGo").onclick = totpGoFn;
@@ -7876,11 +9951,10 @@ document.getElementById("auFreq").onchange = auSave;
 document.getElementById("auTime").onchange = auSave;
 document.getElementById("auNightly").onclick = auSave;
 document.getElementById("selChan").onchange = async function(){
-  // Kanal sofort im Container speichern (nur wenn schon konfiguriert,
-  // sonst uebernimmt ihn die normale Speicherung mit der Konfiguration)
-  if ((data.state || {}).configured){
-    try { await api("/api/channel", {channel: this.value}); } catch (e) { /* Login-Fehler zeigt init() */ }
-  }
+  // Kanal sofort im Container speichern. Auch ohne abgeschlossene
+  // Einrichtung (Reset): der Server schreibt dann die Datei
+  // 'update-channel', damit die Konsole den richtigen Zweig zieht.
+  try { await api("/api/channel", {channel: this.value}); } catch (e) { /* Login-Fehler zeigt init() */ }
   updMainBtnVis();
 };
 document.getElementById("verBtn").onclick = async function(){
@@ -8169,13 +10243,6 @@ function stepNav(n){
 
 function perm(p){ return ((data.state || {}).perms || {})[p] !== false; }
 
-function usePpNow(){
-  const el = document.getElementById("usePp") || document.getElementById("usePpCfg");
-  if (el) return el.checked;
-  const c = (data.state || {}).config || {};
-  return c.use_paperless !== false;
-}
-
 function ppEnabled(){
   const st = data.state || {};
   if (typeof st.paperless_enabled !== "undefined") return !!st.paperless_enabled;
@@ -8184,14 +10251,16 @@ function ppEnabled(){
 
 function svcSelectCard(){
   return '<div class="card"><h2>' + t("use_title") + '</h2>' +
+   '<h3>' + t("src_lbl") + '</h3>' +
    '<div class="check"><input type="checkbox" id="usePp"' + (data.usePp !== false ? " checked" : "") + '><label style="margin:0" for="usePp">' + t("use_pp_lbl") + '</label></div>' +
    '<div class="check"><input type="checkbox" id="useMi"' + (data.useMi ? " checked" : "") + '><label style="margin:0" for="useMi">' + t("use_mi_lbl") + '</label></div>' +
-   '<div style="margin-top:10px"><label>' + t("tgt_lbl") + '</label>' +
-   '<div class="check"><input type="radio" name="btarget" id="tgtEbk" value="ebk"' + (bookingTarget() !== "sparky" ? ' checked' : '') + '><label style="margin:0" for="tgtEbk">' + t("tgt_ebk") + '</label></div>' +
-   '<div class="check"><input type="radio" name="btarget" id="tgtSparky" value="sparky"' + (bookingTarget() === "sparky" ? ' checked' : '') + '><label style="margin:0" for="tgtSparky">' + t("tgt_sparky") + '</label></div>' +
-   '<div class="check"><input type="radio" name="btarget" id="tgtBoth" value="both"' + (bookingTarget() === "both" ? ' checked' : '') + '><label style="margin:0" for="tgtBoth">' + t("tgt_both") + '</label></div></div>' +
-   '<div class="hint">' + t("use_tgt_note") + '</div>' +
    '<div class="hint' + (data.useMi ? "" : " hidden") + '" id="useMiNote">' + t("use_mi_note") + '</div>' +
+   '<h3>' + t("dst_lbl") + '</h3>' +
+   '<div class="check"><input type="checkbox" id="wTgtEbk"' + (activeEbk() ? " checked" : "") + '><label style="margin:0" for="wTgtEbk">' + t("tgt_ebk") + '</label></div>' +
+   '<div class="check"><input type="checkbox" id="wTgtSparky"' + (activeSparky() ? " checked" : "") + '><label style="margin:0" for="wTgtSparky">' + t("tgt_sparky") + '</label></div>' +
+   '<div class="check"><input type="checkbox" id="wTgtFirefly"' + (activeFirefly() ? " checked" : "") + '><label style="margin:0" for="wTgtFirefly">Firefly III (API-Token)</label></div>' +
+   '<div class="hint">' + t("ff_note") + '</div>' +
+   '<div class="hint">' + t("sel_save_hint") + '</div>' +
    '</div>';
 }
 
@@ -8204,12 +10273,69 @@ function ppSectionHtml(){
 }
 
 function bookingTarget(){
-  if (data.target) return data.target;
-  return (((data.state || {}).config || {}).booking_target) || "ebk";
+  // HAUPTZIEL: das Standard-Ziel fuer Absender ohne eigene Zuordnung.
+  // Auf der Auswahl-Seite steht es im Radio "Hauptziel"; sonst gilt der
+  // gespeicherte Wert bzw. das erste aktive Ziel.
+  return primaryTarget();
 }
 
-function activeEbk(){ return bookingTarget() !== "sparky"; }
-function activeSparky(){ return bookingTarget() !== "ebk"; }
+// Hauptziel-Auswahl (Auswahl-Tab): Radio ueber die aktiven Ziele,
+// sichtbar erst ab zwei aktiven Zielen. Der gewaehlte Wert ist das
+// Standard-Ziel fuer Absender ohne eigene Zuordnung.
+function renderPrimarySel(){
+  const box = document.getElementById("primarySel");
+  if (!box) return;
+  const act = activeSetRaw();
+  if (act.length < 2){ box.innerHTML = ""; return; }
+  const prim = primaryTarget();
+  box.innerHTML = '<div class="hint" style="margin-top:10px"><b>' + t("prim_lbl") + '</b></div>' +
+    act.map(k =>
+      '<div class="check"><input type="radio" name="tgtPrimary" value="' + k + '"' +
+      (k === prim ? " checked" : "") +
+      '><label style="margin:0" for="prim-' + k + '">' + TGT_LABELS[k] + '</label></div>'
+    ).join("");
+}
+
+// Aktive Ziele: die angehakten Checkboxen (Auswahl/Assistent) - ohne
+// Checkboxen im DOM der gespeicherte Satz (active_targets, alter
+// Fallback: aus booking_target abgeleitet).
+function activeSetRaw(){
+  const e = document.getElementById("tgtEbkChk") || document.getElementById("wTgtEbk");
+  if (e){
+    const on = (id) => {
+      const el = document.getElementById(id);
+      return el ? el.checked : false;
+    };
+    const ks = [];
+    if (on("tgtEbkChk") || on("wTgtEbk")) ks.push("ebk");
+    if (on("tgtSparkyChk") || on("wTgtSparkyChk")) ks.push("sparky");
+    if (on("tgtFireflyChk") || on("wTgtFireflyChk")) ks.push("firefly");
+    return ks;
+  }
+  const cfgSt = ((data.state || {}).config) || {};
+  const at = String(cfgSt.active_targets || "").trim();
+  if (at){
+    return at.split(",").map(s => s.trim()).filter(s => TGT_LABELS[s]);
+  }
+  return tgtSetFromValue(cfgSt.booking_target || "ebk");
+}
+
+function primaryTarget(){
+  const act = activeSetRaw();
+  if (!act.length) return "";
+  const pr = document.querySelector('input[name="tgtPrimary"]:checked');
+  if (pr && act.includes(pr.value)) return pr.value;
+  const cfgSt = ((data.state || {}).config) || {};
+  const bt = String(cfgSt.booking_target || "").trim();
+  if (act.includes(bt)) return bt;
+  const derived = tgtSetFromValue(bt);
+  if (derived.length === 1 && act.includes(derived[0])) return derived[0];
+  return act[0];
+}
+
+function activeEbk(){ return activeSetRaw().includes("ebk"); }
+function activeSparky(){ return activeSetRaw().includes("sparky"); }
+function activeFirefly(){ return activeSetRaw().includes("firefly"); }
 
 function sparkySectionHtml(){
   return '<h3>' + t("sparky") + '</h3>' +
@@ -8218,6 +10344,14 @@ function sparkySectionHtml(){
    '<div><label>' + t("sp_pass") + '</label><input type="password" id="spPass" autocomplete="new-password"></div></div>' +
    '<div class="hint">' + t("sp_cred_hint") + '</div>' +
    '<button id="spTest">' + t("test_conn") + '</button><div id="spStatus" class="status"></div>';
+}
+
+function fireflySectionHtml(){
+  return '<h3>Firefly III</h3>' +
+   '<div class="row"><div><label>' + t("url") + '</label><input type="text" id="ffUrl" placeholder="http://firefly.example.com"></div></div>' +
+   '<div class="row"><div><label>' + t("ff_tok_lbl") + '</label><input type="password" id="ffTok" autocomplete="new-password"></div></div>' +
+   '<div class="hint">' + t("ff_hint") + '</div>' +
+   '<button id="ffTest">' + t("test_conn") + '</button><div id="ffStatus" class="status"></div>';
 }
 
 function ebkSectionHtml(){
@@ -8238,8 +10372,9 @@ function catSectionHtml(){
 }
 
 function docFieldsHtml(){
-  return '<div class="row"><div><label>' + t("tag_lbl") + '</label><input type="text" id="tag" value="Paperless"></div>' +
-   '<div><label>' + t("reqtype_lbl") + '</label><input type="text" id="reqtype" placeholder="Rechnung"></div></div>';
+  return '<div class="row"><div><label>' + t("tag_lbl") + '</label><input type="text" id="tag" value="paperledger"></div>' +
+   '<div><label>' + t("reqtype_lbl") + '</label><input type="text" id="reqtype" placeholder="Rechnung"></div></div>' +
+   '<div class="hint">' + t("tag_hint") + '</div>';
 }
 
 function wtokHtml(){
@@ -8247,15 +10382,16 @@ function wtokHtml(){
    '<button class="sec" id="wgen">' + t("wgen") + '</button>';
 }
 
-function maxHtml(){
-  return '<div class="row"><div><label>' + t("max_lbl") + '</label><input type="text" id="maxEur" placeholder="0"></div></div>' +
-   '<div class="hint">' + t("max_hint") + '</div>';
+function attHtml(){
+  return '<div class="check"><input type="checkbox" id="ebkAtt"><label style="margin:0" for="ebkAtt">' + t("att_lbl") + '</label></div>' +
+   '<div class="hint">' + t("att_hint") + '</div>';
 }
 
 function wtokMaxHtml(){
   return '<div class="row"><div><label>' + t("wtok_lbl") + '</label><input type="text" id="wtok"></div>' +
    '<div><label>' + t("max_lbl") + '</label><input type="text" id="maxEur" placeholder="0"></div></div>' +
    '<div class="hint">' + t("max_hint") + '</div>' +
+   attHtml() +
    '<button class="sec" id="wgen">' + t("wgen") + '</button>';
 }
 
@@ -8294,7 +10430,7 @@ function rerenderWizard(){
     const el = document.getElementById(id);
     if (el) keep[id] = el.value;
   });
-  ["dry","strict"].forEach(id => {
+  ["dry","strict","ebkAtt"].forEach(id => {
     const el = document.getElementById(id);
     if (el) keep[id] = el.checked;
   });
@@ -8324,6 +10460,7 @@ function render(){
      (usePp ? '<hr>' + ppSectionHtml() : '') +
      (activeEbk() ? '<hr>' + ebkSectionHtml() : '') +
      (activeSparky() ? '<hr>' + sparkySectionHtml() : '') +
+     (activeFirefly() ? '<hr>' + fireflySectionHtml() : '') +
      (data.useMi ? '<div class="hint">' + t("use_mi_note") + '</div>' : '') +
      '</div>';
     html += '<div class="card"><h2>2 &#183; ' + t("steps")[1] + '</h2>' +
@@ -8331,6 +10468,8 @@ function render(){
      '<div><label>' + t("defcat_lbl") + '</label><select id="defcat"></select></div></div>' +
      '<div class="row' + (activeSparky() ? '' : ' hidden') + '"><div><label>' + t("sp_acc_lbl") + '</label><select id="spAcc"></select></div>' +
      '<div><label>' + t("sp_defcat_lbl") + '</label><select id="spDefcat"></select></div></div>' +
+     '<div class="row' + (activeFirefly() ? '' : ' hidden') + '"><div><label>' + t("ff_acc_lbl") + '</label><select id="ffAcc"></select></div>' +
+     '<div><label>' + t("ff_defcat_lbl") + '</label><select id="ffDefcat"></select></div></div>' +
      '<div class="hint">' + t("cat_hint") + '</div>' +
      (usePp ? catSectionHtml() : '') +
      (usePp ? docFieldsHtml() : '') +
@@ -8378,46 +10517,80 @@ function render(){
      ' <button class="sec hidden" id="logRefresh" style="margin-top:10px">' + t("log_refresh") + '</button>' +
      ' <button class="sec" id="logExport" title="' + t("log_export_hint") + '">' + t("log_export") + '</button>' +
      '<div id="logOut" class="status"></div>' +
+     '<button class="sec" id="infoBtn" style="margin-top:10px">' + t("about_btn") + '</button>' +
      '</div>';
   }
   app.innerHTML = html + (svcPerm && !configured ? stepNav(3) : "");
 
   // Dienste-Konfiguration: im Betrieb in den Einstellungen, sonst leer
   const ppBody = document.getElementById("ppPageBody");
-  const ebkBody = document.getElementById("ebkPageBody");
+  const selBody = document.getElementById("selPageBody");
+  const ebkB = document.getElementById("ebkSvcBody");
+  const spB = document.getElementById("spSvcBody");
+  const ffB = document.getElementById("ffSvcBody");
+  const mapB = document.getElementById("mapSvcBody");
   if (configured && svcPerm){
-    ppBody.innerHTML =
+    // Untermenü "Auswahl": Dienste-Schalter + Buchungsziel an einem Ort
+    selBody.innerHTML =
+     '<div class="hint" style="margin-top:0">' + t("sel_hint") + '</div>' +
+     '<h3>' + t("src_lbl") + '</h3>' +
      '<div class="check"><input type="checkbox" id="usePpCfg"' + (ppEnabled() ? " checked" : "") + '><label style="margin:0" for="usePpCfg">' + t("use_pp_toggle") + '</label></div>' +
      '<div class="hint' + (ppEnabled() ? " hidden" : "") + '" id="ppOffNote">' + t("pp_off") + '</div>' +
-     '<hr><button id="ppSave">' + t("sv_save") + '</button>' +
-     '<div id="ppSaveStatus" class="status"></div>' +
-     '<div id="ppCfgRest"' + (ppEnabled() ? "" : ' class="hidden"') + '>' +
-     '<hr>' + ppSectionHtml() + '<hr>' + docFieldsHtml() +
-     catSectionHtml() + wtokHtml() +
+     (perm("mailimport") ?
+       '<div class="check"><input type="checkbox" id="miSelEnabled"' + (((data.state || {}).mailimport_enabled) ? " checked" : "") + '><label style="margin:0" for="miSelEnabled">' + t("mi_enabled") + '</label></div>' +
+       '<div class="hint">' + t("sel_mi_note") + '</div>' : "") +
+     '<h3>' + t("dst_lbl") + '</h3>' +
+     '<div class="check"><input type="checkbox" id="tgtEbkChk"' + (activeEbk() ? " checked" : "") + '><label style="margin:0" for="tgtEbkChk">' + t("tgt_ebk") + '</label></div>' +
+     '<div class="check"><input type="checkbox" id="tgtSparkyChk"' + (activeSparky() ? " checked" : "") + '><label style="margin:0" for="tgtSparkyChk">' + t("tgt_sparky") + '</label></div>' +
+     '<div class="check"><input type="checkbox" id="tgtFireflyChk"' + (activeFirefly() ? " checked" : "") + '><label style="margin:0" for="tgtFireflyChk">Firefly III (API-Token)</label></div>' +
+     '<div id="primarySel"></div>' +
+     '<div class="hint">' + t("ff_note") + '</div>' +
+     '<div class="hint">' + t("sel_save_hint") + '</div>' +
+     '<hr><button id="selSave">' + t("sv_save") + '</button>' +
+     '<div id="selSaveStatus" class="status"></div>';
+    // Paperless: nur noch die Konfiguration (der Schalter liegt in der Auswahl)
+    ppBody.innerHTML =
+     ppSectionHtml() + '<hr>' + docFieldsHtml() +
+     wtokHtml() +
      '<div id="wfCfg">' + wfHtml() + '</div>' +
-     '</div>';
-    ebkBody.innerHTML =
-     '<div><label>' + t("tgt_lbl") + '</label>' +
-     '<div class="check"><input type="radio" name="btargetCfg" id="tgtEbkCfg" value="ebk"' + (bookingTarget() !== "sparky" ? ' checked' : '') + '><label style="margin:0" for="tgtEbkCfg">' + t("tgt_ebk") + '</label></div>' +
-     '<div class="check"><input type="radio" name="btargetCfg" id="tgtSparkyCfg" value="sparky"' + (bookingTarget() === "sparky" ? ' checked' : '') + '><label style="margin:0" for="tgtSparkyCfg">' + t("tgt_sparky") + '</label></div>' +
-     '<div class="check"><input type="radio" name="btargetCfg" id="tgtBothCfg" value="both"' + (bookingTarget() === "both" ? ' checked' : '') + '><label style="margin:0" for="tgtBothCfg">' + t("tgt_both") + '</label></div></div>' +
-     '<div class="hint">' + t("use_tgt_note") + '</div>' +
-     (activeEbk() ? '<hr>' + ebkSectionHtml() : '') +
-     (activeSparky() ? '<hr>' + sparkySectionHtml() : '') + '<hr>' +
-     '<div class="row' + (activeEbk() ? '' : ' hidden') + '"><div><label>' + t("acc_lbl") + '</label><select id="acc"></select></div>' +
+     '<hr><button id="ppSave">' + t("sv_save") + '</button>' +
+     '<div id="ppSaveStatus" class="status"></div>';
+    ebkB.innerHTML =
+     ebkSectionHtml() + '<hr>' +
+     '<div class="row"><div><label>' + t("acc_lbl") + '</label><select id="acc"></select></div>' +
      '<div><label>' + t("defcat_lbl") + '</label><select id="defcat"></select></div></div>' +
-     '<div class="row' + (activeSparky() ? '' : ' hidden') + '"><div><label>' + t("sp_acc_lbl") + '</label><select id="spAcc"></select></div>' +
-     '<div><label>' + t("sp_defcat_lbl") + '</label><select id="spDefcat"></select></div></div>' +
-     '<div class="hint">' + t("cat_hint") + '</div>' +
-     '<div class="row"><div><label>' + t("tz_lbl") + '</label><input type="text" id="tz" value="Europe/Berlin"></div></div>' +
-     maxHtml() +
-     '<div class="check"><input type="checkbox" id="dry"><label style="margin:0" for="dry">' + t("dry_lbl") + '</label></div>' +
-     '<div class="check"><input type="checkbox" id="strict"><label style="margin:0" for="strict">' + t("strict_lbl") + '</label></div>' +
      '<hr><button id="ebkSave">' + t("sv_save") + '</button>' +
      '<div id="ebkSaveStatus" class="status"></div>';
-  } else {
+    spB.innerHTML =
+     sparkySectionHtml() + '<hr>' +
+     '<div class="row"><div><label>' + t("sp_acc_lbl") + '</label><select id="spAcc"></select></div>' +
+     '<div><label>' + t("sp_defcat_lbl") + '</label><select id="spDefcat"></select></div></div>' +
+     '<hr><button id="spSave">' + t("sv_save") + '</button>' +
+     '<div id="spSaveStatus" class="status"></div>';
+    ffB.innerHTML =
+     fireflySectionHtml() + '<hr>' +
+     '<div class="row"><div><label>' + t("ff_acc_lbl") + '</label><select id="ffAcc"></select></div>' +
+     '<div><label>' + t("ff_defcat_lbl") + '</label><select id="ffDefcat"></select></div></div>' +
+     '<hr><button id="ffSave">' + t("sv_save") + '</button>' +
+     '<div id="ffSaveStatus" class="status"></div>';
+    mapB.innerHTML =
+     catSectionHtml() +
+     '<hr><button id="mapSave">' + t("sv_save") + '</button>' +
+     '<div id="mapSaveStatus" class="status"></div>';
+    renderPrimarySel();
+  } else if (!svcPerm && perm("mailimport")){
+    // Nur das Mail-Import-Recht: die Auswahl zeigt den Aktiv-Schalter,
+    // der sofort gespeichert wird (kein /api/save ohne Dienste-Recht).
+    selBody.innerHTML =
+     '<div class="check"><input type="checkbox" id="miSelEnabled"' + (((data.state || {}).mailimport_enabled) ? " checked" : "") + '><label style="margin:0" for="miSelEnabled">' + t("mi_enabled") + '</label></div>' +
+     '<div class="hint">' + t("sel_no_svc_note") + '</div>' +
+     '<div class="status" id="selSaveStatus"></div>';
     ppBody.innerHTML = "";
-    ebkBody.innerHTML = "";
+    ebkB.innerHTML = ""; spB.innerHTML = ""; ffB.innerHTML = ""; mapB.innerHTML = "";
+  } else {
+    selBody.innerHTML = "";
+    ppBody.innerHTML = "";
+    ebkB.innerHTML = ""; spB.innerHTML = ""; ffB.innerHTML = ""; mapB.innerHTML = "";
   }
 
   if (svcPerm){
@@ -8426,9 +10599,9 @@ function render(){
       if (up) up.onchange = function(){ data.usePp = this.checked; rerenderWizard(); };
       const um = document.getElementById("useMi");
       if (um) um.onchange = function(){ data.useMi = this.checked; rerenderWizard(); };
-      ["tgtEbk","tgtSparky","tgtBoth"].forEach(id => {
+      ["wTgtEbk","wTgtSparky","wTgtFirefly"].forEach(id => {
         const el = document.getElementById(id);
-        if (el) el.onchange = function(){ data.target = this.value; rerenderWizard(); };
+        if (el) el.onchange = function(){ data.target = bookingTarget(); rerenderWizard(); };
       });
       document.getElementById("scan").onclick = () => scanNet("scanout", "ppUrl", "ebkUrl");
       document.getElementById("save").onclick = () => save("saveStatus");
@@ -8437,24 +10610,32 @@ function render(){
     } else {
       const upc = document.getElementById("usePpCfg");
       if (upc) upc.onchange = function(){
-        document.getElementById("ppCfgRest").classList.toggle("hidden", !this.checked);
         document.getElementById("ppOffNote").classList.toggle("hidden", this.checked);
+        updNavVis();   // Tab sofort ein-/ausblenden (auch vor dem Speichern)
       };
+      const mseSvc = document.getElementById("miSelEnabled");
+      if (mseSvc) mseSvc.onchange = updNavVis;
+      document.getElementById("selSave").onclick = () => save("selSaveStatus");
       document.getElementById("ppSave").onclick = () => save("ppSaveStatus");
       document.getElementById("ebkSave").onclick = () => save("ebkSaveStatus");
-      ["tgtEbkCfg","tgtSparkyCfg","tgtBothCfg"].forEach(id => {
+      document.getElementById("spSave").onclick = () => save("spSaveStatus");
+      document.getElementById("ffSave").onclick = () => save("ffSaveStatus");
+      document.getElementById("mapSave").onclick = () => save("mapSaveStatus");
+      // Buchungsziele als Checkboxen: das Ziel (auch parallel) ergibt
+      // sich aus dem Kreuzchen-Set; die Tabs folgen sofort.
+      ["tgtEbkChk","tgtSparkyChk","tgtFireflyChk"].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.onchange = function(){
-          data.target = this.value;
-          render();
-          prefillForm();   // Felder wieder vorbelegen - sonst WAERE der
-                           // Zielswitch ein Datenverlust im UI
+          data.target = bookingTarget();
+          renderPrimarySel();
+          updNavVis();
         };
       });
     }
     if (document.getElementById("ppTest")) document.getElementById("ppTest").onclick = testPp;
     if (document.getElementById("ebkTest")) document.getElementById("ebkTest").onclick = testEbk;
     if (document.getElementById("spTest")) document.getElementById("spTest").onclick = testSparky;
+    if (document.getElementById("ffTest")) document.getElementById("ffTest").onclick = testFirefly;
     if (document.getElementById("catLoad")) document.getElementById("catLoad").onclick = loadCorrespondents;
     if (document.getElementById("wgen")) document.getElementById("wgen").onclick = genTok;
     if (document.getElementById("ctest")) document.getElementById("ctest").onclick = ctest;
@@ -8462,10 +10643,36 @@ function render(){
   } else {
     document.getElementById("logoutNoSvc").onclick = logout;
   }
+  // Nur Mail-Import-Recht (ohne Dienste-Recht): der Aktiv-Schalter in
+  // der Auswahl speichert sofort via /api/mailimport (Teil-Payload -
+  // der Server laesst fehlende Regeln unveraendert).
+  {
+    const mse = document.getElementById("miSelEnabled");
+    if (mse && !svcPerm) mse.onchange = async function(){
+      const st = document.getElementById("selSaveStatus");
+      try {
+        const r = await api("/api/mailimport", {enabled: this.checked});
+        if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
+        st.className = "status ok"; st.textContent = t("mi_saved");
+        updNavVis();   // Mail-Import-Tab sofort ein-/ausblenden
+      } catch (e) { st.className = "status err"; st.textContent = String(e); }
+    };
+  }
   if (logPerm){
     document.getElementById("logBtn").onclick = loadLog;
     document.getElementById("logRefresh").onclick = loadLog;
     document.getElementById("logExport").onclick = exportLog;
+    document.getElementById("infoBtn").onclick = function(){
+      const ch = ((((data.state || {}).config) || {}).update_channel)
+                  || PAGE_CHANNEL || "main";
+      document.getElementById("aboutBody").innerHTML = tf("about_body", {
+        version: PAGE_VERSION,
+        channel: (ch === "nightly" ? "Nightly" : "Main")});
+      document.getElementById("aboutModal").classList.remove("hidden");
+    };
+    document.getElementById("aboutClose").onclick = function(){
+      document.getElementById("aboutModal").classList.add("hidden");
+    };
     loadStats();
     if (configured && svcPerm){
       document.getElementById("histBtn").onclick = loadHistory;
@@ -8539,8 +10746,14 @@ function renderExpiry(){
 function fillSelect(id, items, noneLabel){
   const s = document.getElementById(id);
   if (!s) return;
+  // Aktuelle Auswahl bewahren: Der Verbindungstest fuellt die Liste
+  // neu (ggf. identisch) - eine vorher gewaehlte Option bleibt
+  // ausgewaehlt, solange sie noch existiert.
+  const prev = s.value;
   s.innerHTML = (noneLabel ? "<option value=''>" + noneLabel + "</option>" : "") +
     items.map(i => "<option value='" + esc(i.id) + "'>" + esc(i.name) + "</option>").join("");
+  if (prev && [...s.options].some(o => String(o.value) === String(prev)))
+    s.value = prev;
 }
 
 async function scanNet(outId, ppField, ebkField){
@@ -8616,6 +10829,29 @@ async function testEbk(){
   }
   updateSummary();
 }
+async function testFirefly(){
+  const st = document.getElementById("ffStatus");
+  if (!st) return;
+  st.textContent = t("testing");
+  const r = await api("/api/check/firefly",
+    {url: document.getElementById("ffUrl").value.trim(),
+     token: document.getElementById("ffTok").value.trim()});
+  if (r.ok){
+    document.getElementById("ffUrl").value = r.url;
+    data.ffAccounts = r.accounts || [];
+    data.ffCategories = r.categories || [];
+    fillSelect("ffAcc", data.ffAccounts, t("choose_acc"));
+    fillSelect("ffDefcat", data.ffCategories, t("no_cat"));
+    if (data.correspondents) renderCatRows();
+    st.className = "status ok";
+    st.textContent = tf("ff_ok", {a: data.ffAccounts.length,
+                                   c: data.ffCategories.length});
+  } else {
+    st.className = "status err";
+    st.textContent = r.error || "";
+  }
+}
+
 async function testSparky(){
   const st = document.getElementById("spStatus");
   if (!st) return;
@@ -8647,14 +10883,26 @@ async function testSparky(){
 
 async function loadCorrespondents(){
   const out = document.getElementById("catRows");
-  if (!(data.categories || []).length){
+  // Gate: nur die Kategorienlisten der AKTIVEN Ziele muessen geladen
+  // sein (per Verbindungstest) - nicht mehr zwingend ezBookkeeping.
+  const catMissing =
+    (activeEbk() && !(data.categories || []).length) ||
+    (activeSparky() && !(data.spCategories || []).length) ||
+    (activeFirefly() && !(data.ffCategories || []).length);
+  if (catMissing){
     out.className = "status"; out.textContent = t("cat_need"); return;
   }
   out.className = "status"; out.textContent = t("testing");
   try {
+    // ppUrl/ppTok liegen im Paperless-Untermenü; auf der Zuordnungs-Seite
+    // greift der Aufruf auf die gespeicherte Konfiguration zurueck.
+    const g = (id, key) => {
+      const el = document.getElementById(id);
+      return el ? el.value.trim() : (((data.state || {}).config || {})[key] || "");
+    };
     const r = await api("/api/correspondents",
-      {url: document.getElementById("ppUrl").value.trim(),
-       token: document.getElementById("ppTok").value.trim()});
+      {url: g("ppUrl", "paperless_url"),
+       token: g("ppTok", "paperless_token")});
     if (!r.ok){ out.className = "status err"; out.textContent = r.error || ""; return; }
     data.correspondents = r.items || [];
     if (!data.correspondents.length){ out.className = "status"; out.textContent = t("cat_none"); return; }
@@ -8696,19 +10944,74 @@ function suggestCat(corrName){
   return suggestRanked(corrName)[0] || "";
 }
 
+// Ziel-Mehrfachauswahl: nur die AKTIVEN Ziele stehen zur Auswahl
+// ('' = wie das globale Buchungsziel). Kombinationen werden als
+// kombinierte Ziel-Werte gespeichert (both / ebk_firefly / ...).
+const TGT_LABELS = {ebk: "ezBookkeeping", sparky: "SparkyBudget",
+                    firefly: "Firefly III"};
+function activeTargetKeys(){
+  const ks = [];
+  if (activeEbk()) ks.push("ebk");
+  if (activeSparky()) ks.push("sparky");
+  if (activeFirefly()) ks.push("firefly");
+  return ks;
+}
+function tgtSetFromValue(v){
+  if (v === "both") return ["ebk", "sparky"];
+  if (v === "all") return ["ebk", "sparky", "firefly"];
+  if (v === "ebk_firefly") return ["ebk", "firefly"];
+  if (v === "sparky_firefly") return ["sparky", "firefly"];
+  if (["ebk", "sparky", "firefly"].includes(v)) return [v];
+  return [];
+}
+function tgtValueFromSet(keys){
+  const has = k => keys.includes(k);
+  const e = has("ebk"), s = has("sparky"), f = has("firefly");
+  if (e && s && f) return "all";
+  if (e && s) return "both";
+  if (e && f) return "ebk_firefly";
+  if (s && f) return "sparky_firefly";
+  if (e) return "ebk";
+  if (s) return "sparky";
+  if (f) return "firefly";
+  return "";
+}
+
 function renderCatRows(){
   const out = document.getElementById("catRows");
   if (!out || !data.correspondents) return;
   const tgtEbk = activeEbk();
   const tgtSparky = activeSparky();
+  const tgtFirefly = activeFirefly();
   data.catAssign = {};
   data.spCatAssign = {};
+  data.spAcctAssign = {};
+  data.ffCatAssign = {};
+  data.ffAcctAssign = {};
   data.acctAssign = {};
-  data.tgtAssign = {};
-  let html = '<table class="log"><tr><th>' + t("cat_col_corr") + '</th><th>' +
-    t("tgt_col") + '</th>' +
-    (tgtEbk ? '<th>' + t("cat_col_cat") + '</th><th>' + t("acc_col") + '</th>' : '') +
-    (tgtSparky ? '<th>' + t("sp_cat_col") + '</th>' : '') + '</tr>';
+  data.tgtSets = data.tgtSets || {};
+  // Filter-Zeile: direkt ueber den zugehoerigen Spalten (gleiche
+  // Tabelle => gleiche Spaltenbreiten). Absender-Textfeld ueber der
+  // Absender-Spalte, Ziel-Mehrfachauswahl ueber der Ziel-Spalte.
+  const actives0 = activeTargetKeys();
+  const fBtnLabel = (data.tgtFilterKeys || []).length
+    ? (data.tgtFilterKeys || []).map(k => TGT_LABELS[k]).join(" + ")
+    : t("filter_all");
+  const fChk = k =>
+    '<label class="msOpt"><input type="checkbox" class="tgtFilterChk" data-key="' + k + '"' +
+    ((data.tgtFilterKeys || []).includes(k) ? " checked" : "") + '> ' + TGT_LABELS[k] + '</label>';
+  let html = '<table class="log">' +
+    '<tr class="fltRow"><td>' +
+    '<input type="text" id="senderFilter" placeholder="' + esc(t("filter_senders_lbl")) +
+    '" value="' + esc(data.senderFilter || "") + '"></td><td>' +
+    '<div class="msWrap"><button type="button" class="msBtn" id="tgtFilterBtn">' +
+    esc(fBtnLabel) + ' &#9662;</button>' +
+    '<div class="msPanel hidden" id="tgtFilterPanel">' +
+    (actives0.length ? actives0.map(fChk).join("") :
+      '<div class="msOff">' + esc(t("sel_tgt_none")) + '</div>') +
+    '</div></div></td><td></td></tr>' +
+    '<tr><th style="min-width:120px">' + t("cat_col_corr") + '</th><th style="min-width:130px">' +
+    t("tgt_col") + '</th><th>' + t("cat_acc_lbl") + '</th></tr>';
   data.correspondents.forEach((c, i) => {
     // Gespeicherte Regel (sofern vorhanden) wiederherstellen
     let rule = null;
@@ -8743,20 +11046,76 @@ function renderCatRows(){
       spsel = sr[0] || "";
     }
     data.spCatAssign[c.name] = spsel;
-    // Ziel je Absender ('' = wie das globale Buchungsziel)
-    data.tgtAssign[c.name] = (rule && rule.target) || "";
+    // SparkyBudget: Konto je Absender aus der gespeicherten Regel
+    let spasel = "";
+    if (rule && rule.sparky_account_id){
+      const sa = (data.spAccounts || [])
+        .find(x => String(x.id) === String(rule.sparky_account_id));
+      if (sa) spasel = String(sa.id);
+    }
+    data.spAcctAssign[c.name] = spasel;
+    // Firefly III: Kategorie (Ranking gegen die Firefly-Liste) + Konto
+    let ffsel = "";
+    if (rule && rule.firefly_category){
+      const fc = (data.ffCategories || [])
+        .find(x => x.bare === rule.firefly_category);
+      if (fc) ffsel = String(fc.id);
+    }
+    if (!ffsel && tgtFirefly && (data.ffCategories || []).length){
+      const fr = suggestRanked(c.name, data.ffCategories);
+      ffsel = fr[0] || "";
+    }
+    data.ffCatAssign[c.name] = ffsel;
+    // Firefly III: Konto je Absender aus der gespeicherten Regel
+    let ffasel = "";
+    if (rule && rule.firefly_account_id){
+      const fa = (data.ffAccounts || [])
+        .find(x => String(x.id) === String(rule.firefly_account_id));
+      if (fa) ffasel = String(fa.id);
+    }
+    data.ffAcctAssign[c.name] = ffasel;
+    // Ziel je Absender: Mehrfachauswahl ueber die AKTIVEN Ziele
+    // ('' = wie das globale Buchungsziel). Gespeicherte Kombis werden
+    // in die Menge zerlegt; nicht mehr aktive Ziele fallen weg.
+    data.tgtSets = data.tgtSets || {};
+    const actives = activeTargetKeys();
+    // Vorhandene (ungefilterte) Auswahl bewahren - der Re-Render nach
+    // einer Checkbox-Aenderung darf sie nicht auf die gespeicherte
+    // Regel zuruecksetzen; nur nicht mehr aktive Ziele fallen weg.
+    let tgtSet = tgtSetFromValue((rule && rule.target) || "")
+      .filter(k => actives.includes(k));
+    if (Object.prototype.hasOwnProperty.call(data.tgtSets, c.name)){
+      tgtSet = (data.tgtSets[c.name] || []).filter(k => actives.includes(k));
+    }
+    data.tgtSets[c.name] = tgtSet;
+    // Effektive Zielauswahl fuer die Felder: leer = Standard = HAUPTZIEL
+    // (nicht mehr alle aktiven Ziele - das Standard-Ziel ist im
+    // Auswahl-Tab als Hauptziel gewaehlt).
+    const prim = primaryTarget();
+    const effSet = tgtSet.length ? tgtSet : (prim ? [prim] : actives);
     const opt = (x, selId) =>
       "<option value='" + esc(String(x.id)) + "'" +
       (String(x.id) === String(selId) ? " selected" : "") +
       ">" + esc(x.name) + "</option>";
-    const tgtOpts = [["", t("tgt_std")], ["ebk", "ezBookkeeping"],
-                     ["sparky", "SparkyBudget"], ["both", t("tgt_both")]]
-      .map(p => "<option value='" + p[0] + "'" +
-        (data.tgtAssign[c.name] === p[0] ? " selected" : "") +
-        ">" + esc(p[1]) + "</option>").join("");
-    html += '<tr><td>' + esc(c.name) + '</td><td>' +
-      '<select class="tgtSel" data-idx="' + i + '">' + tgtOpts + '</select></td>';
-    if (tgtEbk){
+    const msBtnLabel = tgtSet.length
+      ? tgtSet.map(k => TGT_LABELS[k]).join(" + ")
+      : t("tgt_std");
+    const msChk = key =>
+      '<label class="msOpt"><input type="checkbox" class="tgtChk" data-idx="' + i +
+      '" data-key="' + key + '"' + (tgtSet.includes(key) ? " checked" : "") +
+      '> ' + TGT_LABELS[key] + '</label>';
+    html += '<tr data-sender="' + esc(c.name) + '" data-effset="' + effSet.join(",") + '"><td>' + esc(c.name) + '</td><td>' +
+      '<div class="msWrap"><button type="button" class="msBtn" data-idx="' + i +
+      '">' + esc(msBtnLabel) + ' &#9662;</button>' +
+      '<div class="msPanel hidden" data-idx="' + i + '">' +
+      (actives.length ? actives.map(msChk).join("") :
+        '<div class="msOff">' + esc(t("sel_tgt_none")) + '</div>') +
+      '</div></div></td><td class="tgtFields">';
+    // Felder je Ziel UNTEREINANDER: statt je Ziel zwei Tabellen-Spalten
+    // (bei drei Zielen sechs enge Spalten) bekommt jedes (effektiv)
+    // ausgewaehlte Ziel eine Zeile mit Kategorie + Konto.
+    const lines = [];
+    if (tgtEbk && effSet.includes("ebk")){
       const byId = id => (data.categories || []).find(x => String(x.id) === String(id));
       const sugg = ranked.map(byId).filter(Boolean);
       const suggIds = sugg.map(x => String(x.id));
@@ -8766,20 +11125,21 @@ function renderCatRows(){
         "<option value='" + esc(String(a.id)) + "'" +
         (String(a.id) === String(acsel) ? " selected" : "") +
         ">" + esc(a.name) + "</option>";
-      html += '<td>' +
+      lines.push('<div class="tgtLine"><span class="tgtName">' +
+        TGT_LABELS.ebk + '</span>' +
         '<select class="catSel" data-idx="' + i + '">' +
         "<option value=''>" + esc(t("cat_std")) + "</option>" +
         (sugg.length ? "<optgroup label='" + esc(t("cat_sugg")) + "'>" +
           sugg.map(x => opt(x, sel)).join("") + "</optgroup>" : "") +
         "<optgroup label='" + esc(t("cat_all")) + "'>" +
           rest.map(x => opt(x, sel)).join("") + "</optgroup>" +
-        '</select></td><td>' +
+        '</select>' +
         '<select class="accSel" data-idx="' + i + '">' +
         "<option value=''>" + esc(t("acc_std")) + "</option>" +
         (data.accounts || []).map(optAcc).join("") +
-        '</select></td>';
+        '</select></div>');
     }
-    if (tgtSparky){
+    if (tgtSparky && effSet.includes("sparky")){
       const spSugg = suggestRanked(c.name, data.spCategories)
         .map(id => (data.spCategories || [])
           .find(x => String(x.id) === String(id)))
@@ -8787,16 +11147,50 @@ function renderCatRows(){
       const spSuggIds = spSugg.map(x => String(x.id));
       const spRest = (data.spCategories || [])
         .filter(x => !spSuggIds.includes(String(x.id)));
-      html += '<td>' +
+      lines.push('<div class="tgtLine"><span class="tgtName">' +
+        TGT_LABELS.sparky + '</span>' +
         '<select class="spCatSel" data-idx="' + i + '">' +
         "<option value=''>" + esc(t("cat_std")) + "</option>" +
         (spSugg.length ? "<optgroup label='" + esc(t("cat_sugg")) + "'>" +
           spSugg.map(x => opt(x, spsel)).join("") + "</optgroup>" : "") +
         "<optgroup label='" + esc(t("cat_all")) + "'>" +
           spRest.map(x => opt(x, spsel)).join("") + "</optgroup>" +
-        '</select></td>';
+        '</select>' +
+        '<select class="spAccSel" data-idx="' + i + '">' +
+        "<option value=''>" + esc(t("acc_std")) + "</option>" +
+        (data.spAccounts || []).map(a =>
+          "<option value='" + esc(String(a.id)) + "'" +
+          (String(a.id) === String(spasel) ? " selected" : "") +
+          ">" + esc(a.name) + "</option>").join("") +
+        '</select></div>');
     }
-    html += '</tr>';
+    if (tgtFirefly && effSet.includes("firefly")){
+      const ffSugg = suggestRanked(c.name, data.ffCategories)
+        .map(id => (data.ffCategories || [])
+          .find(x => String(x.id) === String(id)))
+        .filter(Boolean);
+      const ffSuggIds = ffSugg.map(x => String(x.id));
+      const ffRest = (data.ffCategories || [])
+        .filter(x => !ffSuggIds.includes(String(x.id)));
+      lines.push('<div class="tgtLine"><span class="tgtName">' +
+        TGT_LABELS.firefly + '</span>' +
+        '<select class="ffCatSel" data-idx="' + i + '">' +
+        "<option value=''>" + esc(t("cat_std")) + "</option>" +
+        (ffSugg.length ? "<optgroup label='" + esc(t("cat_sugg")) + "'>" +
+          ffSugg.map(x => opt(x, ffsel)).join("") + "</optgroup>" : "") +
+        "<optgroup label='" + esc(t("cat_all")) + "'>" +
+          ffRest.map(x => opt(x, ffsel)).join("") + "</optgroup>" +
+        '</select>' +
+        '<select class="ffAccSel" data-idx="' + i + '">' +
+        "<option value=''>" + esc(t("acc_std")) + "</option>" +
+        (data.ffAccounts || []).map(a =>
+          "<option value='" + esc(String(a.id)) + "'" +
+          (String(a.id) === String(ffasel) ? " selected" : "") +
+          ">" + esc(a.name) + "</option>").join("") +
+        '</select></div>');
+    }
+    html += (lines.length ? lines.join("") :
+      '<div class="msOff">—</div>') + '</td></tr>';
   });
   html += '</table>';
   out.className = "status";
@@ -8811,9 +11205,101 @@ function renderCatRows(){
   };
   wire("catSel", data.catAssign);
   wire("spCatSel", data.spCatAssign);
+  wire("spAccSel", data.spAcctAssign);
+  wire("ffCatSel", data.ffCatAssign);
+  wire("ffAccSel", data.ffAcctAssign);
   wire("accSel", data.acctAssign);
-  wire("tgtSel", data.tgtAssign);
+  // Ziel-Mehrfachauswahl: Button oeffnet das Panel, Checkboxen aendern
+  // die Auswahl; die Tabelle wird neu aufgebaut (Felder je Auswahl).
+  out.querySelectorAll("button.msBtn").forEach(btn => {
+    btn.onclick = () => {
+      out.querySelectorAll(".msPanel").forEach(p => {
+        if (p.dataset.idx !== btn.dataset.idx) p.classList.add("hidden");
+      });
+      const panel = out.querySelector('.msPanel[data-idx="' + btn.dataset.idx + '"]');
+      if (panel) panel.classList.toggle("hidden");
+    };
+  });
+  out.querySelectorAll("input.tgtChk").forEach(chk => {
+    chk.onchange = function(){
+      const set = data.tgtSets[data.correspondents[+this.dataset.idx].name];
+      const key = this.dataset.key;
+      if (this.checked){ if (!set.includes(key)) set.push(key); }
+      else { const p = set.indexOf(key); if (p >= 0) set.splice(p, 1); }
+      const idx = this.dataset.idx;
+      renderCatRows();
+      const panel = out.querySelector('.msPanel[data-idx="' + idx + '"]');
+      if (panel) panel.classList.remove("hidden");
+    };
+  });
+  if (!document.msOutHandler){
+    document.msOutHandler = (ev) => {
+      document.querySelectorAll(".msPanel:not(.hidden)").forEach(p => {
+        if (!p.parentElement.contains(ev.target)) p.classList.add("hidden");
+      });
+    };
+    document.addEventListener("click", document.msOutHandler);
+  }
+  wireSenderFilter();
+  applySenderFilter();
   updateSummary();
+}
+
+// Filter ueber der Absender-Tabelle: blendet Zeilen nur ein/aus -
+// keine Neu-Render, damit ungespeicherte Zuordnungen erhalten bleiben.
+// Textfilter (Absender, Groess-/Klein egal) UND Ziel-Filter (OR ueber
+// die gewaehlten Ziele) kombinieren sich mit UND.
+function applySenderFilter(){
+  const out = document.getElementById("catRows");
+  if (!out) return;
+  const q = String(data.senderFilter || "").trim().toLowerCase();
+  const keys = data.tgtFilterKeys || [];
+  out.querySelectorAll("tr[data-sender]").forEach(tr => {
+    let show = true;
+    if (q) show = tr.dataset.sender.toLowerCase().includes(q);
+    if (show && keys.length){
+      const eff = String(tr.dataset.effset || "").split(",");
+      show = keys.some(k => eff.includes(k));
+    }
+    tr.classList.toggle("hidden", !show);
+  });
+}
+
+function wireSenderFilter(){
+  const inp = document.getElementById("senderFilter");
+  if (inp){
+    inp.oninput = function(){
+      data.senderFilter = this.value;
+      applySenderFilter();
+    };
+  }
+  const btn = document.getElementById("tgtFilterBtn");
+  const panel = document.getElementById("tgtFilterPanel");
+  if (btn && panel){
+    btn.onclick = () => {
+      document.querySelectorAll(".msPanel:not(.hidden)").forEach(p => {
+        if (p !== panel) p.classList.add("hidden");
+      });
+      panel.classList.toggle("hidden");
+    };
+  }
+  document.querySelectorAll("input.tgtFilterChk").forEach(chk => {
+    chk.onchange = function(){
+      const k = this.dataset.key;
+      data.tgtFilterKeys = data.tgtFilterKeys || [];
+      const p = data.tgtFilterKeys.indexOf(k);
+      if (this.checked){ if (p < 0) data.tgtFilterKeys.push(k); }
+      else { if (p >= 0) data.tgtFilterKeys.splice(p, 1); }
+      const btn2 = document.getElementById("tgtFilterBtn");
+      if (btn2){
+        btn2.textContent = "";
+        btn2.innerHTML = esc((data.tgtFilterKeys.length
+          ? data.tgtFilterKeys.map(x => TGT_LABELS[x]).join(" + ")
+          : t("filter_all"))) + " &#9662;";
+      }
+      applySenderFilter();
+    };
+  });
 }
 
 function buildCatMap(){
@@ -8828,15 +11314,26 @@ function buildCatMap(){
   for (const corr of data.correspondents){
     const id = data.catAssign[corr.name];
     const spid = data.spCatAssign[corr.name];
+    const spaid = (data.spAcctAssign || {})[corr.name] || "";
+    const ffid = (data.ffCatAssign || {})[corr.name] || "";
+    const ffaid = (data.ffAcctAssign || {})[corr.name] || "";
     const cat = (data.categories || []).find(x => String(x.id) === String(id));
     const spcat = (data.spCategories || [])
       .find(x => String(x.id) === String(spid));
-    const tgt = data.tgtAssign[corr.name] || "";
-    if (!cat && !spcat && !tgt) continue;
+    const ffcat = (data.ffCategories || [])
+      .find(x => String(x.id) === String(ffid));
+    // Ziel je Absender aus der Mehrfachauswahl; entspricht die Auswahl
+    // dem globalen Standard, wird sie als '' (wie Standard) gespeichert.
+    let tgt = tgtValueFromSet((data.tgtSets || {})[corr.name] || []);
+    if (tgt === bookingTarget()) tgt = "";
+    if (!cat && !spcat && !ffcat && !tgt) continue;
     const rule = {category: cat ? cat.bare : "", match: [corr.name]};
     const aid = data.acctAssign[corr.name];
     if (aid) rule.account_id = aid;
     if (spcat) rule.sparky_category = spcat.bare;
+    if (spaid) rule.sparky_account_id = spaid;
+    if (ffcat) rule.firefly_category = ffcat.bare;
+    if (ffaid) rule.firefly_account_id = ffaid;
     if (tgt) rule.target = tgt;
     rules.push(rule);
   }
@@ -8853,44 +11350,83 @@ function genTok(){
 }
 
 function cfg(){
-  // Defensiv: je Modus liegen die Felder im Assistenten oder in den
-  // Einstellungs-Unterseiten - fehlende Felder zaehlen als leer.
-  const g = (id) => { const el = document.getElementById(id); return el ? el.value : ""; };
-  const chk = (id, dflt) => { const el = document.getElementById(id); return el ? el.checked : dflt; };
-  const c = {
-    use_paperless: usePpNow(),
-    paperless_url: g("ppUrl").trim(),
-    paperless_token: g("ppTok").trim(),
-    ebk_url: g("ebkUrl").trim(),
-    ebk_token: g("ebkTok").trim(),
-    ebk_token_expiry: expiryDateFromDays(parseInt(g("tokExp"), 10)),
-    account_id: g("acc"),
-    // Achtung: die Bridge matcht nackte Unterkategorie-Namen ('bare'),
-    // nicht den vollen Pfad aus der Anzeige
-    default_category: ((data.categories || []).find(c =>
-      String(c.id) === String(g("defcat"))) || {}).bare || "",
-    category_map: buildCatMap(),
-    tag_name: g("tag").trim() || "Paperless",
-    required_document_type: g("reqtype").trim(),
-    timezone: g("tz").trim() || "Europe/Berlin",
-    webhook_token: g("wtok").trim(),
-    dry_run: chk("dry", true),
-    amount_strict: chk("strict", true),
-    max_booking_eur: g("maxEur").trim() || "0",
-    update_channel: g("selChan") || "main",
-    booking_target: bookingTarget(),
-    sparky_url: g("spUrl").trim(),
-    sparky_user: g("spUser").trim(),
-    sparky_pass: g("spPass").trim(),
-    sparky_account_id: g("spAcc"),
-    sparky_default_category: ((data.spCategories || []).find(c =>
-      String(c.id) === String(g("spDefcat"))) || {}).bare || "",
-    account_name: (data.accNames || {})[String(g("spAcc"))] || ""
+  // Defensiv: Jede Einstellungs-Seite zeigt nur ihre eigenen Felder.
+  // Existiert ein Element nicht im DOM, wird der Key gar nicht geschickt
+  // - der Server behaelt dann den gespeicherten Wert (Datenverlust-
+  // Schutz). Im Assistenten existieren alle Felder, er schickt alles wie
+  // bisher.
+  const val = (id, fn) => {
+    const el = document.getElementById(id);
+    return el ? fn(el.value) : undefined;
   };
-  // Assistent: der Mail-Import-Haken aktiviert den Import dauerhaft;
-  // im Betrieb verwaltet die Mail-Import-Seite den Schalter selbst
-  // (Feld existiert dann nicht - der Server laesst die .env unveraendert).
-  const um = document.getElementById("useMi");
+  const chkv = (id) => {
+    const el = document.getElementById(id);
+    return el ? el.checked : undefined;
+  };
+  const el = (id) => document.getElementById(id);
+  const c = {
+    category_map: buildCatMap(),
+    update_channel: val("selChan", v => v) || "main",
+    booking_target: bookingTarget(),
+    active_targets: activeSetRaw().join(",")
+  };
+  const set = (k, v) => { if (v !== undefined) c[k] = v; };
+  const upEl = el("usePp") || el("usePpCfg");
+  if (upEl) c.use_paperless = upEl.checked;
+  set("paperless_url", val("ppUrl", v => v.trim()));
+  set("paperless_token", val("ppTok", v => v.trim()));
+  set("ebk_url", val("ebkUrl", v => v.trim()));
+  set("ebk_token", val("ebkTok", v => v.trim()));
+  set("ebk_token_expiry",
+      el("tokExp") ? expiryDateFromDays(parseInt(el("tokExp").value, 10)) : undefined);
+  set("account_id", val("acc", v => v));
+  // Achtung: die Bridge matcht nackte Unterkategorie-Namen ('bare'),
+  // nicht den vollen Pfad aus der Anzeige
+  if (el("defcat"))
+    c.default_category = ((data.categories || []).find(x =>
+      String(x.id) === String(el("defcat").value)) || {}).bare || "";
+  set("tag_name", val("tag", v => v.trim() || "paperledger"));
+  set("required_document_type", val("reqtype", v => v.trim()));
+  // Buchungs-Verhalten: im Assistenten die Wizard-Felder (tz/dry/...),
+  // im Betrieb die Allgemein-Seite (genTz/genDry/...). setAny nimmt das
+  // erste existierende Element - die IDs sind bewusst getrennt, weil
+  // die Einstellungs-Karte im DOM vor dem Assistenten steht.
+  const setAny = (k, ids, fn) => {
+    for (const id of ids){
+      const e2 = document.getElementById(id);
+      if (e2){ c[k] = fn(e2.value); return; }
+    }
+  };
+  const chkAny = (k, ids) => {
+    for (const id of ids){
+      const e2 = document.getElementById(id);
+      if (e2){ c[k] = e2.checked; return; }
+    }
+  };
+  setAny("timezone", ["tz", "genTz"], v => v.trim() || "Europe/Berlin");
+  chkAny("dry_run", ["dry", "genDry"]);
+  chkAny("amount_strict", ["strict", "genStrict"]);
+  setAny("max_booking_eur", ["maxEur", "genMax"], v => v.trim() || "0");
+  chkAny("ebk_attachments", ["ebkAtt", "genAtt"]);
+  set("webhook_token", val("wtok", v => v.trim()));
+  set("sparky_url", val("spUrl", v => v.trim()));
+  set("sparky_user", val("spUser", v => v.trim()));
+  set("sparky_pass", val("spPass", v => v.trim()));
+  set("sparky_account_id", val("spAcc", v => v));
+  if (el("spDefcat"))
+    c.sparky_default_category = ((data.spCategories || []).find(x =>
+      String(x.id) === String(el("spDefcat").value)) || {}).bare || "";
+  if (el("spAcc"))
+    c.account_name = (data.accNames || {})[el("spAcc").value] || "";
+  set("firefly_url", val("ffUrl", v => v));
+  set("firefly_token", val("ffTok", v => v));
+  set("firefly_account_id", val("ffAcc", v => v));
+  if (el("ffDefcat"))
+    c.firefly_default_category = ((data.ffCategories || []).find(x =>
+      String(x.id) === String(el("ffDefcat").value)) || {}).bare || "";
+  // Assistent oder Dienst-Auswahl: der Mail-Import-Haken aktiviert den
+  // Import dauerhaft; ohne das Feld bleibt der gespeicherte Zustand.
+  const um = el("useMi") || el("miSelEnabled");
   if (um) c.mailimport_enabled = um.checked;
   return c;
 }
@@ -8899,15 +11435,22 @@ function updateSummary(){
   const sumEl = document.getElementById("sum");
   if (!sumEl) return;
   const c = cfg();
+  // Ziel-Checkboxen: Zusammenstellung analog bookingTarget()
+  const tgt = bookingTarget();
+  const tgtLine =
+    tgt === "sparky" ? "SparkyBudget:  " + (c.sparky_url || "") :
+    tgt === "firefly" ? "Firefly III:   " + (c.firefly_url || "") :
+    tgt === "both" ? "ezBookkeeping: " + (c.ebk_url || "") + " + SparkyBudget: " + (c.sparky_url || "") :
+    tgt === "all" ? "ezBookkeeping: " + (c.ebk_url || "") + " + SparkyBudget: " + (c.sparky_url || "") + " + Firefly III: " + (c.firefly_url || "") :
+    tgt === "ebk_firefly" ? "ezBookkeeping: " + (c.ebk_url || "") + " + Firefly III: " + (c.firefly_url || "") :
+    tgt === "sparky_firefly" ? "SparkyBudget: " + (c.sparky_url || "") + " + Firefly III: " + (c.firefly_url || "") :
+    tgt === "ebk" ? "ezBookkeeping: " + (c.ebk_url || "") :
+    "(" + t("sel_tgt_none") + ")";
   sumEl.textContent =
-    "Paperless:     " + c.paperless_url + "\n" +
-    (bookingTarget() === "sparky"
-      ? "SparkyBudget:  " + c.sparky_url
-      : bookingTarget() === "both"
-        ? "ezBookkeeping: " + c.ebk_url + " + SparkyBudget: " + c.sparky_url
-        : "ezBookkeeping: " + c.ebk_url) + "\n" +
-    "Account ID:    " + c.account_id + "\n" +
-    "Dry-Run:       " + (c.dry_run ? "yes" : "no") + "\n" +
+    "Paperless:     " + (c.paperless_url || "") + "\n" +
+    tgtLine + "\n" +
+    "Account ID:    " + (c.account_id || "") + "\n" +
+    "Demo-Modus:    " + (c.dry_run ? "ja" : "nein") + "\n" +
     "Token bis:     " + (c.ebk_token_expiry ? c.ebk_token_expiry + " (" + (document.getElementById("tokExp").value || "?") + "d)" : "-") + "\n" +
     "Webhook token: " + (c.webhook_token ? "(set)" :
       ((data.state || {}).configured ? "(kept)" : "(missing)")) + "\n" +
@@ -8936,6 +11479,12 @@ async function save(statusId){
   const st = document.getElementById(statusId || "saveStatus");
   if (!st) return;
   const c = cfg();
+  // Buchungsziele sind Checkboxen: gar kein Kreuz heisst kein Ziel -
+  // dann nichts schicken, der Server wuerde nur mit einem kryptischen
+  // Fehler antworten.
+  if (!c.booking_target){
+    st.className = "status err"; st.textContent = t("sel_tgt_none"); return;
+  }
   if (!c.webhook_token && c.use_paperless && !(data.state || {}).configured){
     st.className = "status err"; st.textContent = t("wtok_missing"); return;
   }
@@ -8968,17 +11517,36 @@ async function ctest(){
   if (!st) return;
   const delEl = document.getElementById("delTest");
   st.textContent = t("ctest_run");
-  const r = await api("/api/test", {keep: !(delEl || {}).checked});
+  let r = null;
+  try {
+    // Schutz gegen haengende Tests: Der Verbindungstest soll maximal
+    // 120 s laufen - danach gibt es eine klare Fehlermeldung statt
+    // einem endlos laufenden "Verbindungstest laeuft ...".
+    r = await Promise.race([
+      api("/api/test", {keep: !(delEl || {}).checked}),
+      new Promise((_, rej) =>
+        setTimeout(() => rej(new Error("__timeout__")), 120000))
+    ]);
+  } catch (e) {
+    if (String(e.message) === "not logged in") throw e;
+    st.className = "status err";
+    st.textContent = String(e.message) === "__timeout__"
+      ? t("ctest_timeout")
+      : t("ctest_err") + " " + String(e.message || e);
+    return;
+  }
   let extra = "";
   if (r.category_used) extra = " " + tf("cat_used", {c: r.category_used});
   if (r.error){ st.className = "status err"; st.textContent = r.error + extra; return; }
   let msg = "";
   if (r.paperless_read !== null && r.paperless_read !== undefined)
     msg += t("ct_pp") + ": " + (r.paperless_read ? t("ct_ok") : t("ct_fail")) + " | ";
-  const bid = r.booked_id || r.sparky_booked_id;
+  const bid = r.booked_id || r.sparky_booked_id || r.firefly_booked_id;
   msg += t("ct_book") + ": " + (bid ? tf("ct_created", {i: bid}) : t("ct_fail"));
   if (r.booked_id && r.sparky_booked_id)
     msg += " | SparkyBudget: " + tf("ct_created", {i: r.sparky_booked_id});
+  if ((r.booked_id || r.sparky_booked_id) && r.firefly_booked_id)
+    msg += " | Firefly III: " + tf("ct_created", {i: r.firefly_booked_id});
   if (r.deleted !== undefined) msg += " | " + (r.deleted ? t("ct_del") : t("ct_nodel"));
   if (r.no_delete) msg += " | " + t("ct_sparky_nodel");
   msg += extra;
@@ -9365,17 +11933,30 @@ function prefillForm(){
   if (c.ebk_url) setVal("ebkUrl", c.ebk_url);
   if (c.sparky_url) setVal("spUrl", c.sparky_url);
   if (c.sparky_user) setVal("spUser", c.sparky_user);
-  if (typeof c.max_booking_eur !== "undefined")
+  if (c.firefly_url) setVal("ffUrl", c.firefly_url);
+  if (typeof c.max_booking_eur !== "undefined"){
     setVal("maxEur", c.max_booking_eur || "0");
-  setVal("tag", c.tag_name || "Paperless");
+    setVal("genMax", c.max_booking_eur || "0");
+  }
+  if (typeof c.ebk_attachments !== "undefined"){
+    setChk("ebkAtt", c.ebk_attachments);
+    setChk("genAtt", c.ebk_attachments);
+  }
+  setVal("tag", c.tag_name || "paperledger");
   setVal("reqtype", c.required_document_type || "");
   setVal("tz", c.timezone || "Europe/Berlin");
+  setVal("genTz", c.timezone || "Europe/Berlin");
   try { data.savedCatMap = JSON.parse(c.category_map || "[]"); } catch (e) { data.savedCatMap = []; }
   if (data.state.dry_run !== null && data.state.dry_run !== undefined)
     setChk("dry", data.state.dry_run);
-  if (c.amount_strict !== undefined) setChk("strict", c.amount_strict);
+  if (data.state.dry_run !== null && data.state.dry_run !== undefined)
+    setChk("genDry", data.state.dry_run);
+  if (c.amount_strict !== undefined){
+    setChk("strict", c.amount_strict);
+    setChk("genStrict", c.amount_strict);
+  }
   if (c.update_channel) setVal("selChan", c.update_channel);
-  ["ppTok", "ebkTok", "spPass", "wtok"].forEach(id => {
+  ["ppTok", "ebkTok", "spPass", "ffTok", "wtok"].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.placeholder = t("tok_kept");
   });
@@ -9450,6 +12031,28 @@ async function loadEbkLists(c){
           if (el) el.value = r2.url; }
         if (c.sparky_user){ const u = document.getElementById("spUser");
           if (u) u.value = c.sparky_user; }
+      }
+    }
+    if (["firefly", "all"].includes(tgt)){
+      const r3 = await api("/api/check/firefly", {url: "", token: ""});
+      if (r3.ok){
+        data.ffAccounts = r3.accounts || [];
+        data.ffCategories = r3.categories || [];
+        fillSelect("ffAcc", data.ffAccounts, t("choose_acc"));
+        fillSelect("ffDefcat", data.ffCategories, t("no_cat"));
+        const ffAcc = document.getElementById("ffAcc");
+        if (ffAcc && c.firefly_account_id &&
+            [...ffAcc.options].some(o => o.value === c.firefly_account_id)){
+          ffAcc.value = c.firefly_account_id;
+        }
+        const ffDefcat = document.getElementById("ffDefcat");
+        if (ffDefcat && c.firefly_default_category){
+          const fc = data.ffCategories.find(x =>
+            (x.bare || "").toLowerCase() ===
+            String(c.firefly_default_category).toLowerCase());
+          if (fc) ffDefcat.value = fc.id;
+        }
+        if (r3.url) setVal("ffUrl", r3.url);
       }
     }
     updateSummary();
@@ -9658,7 +12261,7 @@ class Handler(BaseHTTPRequestHandler):
             # __PL_CHANNEL__: Kanal dieser Instanz - Nightly-Instanzen zeigen
             # im Banner oben NIGHTLY statt BETA (siehe applyBanner in PAGE).
             body = PAGE.replace("__PL_VERSION__", app_version()).replace(
-                "__PL_CHANNEL__", env_read("UPDATE_CHANNEL") or "main").encode("utf-8")
+                "__PL_CHANNEL__", current_channel()).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -9760,8 +12363,7 @@ class Handler(BaseHTTPRequestHandler):
                         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
                     update_notice = {"from": last_seen, "to": cur,
                                      "date": stamp,
-                                     "channel": (env_read("UPDATE_CHANNEL")
-                                                 or "main")}
+                                     "channel": current_channel()}
                     LOG("Update notice synthesized (%s -> %s)"
                         % (last_seen, cur))
             config = None
@@ -9776,18 +12378,25 @@ class Handler(BaseHTTPRequestHandler):
                     "account_id": env_read("EBK_ACCOUNT_ID"),
                     "sparky_account_id": env_read("SPARKY_ACCOUNT_ID"),
                     "booking_target": env_read("BOOKING_TARGET") or "ebk",
+                    "active_targets": env_read("ACTIVE_TARGETS") or "",
                     "sparky_url": env_read("SPARKY_URL") or "",
                     "sparky_user": env_read("SPARKY_USER") or "",
                     "sparky_account_name": env_read("SPARKY_ACCOUNT_NAME") or "",
                     "sparky_default_category": env_read("SPARKY_DEFAULT_CATEGORY") or "",
+                    "sparky_account_id": env_read("SPARKY_ACCOUNT_ID") or "",
+                    "firefly_url": env_read("FIREFLY_URL") or "",
+                    "firefly_account_id": env_read("FIREFLY_ACCOUNT_ID") or "",
+                    "firefly_default_category": env_read("FIREFLY_DEFAULT_CATEGORY") or "",
                     "default_category": env_read("EBK_DEFAULT_CATEGORY"),
                     "category_map": env_read("CATEGORY_MAP") or "[]",
-                    "tag_name": env_read("EBK_TAG_NAME") or "Paperless",
+                    "tag_name": tag_name_read(),
                     "required_document_type": env_read("REQUIRED_DOCUMENT_TYPE") or "",
                     "timezone": env_read("EBK_TIMEZONE") or "Europe/Berlin",
                     "amount_strict": (env_read("AMOUNT_STRICT") or "true").lower() != "false",
                     "max_booking_eur": (env_read("MAX_BOOKING_EUR") or "0").strip() or "0",
-                    "update_channel": env_read("UPDATE_CHANNEL") or "main",
+                    "ebk_attachments": (env_read("EBK_ATTACHMENTS") or "false").lower()
+                    in ("1", "true", "yes", "on"),
+                    "update_channel": current_channel(),
                     "auto_update": (env_read("AUTO_UPDATE") or "false").lower() in ("1", "true", "yes", "on"),
                     "auto_update_freq": env_read("AUTO_UPDATE_FREQ") or "daily",
                     "auto_update_time": env_read("AUTO_UPDATE_TIME") or "04:30",
@@ -9799,6 +12408,9 @@ class Handler(BaseHTTPRequestHandler):
                              "paperless_enabled": (env_read("PAPERLESS_ENABLED") or "true")
                                                    .strip().lower()
                                                    not in ("0", "false", "no", "off"),
+                             "mailimport_enabled": (env_read("MAILIMPORT_ENABLED")
+                                                    or "false").lower()
+                             in ("1", "true", "yes", "on"),
                              "dry_run": (env_read("DRY_RUN") or "true").lower() != "false"
                                         if configured else None,
                              "token_expiry": token_expiry_info(),
@@ -9874,6 +12486,27 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not found"})
 
     def do_POST(self):
+        # Sicherheitsnetz: Jede unbehandelte Exception in einem Endpoint
+        # wird als JSON-Fehler mit Traceback zurueckgegeben statt die
+        # Verbindung still zu schliessen (der Browser sieht sonst nur
+        # 'NetworkError', der Fehler ist im Journal kaum zuzuordnen).
+        try:
+            self._do_post_inner()
+        except Exception:
+            import traceback as _tb
+            _tb_str = _tb.format_exc()
+            try:
+                LOG("UNBEHANDELTER FEHLER in %s: %s"
+                    % (self.path, _tb_str))
+            except Exception:
+                pass
+            try:
+                self._json(500, {"error": "Internal error: %s"
+                                 % _tb_str.strip()[-1500:]})
+            except Exception:
+                pass
+
+    def _do_post_inner(self):
         if self.path == "/api/firstuser":
             # first run: create the login account; only possible while no
             # account exists (fail-closed afterwards). The first account
@@ -10037,6 +12670,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, do_check_sparky(payload.get("url", ""),
                                             payload.get("user", ""),
                                             payload.get("password", "")))
+        elif self.path == "/api/check/firefly":
+            self._json(200, do_check_firefly(payload.get("url", ""),
+                                             payload.get("token", "")))
         elif self.path == "/api/save":
             if not self._perm("services"):
                 self._json(403, {"error": "no permission for the service configuration"})
@@ -10058,15 +12694,30 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json(200, do_finish())
         elif self.path == "/api/channel":
-            # Update-Kanal (main/nightly) ohne komplettes Speichern aendern
+            # Update-Kanal (main/nightly) ohne komplettes Speichern aendern.
+            # Ohne .env (nach Reset / vor der Ersteinrichtung) landet der
+            # Kanal in der Datei 'update-channel' - sie ueberlebt den Reset,
+            # damit auch das Konsolen-Update im unkonfigurierten Zustand
+            # den richtigen Zweig zieht statt still auf main zu fallen.
             if not self._perm("updates"):
                 self._json(403, {"error": "no permission for updates"})
                 return
             ch = payload.get("channel", "")
             if ch not in ("main", "nightly"):
                 self._json(400, {"error": "channel must be 'main' or 'nightly'"})
-            elif not os.path.exists(ENV_PATH):
-                self._json(409, {"error": "not configured yet - saved with the main configuration"})
+                return
+            ch_file = os.path.join(APP_DIR, "update-channel")
+            try:
+                with open(ch_file, "w", encoding="utf-8") as fh:
+                    fh.write(ch + "\n")
+                os.chmod(ch_file, 0o600)
+            except OSError as exc:
+                LOG("Could not write update-channel: %s" % exc)
+                self._json(500, {"error": "could not save the update channel"})
+                return
+            if not os.path.exists(ENV_PATH):
+                LOG("Update channel set to '%s' (setup file - no .env yet)" % ch)
+                self._json(200, {"ok": True, "channel": ch})
             elif env_update("UPDATE_CHANNEL", ch):
                 LOG("Update channel set to '%s'" % ch)
                 self._json(200, {"ok": True, "channel": ch})
@@ -10163,6 +12814,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(403, {"error": "no permission for the mail account"})
                 return
             self._json(200, do_mailtest((self._session_account() or {}).get("email", "")))
+        elif self.path == "/api/digesttest":
+            # Info-Mail sofort senden (Test-Button, Nightly) - ohne den
+            # Zeitstempel der letzten Mail zu veraendern. Der Request
+            # fuehrt den aktuellen Stand der Baustein-Checkboxen mit.
+            if not self._perm("mail"):
+                self._json(403, {"error": "no permission for the mail account"})
+                return
+            self._json(200, do_digesttest(payload))
         elif self.path == "/api/mailimport":
             if not self._perm("mailimport"):
                 self._json(403, {"error": "no permission for the mail import"})
@@ -10173,7 +12832,11 @@ class Handler(BaseHTTPRequestHandler):
             if not self._perm("mailimport"):
                 self._json(403, {"error": "no permission for the mail import"})
                 return
-            self._json(200, do_mailimport_test())
+            if payload.get("force"):
+                # Nightly-Test-Button: ALLE Mails erneut, echte Buchung
+                self._json(200, do_mailimport_force())
+            else:
+                self._json(200, do_mailimport_test())
         elif self.path == "/api/totpstart":
             # generate a secret that is NOT yet active; it becomes active
             # only after a successful /api/totpverify. Bound to the session.
@@ -10432,7 +13095,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.1' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by
@@ -10485,6 +13148,12 @@ APP_DIR="/opt/paperledger"
 ENV_FILE="$APP_DIR/.env"
 TOKEN_FILE="/root/.paperledger_github_token"
 CHANNEL="$(grep '^UPDATE_CHANNEL=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+# Ohne .env (Reset/Ersteinrichtung): die Kanal-Datei uebernimmt den
+# Kanal - sie ueberlebt den Reset, damit die Konsole im unkonfigurierten
+# Zustand weiterhin den richtigen Zweig zieht.
+if [ -z "$CHANNEL" ] && [ -f "$APP_DIR/update-channel" ]; then
+  CHANNEL="$(tr -d '[:space:]' < "$APP_DIR/update-channel")"
+fi
 case "$CHANNEL" in
   nightly) ;;
   *) CHANNEL="main" ;;
@@ -10606,6 +13275,41 @@ if [ "$CHANNEL" = "nightly" ] && dl VERSION "main" "$TMP/VERSION.main"; then
   fi
 fi
 
+# Self-Heal VOR dem Version-Abgleich-Exit: poppler-utils nachziehen
+# (pdftoppm rendert Rechnungs-PDFs zu PNG fuer die Buchungsbelege bei
+# ezBookkeeping - EBK nimmt nur Bilder). Laeuft bei JEDEM update-Aufruf,
+# auch ohne neue Version - der Bootstrap des Belege-Features ging mit
+# aelteren update-Befehlen ohne diesen Block. Best effort: schlaegt es
+# fehl, bucht die Bruecke weiterhin, nur ohne Beleg.
+if ! command -v pdftoppm >/dev/null 2>&1; then
+  echo "  installing poppler-utils (receipt rendering) ..."
+  apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq poppler-utils >/dev/null 2>&1 \
+    && echo "  poppler-utils installed." \
+    || echo "  NOTE: poppler-utils could not be installed - bookings work, but no receipts are attached to ezBookkeeping bookings."
+fi
+
+# OS-Sicherheitsupdates: unattended-upgrades (nur Security-Updates)
+# sicherstellen - laeuft bei JEDEM update-Aufruf. Der Rest des OS bleibt
+# sonst auf dem Stand der Container-Erstellung; hier wird nur nachgezogen,
+# was Debian als Sicherheitsupdate einsortiert (kein normales Upgrade).
+# Best effort: schlaegt es fehl, aendert das am Dienst nichts.
+if [ ! -f /var/log/dpkg/status ] || ! dpkg -s unattended-upgrades >/dev/null 2>&1; then
+  echo "  installing unattended-upgrades (OS security updates) ..."
+  apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq unattended-upgrades >/dev/null 2>&1 \
+    && echo "  unattended-upgrades installed." \
+    || echo "  NOTE: unattended-upgrades could not be installed - run 'apt-get install unattended-upgrades' manually."
+fi
+if dpkg -s unattended-upgrades >/dev/null 2>&1; then
+  cat >/etc/apt/apt.conf.d/20auto-upgrades <<'AU_EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+AU_EOF
+  unattended-upgrade --help >/dev/null 2>&1 || true
+  apt-get -qq update >/dev/null 2>&1 && unattended-upgrade -d --apt-options='-o Dpkg::Options::=--force-confold' >/dev/null 2>&1 \
+    && echo "  OS security updates applied (unattended-upgrade)." \
+    || echo "  NOTE: unattended-upgrade run failed - security updates will still apply via the daily timer."
+fi
+
 if [ "$REMOTE_VER" = "$LOCAL_VER" ]; then
   echo "Already up to date ($LOCAL_VER, channel $CHANNEL)."
   exit 0
@@ -10664,21 +13368,65 @@ install -m 0644 "$TMP/VERSION" "$APP_DIR/VERSION"
 
 echo "  restarting services ..."
 systemctl daemon-reload 2>/dev/null || true
-systemctl restart paperledger || { rollback; echo "ERROR: service restart failed - rolled back to $LOCAL_VER."; exit 1; }
-systemctl restart paperledger-setup 2>/dev/null || true
+# Unkonfigurierter Zustand (Reset/Ersteinrichtung, .env fehlt): die
+# Bruecke kann ohne Konfiguration nicht starten - dann nur den
+# Setup-Server neu starten und im Healthcheck gegen Port 8081 pruefen.
+UNCONFIGURED=0
+[ -f "$ENV_FILE" ] || UNCONFIGURED=1
+# Gesundheit der Bruecke VOR dem Update festhalten: War sie schon
+# vorher krank (z. B. Konfigurationsfehler, Restart-Schleife), wuerde
+# der Healthcheck auch nach einem erfolgreichen Update fehlschlagen
+# und jede neue Version endlos zurueckrollen. In dem Fall behalten wir
+# die neue Version und protokollieren deutlich.
+HC_BEFORE_OK=1
+if [ "$UNCONFIGURED" = "0" ]; then
+  if ! HC_URL="http://127.0.0.1:8080/healthz" python3 - <<'HCPYEOF'
+import os, sys, urllib.request
+try:
+    with urllib.request.urlopen(os.environ["HC_URL"], timeout=10) as r:
+        r.read()
+    sys.exit(0)
+except Exception:
+    sys.exit(1)
+HCPYEOF
+  then
+    HC_BEFORE_OK=0
+  fi
+fi
+if [ "$UNCONFIGURED" = "1" ]; then
+  echo "  no .env yet (first-run after install or reset) - skipping the bridge service."
+  systemctl restart paperledger-setup 2>/dev/null || true
+else
+  systemctl restart paperledger || { rollback; echo "ERROR: service restart failed - rolled back to $LOCAL_VER."; exit 1; }
+  systemctl restart paperledger-setup 2>/dev/null || true
+fi
 
 sleep 2
 echo "  health check ..."
-if python3 - <<'HCPYEOF'
-import sys, urllib.request
+if [ "$UNCONFIGURED" = "1" ]; then
+  HC_URL="http://127.0.0.1:8081/"
+else
+  HC_URL="http://127.0.0.1:8080/healthz"
+fi
+HC_OK=1
+if ! HC_URL="$HC_URL" python3 - <<'HCPYEOF'
+import os, sys, urllib.request
 try:
-    with urllib.request.urlopen("http://127.0.0.1:8080/healthz", timeout=10) as r:
+    with urllib.request.urlopen(os.environ["HC_URL"], timeout=10) as r:
         r.read()
     sys.exit(0)
 except Exception:
     sys.exit(1)
 HCPYEOF
 then
+  HC_OK=0
+fi
+if [ "$HC_OK" = "0" ] && [ "$HC_BEFORE_OK" = "0" ]; then
+  echo "NOTE: the bridge was already unhealthy BEFORE the update - the failure is not caused by the new version."
+  echo "      Keeping the new version; check the configuration with 'journalctl -u paperledger' (e.g. a missing booking category)."
+  HC_OK=1
+fi
+if [ "$HC_OK" = "1" ]; then
   if [ -n "$NEW_UPDATE" ]; then
     install -m 0755 "$NEW_UPDATE" /usr/local/bin/update 2>/dev/null \
       && echo "  update command refreshed."
@@ -10759,7 +13507,7 @@ fi
 
 cat > "$TMP/stage/$SERVICE_NAME.service" <<UNITEOF
 [Unit]
-Description=Paperledger - automatic bookings (Paperless-ngx to ezBookkeeping)
+Description=Paperledger - automatic bookings (documents and mails)
 After=network-online.target
 Wants=network-online.target
 
@@ -11081,8 +13829,8 @@ if [ "$WEB_MODE" = 1 ]; then
   echo "   2. First visit: create your login directly on the page"
   echo "      (e-mail address + password, min. 8 characters; stored"
   echo "       only as a PBKDF2 hash in the container)"
-  echo "   3. The page validates Paperless-ngx and ezBookkeeping (URLs,"
-  echo "      API tokens, optional network scan), lets you pick the booking"
+  echo "   3. The page validates the selected services (URLs, tokens,"
+  echo "      optional network scan), lets you pick the booking target and"
   echo "      account, writes the .env, starts the bridge service and runs"
   echo "      the 0.01 EUR connection test."
   echo "   4. At the end the page shows the exact webhook configuration"
@@ -11144,7 +13892,7 @@ else
   fi
   if [ -z "$STATE_DB_ARG" ]; then
     echo " Note: No existing state.db was imported. Documents already"
-    echo " booked in ezBookkeeping would be booked again if the workflow"
+    echo " booked would be booked again if the workflow"
     echo " fires for them again. Use the trigger 'Document Added'"
     echo " or import a state.db."
   fi

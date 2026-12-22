@@ -6,6 +6,462 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-23
+
+### Added
+- **Firefly III is live in the UI**: the booking target list gains the
+  unlocked option "Firefly III (API token)" and "all three (book in
+  parallel)". The Firefly section (URL, Personal Access Token, live
+  connection test) appears in the first-run setup and under Settings ->
+  Booking; the test loads the asset accounts and categories into the
+  pickers (account for expenses, default category). The per-sender
+  table gains "Firefly III" and "all three" in the target column.
+  Everything persists in the .env (FIREFLY_URL, FIREFLY_TOKEN,
+  FIREFLY_ACCOUNT_ID, FIREFLY_DEFAULT_CATEGORY). Actual Budget remains
+  locked as "coming soon".
+- Fixed along the way: the Sparky account selection was not restored
+  on page reload (sparky_account_id was missing in the state config).
+- Info button at the bottom of the main page: opens an "About
+  Paperledger" modal with the version and channel (dynamic), links to
+  the repository and the Discord community, the privacy statement
+  (everything stays local, no tracking), the beta status disclaimer
+  and the licenses (MIT for Paperledger, PSF for the Python standard
+  library, GPL-2.0 for poppler-utils, independence notice for the
+  connected services, AI-creation note). Bilingual (DE/EN).
+- Mail bookings no longer land on 00:00: when the mail text contains
+  no time (like PayPal receipts), the arrival time from the mail's
+  Date header is used instead. A time found in the invoice text still
+  wins; the date logic is unchanged (invoice date first, mail date as
+  fallback).
+- Wording: the sender button says "Detect senders" now, and the hint
+  explains that senders come from all sources (Paperless-ngx
+  correspondents and the senders of already processed mails) - the
+  endpoint had already been doing exactly that, the label just
+  claimed Paperless only.
+- The sender table (category, account and target per sender) moved from
+  the Paperless-ngx settings page to the Booking settings page - after
+  the initial setup it was effectively hidden (only visible inside the
+  Paperless tab AND only with Paperless switched on). Re-assigning
+  senders is now done where it belongs: Settings -> Booking, button
+  "Load correspondents from Paperless-ngx". The load call falls back to
+  the stored Paperless credentials when the URL/token fields are not
+  on the current page.
+- **Category heuristics**: when no sender rule applies, the category is
+  now inferred from the context - known senders (supermarkets and
+  discounters like Lidl, REWE, Netto, Aldi, Edeka, Penny, Kaufland ->
+  groceries; Flaschenpost -> drinks; drugstores, gas stations, telecom
+  providers, clothing shops, pharmacies, tech retailers, bookstores)
+  and, as a fallback, content keywords in the subject and text (shirt,
+  jeans, jacket -> clothing; bread, milk, vegetables -> groceries;
+  beer, cola -> drinks; filling up -> fuel ...). The intent is resolved
+  against the actual category names of the respective target
+  (ezBookkeeping, SparkyBudget, Firefly III) - if nothing matches, the
+  default category is used as before. Explicit sender rules always win;
+  every inference is logged; switch it off with CATEGORY_HINTS=false.
+  Works for documents and mails, in dry runs and real bookings.
+- Fixed: syntax error in the settings page (since 0.1.0i) - the
+  SparkyBudget hint texts (DE and EN) contained unescaped double
+  quotes inside double-quoted JavaScript strings; the browser aborted
+  parsing the whole script ("missing } after property list"), leaving
+  the page blank with an empty banner. The quotes are now plain
+  single quotes. Plus: the release pipeline now scans every
+  translation value for unescaped inner quotes before shipping.
+- Mail import: subjects with MIME encoded-words (=?UTF-8?B?...?=,
+  base64 - e.g. PayPal receipts) are decoded BEFORE the subject-keyword
+  check. Previously the raw encoded subject was checked, so the keywords
+  could not match and the mail was skipped with "does not match the
+  rules"; the log and the analysis table showed the encoded blocks.
+  Q-encoded subjects (where the keywords stayed readable ASCII) worked
+  by accident - both encodings are now decoded, and log/UI show the
+  readable subject.
+- Log view: journald's own meta noise is filtered out - querying the
+  transient update unit (paperledger-update exists only WHILE a
+  web-triggered update runs) made journald log 'Failed to open
+  /run/systemd/transient/...' into the journal on every page load on
+  instances that never ran a web update. Cosmetic only, but confusing.
+- UI (WIP, locked): the Mail-Import settings page shows 'Direct import
+  (PDF/photo)' and 'Nextcloud import' with disabled fields (coming
+  soon); the booking target list gains a locked 'Actual Budget' option
+  next to Firefly III.
+- Direct import (skeleton): the bridge accepts POST /import/doc
+  (X-Webhook-Token like the webhook, raw body up to 10 MB, filename via
+  X-Filename) and logs SHA256 and receipt - the processing pipeline
+  follows when the feature is unlocked.
+- Security: the update command enables unattended-upgrades in the
+  container (OS security updates only) - previously only the service
+  itself was updated, the OS stayed at the level of the container
+  creation.
+- UI: the booking target list on the Booking settings page shows
+  'Firefly III' as a locked option marked 'Coming soon (work in
+  progress)'; a hint lists the features in the works (Firefly III,
+  Actual Budget, Nextcloud, direct PDF/photo import). The fields
+  cannot be selected while the integrations are WIP.
+- Firefly III as a booking target (backend): BOOKING_TARGET gains the
+  values 'firefly' and 'all' (ezBookkeeping + SparkyBudget + Firefly in
+  parallel; 'both' stays EBK + Sparky). Expenses are booked via the
+  Firefly REST API v1 with a Personal Access Token - as withdrawals
+  with the account FIREFLY_ACCOUNT_ID as source, the payee as expense
+  account (created by Firefly if missing), the category by name and
+  the usual tag. Works for documents and mail import; per-sender rules
+  support firefly_category / firefly_account_id / target 'firefly' and
+  'all' already. Configuration via .env (see env.example:
+  FIREFLY_URL, FIREFLY_TOKEN, FIREFLY_ACCOUNT_ID,
+  FIREFLY_DEFAULT_CATEGORY) or the headless installer (--env-file) -
+  the settings UI for Firefly follows in the next nightly.
+
+- FAQ: three new entries in the README (EN + DE) - parallel booking
+  into ezBookkeeping and SparkyBudget ("both", partial success is
+  kept, retries never duplicate), the per-sender booking target, and
+  how the SparkyBudget login without API token works.
+
+### Changed
+- **Two tags per booking**: every booking now carries the base tag
+  `paperledger` (default of `EBK_TAG_NAME`) plus a source tag -
+  `paperless` for webhook documents or `mail` for mail imports.
+  Previously every booking got the single tag "Paperless", regardless
+  of its source. The old default is migrated automatically (a stored
+  `Paperless` becomes `paperledger`); existing bookings keep their
+  old tags. Firefly III bookings receive both tags as well;
+  SparkyBudget has no tags.
+### Added
+- **Info mail (report)**: under Settings -> Mail you can now have
+  Paperledger send a periodic info mail to the "error mail to"
+  address - never / daily / weekly / monthly. Four checkboxes pick
+  the content: log of booked invoices since the last mail,
+  statistics, performed and pending updates (version, channel, last
+  update, update journal) and important log entries (warnings and
+  errors). A nightly-only test button sends the mail immediately
+  without touching the schedule.
+### Fixed
+- **Ignored mails stay unread**: the mail import fetched mails with
+  an RFC822 IMAP fetch, which most servers mark as read implicitly -
+  every mail in the inbox ended up read, even non-invoices that were
+  correctly discarded. The import now reads with BODY.PEEK; only
+  mails that were actually booked or uploaded are marked read,
+  ignored and skipped ones keep their unread state.
+### Fixed
+- **Crash loop after a quick setup**: the bridge refused to start with
+  "neither EBK_DEFAULT_CATEGORY nor CATEGORY_MAP configured" - even
+  when ezBookkeeping was not part of the booking target at all. The
+  category requirement now only applies when ezBookkeeping is an
+  active target (ebk/both/all); SparkyBudget and Firefly III start
+  without it. The setup server rejects a save that would create this
+  broken state for an ezBookkeeping target, with a message pointing
+  to the category picker.
+- **Updates rolling back forever on a pre-existing failure**: if the
+  bridge was already unhealthy before the update (e.g. a config
+  error), the post-update health check failed and every new version
+  was rolled back endlessly. The update now records the health state
+  beforehand: a failure that already existed is logged clearly
+  ("not caused by the new version") and the update is kept instead of
+  rolling back.
+### Fixed
+- Update channel survives a reset: switching the channel on the setup
+  page now also works without a completed configuration (after
+  "Reset to factory settings" the selection silently kept "main").
+  Without a .env the server stores the channel in the file
+  `update-channel`, which the reset spares - the version check, the
+  update from the setup page and the console command all fall back to
+  it. A console update in the unconfigured state no longer downgrades
+  to main and rolls back: it skips the bridge restart and health-checks
+  the setup server instead.
+### Changed
+- **Selection page reworked**: it is now split into "Sources"
+  (Paperless-ngx, Mail-Import) and "Targets" (ezBookkeeping,
+  SparkyBudget, Firefly III). The booking targets are checkboxes
+  instead of radio buttons - checking several books in parallel
+  automatically. A new hint above the save button explains: the
+  booking targets receive the detected bookings from the selected
+  sources; switching keeps the credentials of all services. The
+  wizard uses the same structure.
+- **Service tabs react instantly**: ticking a source or target in the
+  Selection shows its sub page immediately (before saving), so a
+  newly enabled service can be configured right away - previously a
+  freshly ticked Paperless-ngx could not be configured anywhere and
+  saving failed with "Missing value: paperless_url".
+- "Assignment" moved to the front of the sub menu, right behind
+  "Selection". The grayed "coming soon" tabs for Actual Budget,
+  Nextcloud and the direct PDF/photo import are gone - work in
+  progress is only mentioned on the Selection page.
+- Saving without any booking target is rejected with a clear message
+  before it reaches the server.
+### Changed
+- **Settings menu restructured**: the settings tabs are now General -
+  Account - Mail - Services - Backups - Updates. Everything service
+  related lives under "Services" with a sub menu: "Selection" (service
+  on/off switches and the booking target in one place), one sub page
+  per active service (Mail-Import, Paperless-ngx, ezBookkeeping,
+  SparkyBudget, Firefly III) plus a "Assignment" page for the
+  per-sender categories/targets table. Inactive services keep their
+  credentials and disappear from the sub menu until re-activated;
+  work-in-progress services (Actual Budget, Nextcloud, direct PDF/photo
+  import) show as grayed "coming soon" entries with locked fields.
+  The reset button moved to the Backups page, the booking behaviour
+  (timezone, max amount, dry-run, strict amounts, receipt attachments)
+  moved to General.
+- Saving from a settings page now only sends the fields that exist on
+  that page - the server keeps the stored value for everything else
+  (previously saving the Paperless page silently reset e.g. the
+  dry-run flag and the max amount to their defaults).
+### Fixed
+- Booking target "Firefly III" and "all three" could not be saved:
+  the setup server rejected them with "booking_target must be 'ebk',
+  'sparky' or 'both'" although the UI offers them. Both targets are
+  now valid, the required credentials are checked per active target
+  and the Firefly URL gets the same TLS fixups as the others.
+- The Firefly III section was rendered twice on the booking page.
+### Fixed
+- The booking backends are now built from the stored credentials
+  instead of only from the global booking target. Previously a
+  per-sender rule could select a target whose backend was not
+  constructed (e.g. global 'ebk' with a sender rule on 'sparky') -
+  that booking then hit an unconstructed backend.
+- Sparky Budget: account per sender. The sender table on the 'Booking'
+  settings page gains an "Account (SparkyBudget)" column (shown whenever
+  SparkyBudget is active as a booking target). The selection is stored
+  per rule as sparky_account_id and the bridge books that sender into
+  the selected Sparky account instead of the global one
+  (SPARKY_ACCOUNT_ID). Rules stored earlier keep their values;
+  correspondents without a selection continue to book to the default
+  account.
+- Nightly-only test button on the mail import page: "Process ALL
+  mails" re-processes every mail in the mailbox - deliberately WITHOUT
+  the duplicate protection (message-ID lock and unseen filter are
+  skipped), with real bookings. For testing (e.g. the receipts); a
+  confirmation dialog warns about the duplicate bookings. Only visible
+  on the nightly channel; protected like the webhook (token), the run
+  happens in the bridge service itself.
+
+- Receipts on ezBookkeeping bookings: the invoice PDF (documents and
+  mail attachments, up to 3 pages) or a rendering of the mail
+  (subject, sender, date, text) is uploaded as a picture and attached
+  to the booking (EBK accepts images only - PDFs are rendered to PNG
+  in the container via poppler-utils/pdftoppm; the installer and the
+  update command install it). Switch on the 'Booking' settings page;
+  requires an https ezBookkeeping address - receipts are never sent
+  unencrypted. Best effort: on any error the booking goes through
+  without a receipt.
+
+### Changed
+- Wording generalized: texts that spoke only of Paperless-ngx and
+  ezBookkeeping now cover SparkyBudget as an equal booking target -
+  the activity log hint and the history/log docstrings ("no data from
+  the connected services"), the mail import hint (books into the
+  booking target; the English text still described the phase-1
+  whitelist), the target switch note ("credentials of all services"),
+  the mail connection test and the downgrade dialog. The systemd unit
+  describes itself as "automatic bookings (documents and mails)" and
+  the installer header/summary mention both booking targets.
+
+### Fixed
+### Fixed
+- Mail import ignored the Paperless-ngx on/off switch: in "Auto" and
+  "PDF" mode every PDF attachment was uploaded to Paperless-ngx even
+  with PAPERLESS_ENABLED=false. With Paperless-ngx disabled the bridge
+  now processes the PDF itself: the amount and date are read from the
+  PDF text (pdftotext, part of poppler-utils) and the attachment is
+  attached to the booking as a receipt - exactly one path per mail.
+  Without text in the PDF (scans), "Auto" falls back to the mail text
+  and "PDF" skips the mail (reason: no_pdf_text); the mode tooltips
+  describe the behavior. The analysis button reflects the switch as
+  well.
+
+- Receipt upload: the ezBookkeeping endpoint is /api/v1/transaction/
+  pictures/upload.json (SINGULAR 'transaction', per the ezBookkeeping
+  source) - the first implementation used 'transactions' and got a
+  404 on every upload. A 404 warning now also names the other cause:
+  transaction pictures must be enabled in ezbookkeeping.ini ([features]
+  enable_transaction_picture = true - default is off).
+
+- Receipt uploads failed on proxies with a small request body limit:
+  scanned pages rendered as 120 DPI PNGs are easily larger than 1 MB
+  (the nginx default client_max_body_size) - the proxy then drops the
+  connection mid-upload, which shows up client-side as a misleading
+  SSL EOF error. Receipts are now rendered as JPEGs (quality 85,
+  110 DPI), typically 5-10x smaller; the warning logs the picture
+  size and the HTTP status code (a 413 is named explicitly with the
+  client_max_body_size hint).
+
+### Fixed
+- Receipt bootstrap: the update command installs poppler-utils on EVERY
+  run now - including 'Already up to date'. The installation shipped
+  with 0.1.0c only ran when a new version was applied, but the update
+  command itself is replaced at the END of an update - so the first
+  update to 0.1.0c still ran the old command without the block and
+  the container stayed without pdftoppm.
+
+- Backups: the "created" column showed the container time (UTC) -
+  the timestamps are now formatted in the configured timezone
+  (EBK_TIMEZONE, like the auto-update timer) and match the local time.
+- Docs: the Firefly III token instructions (hint on the settings page
+  and in both READMEs) pointed to a menu path that does not exist in
+  current Firefly III versions ("Profile -> OAuth -> Personal Access
+  Tokens"). The correct path is: user menu top right -> "Remote access
+  and tokens" -> "Create new token" in the "Personal Access Tokens"
+  section (the token is shown only once).
+- **Sender assignment with Firefly III**: the "Load senders" button
+  refused to work unless the ezBookkeeping connection had been tested -
+  even when ezBookkeeping was not part of the booking target at all
+  ("Test both connections first"). The gate now checks the category
+  lists of the ACTIVE targets only (ezBookkeeping, SparkyBudget,
+  Firefly III - whichever is checked). The sender table also gains
+  "Category (Firefly III)" and "Account (Firefly III)" columns
+  whenever Firefly III is an active target - with the same suggestion
+  ranking as the other targets, restoring values from saved rules and
+  writing firefly_category / firefly_account_id into the per-sender
+  rules (the bridge had already understood both).
+- **Localized server error messages**: known backend errors (e.g. the
+  ezBookkeeping "No expense sub-category found ..." message from the
+  connection test, SparkyBudget login/account errors, test booking
+  failures) were displayed in English regardless of the UI language.
+  The frontend now translates the known messages centrally in the API
+  layer; unknown messages pass through unchanged.
+- **Connection test books to the active target(s)**: the "Run connection
+  test (0.01 EUR test booking)" button always booked against
+  ezBookkeeping, no matter which booking target was configured - a
+  Firefly-only setup failed with an ezBookkeeping sub-category error.
+  The test now follows BOOKING_TARGET: 'firefly' books a 0.01 EUR
+  withdrawal to FIREFLY_ACCOUNT_ID (deleted again unless "keep" is
+  checked, via the Firefly III delete endpoint), 'all' tests ezBookkeeping,
+  SparkyBudget and Firefly III one after the other and stops at the
+  first failure naming the affected target.
+- **Paperless connection test after a page reload**: the token field
+  shows a placeholder after saving ("stored - leave empty to keep"),
+  and the connection test sent the empty field - so a simple reload
+  (F5) turned a working setup into "Token rejected (HTTP 401)". The
+  server-side check now falls back to the stored .env values when the
+  request comes without URL/token, like the ezBookkeeping, SparkyBudget,
+  Firefly III and correspondents checks already did.
+- **Connection test can no longer hang silently**: the test now aborts
+  with a clear message after 120 seconds without a response, and
+  network/JS errors are shown in the status line as well - previously
+  the status stayed at "Running connection test ..." forever.
+- **"Dry-run" renamed to "demo mode"**: the mode's display name is
+  "Demo-Modus" (German) / "demo mode" (English) everywhere in the UI
+  and READMEs; the checkbox under Settings -> General -> booking
+  behaviour now reads "Demo mode (DRY_RUN=true): log only, no real
+  bookings" - making it clear it can also be switched off OUTSIDE the
+  first-run wizard. The .env variable stays DRY_RUN.
+- **Special character in the save button**: the button on the general
+  settings page showed the raw text "Speichern &amp; Dienst neu starten"
+  - the label was set via textContent, which does not decode HTML
+  entities. The label (and the wizard step title plus the related
+  hint) now use a plain "&".
+- **Crash in the connection test (browser: "NetworkError")**: an
+  unconfigured ezBookkeeping crashed the test handler - the HTTP
+  request object was built OUTSIDE the try block of the API helper,
+  so an empty EBK_URL raised an unhandled ValueError, the handler
+  thread died and the browser saw a broken connection. The request
+  construction is inside the try now and the test reports
+  "ezBookkeeping is not configured (EBK_URL)" instead.
+- **Parallel targets without ezBookkeeping**: the checkbox
+  combinations SparkyBudget + Firefly III and ezBookkeeping + Firefly
+  III had no BOOKING_TARGET value - the UI silently saved "sparky"
+  or "ebk", dropping all Firefly bookings. New values: ebk_firefly
+  and sparky_firefly (bridge validation, per-sender target resolution,
+  connection test routing, save validation and UI mapping all
+  understand them).
+- **Dropdowns no longer lose their selection**: re-running a
+  connection test refilled the account/category dropdowns without
+  preserving the chosen value - "Account for expenses" and
+  "Default category" appeared empty afterwards. fillSelect keeps the
+  previous selection now if the option still exists.
+- **Firefly III booking crash (the real "NetworkError")**: current
+  Firefly III versions (v6.x) answer POST /api/v1/transactions with
+  the created transaction as an OBJECT in "data" - the parser expected
+  a list, crashed with KeyError: 0 and killed the request handler
+  (browser: "NetworkError when attempting to fetch resource"), and the
+  same parsing sat in the bridge, breaking EVERY real Firefly booking.
+  Both parsers accept either shape now, verified live against a
+  Firefly III v6.7.20 test instance (test booking created + deleted).
+- **Setup server safety net**: unhandled exceptions in a POST endpoint
+  killed the handler thread and closed the connection silently - the
+  browser saw only "NetworkError" and the cause was invisible. Every
+  POST endpoint now returns a JSON error with the traceback instead
+  (and logs it), making such failures diagnosable from the UI.
+- **Sender table: multi-select target**: the per-sender "Target" column
+  was a single dropdown listing every service plus the legacy combos
+  "both" and "all three" - including inactive, unconfigured targets.
+  It is now a checkbox multi-select over the ACTIVE booking targets
+  only; a selection of several targets is stored as the combined
+  target value (ebk+sparky = "both", sparky+firefly =
+  "sparky_firefly", ...). Category and account fields appear per
+  sender depending on the selection - unselected targets show a
+  placeholder. A selection equal to the global default is saved as
+  "like default"; saved rules with now-inactive targets fall back to
+  the default when the table is re-saved.
+- **Sender table: one line per target instead of column pairs**: with
+  several active targets the category/account columns squeezed the
+  table (six narrow columns at three targets). The third column now
+  stacks one line per selected target - target name, then category
+  and account dropdowns next to each other. Labels shortened:
+  "wie Standard"/"(Standardkategorie)"/"(Standardkonto)" are all
+  "Standard"/"(Standard)" now.
+- **Primary target (Hauptziel)**: with several active targets the
+  selection tab requires a primary target (radio group below the
+  target checkboxes) - the default for senders without their own
+  assignment. BOOKING_TARGET stores the primary, the new
+  ACTIVE_TARGETS env variable holds the comma-separated active set;
+  every active target must be fully configured (it is selectable in
+  the assignment). The assignment shows the primary's fields for
+  "Standard" senders now instead of every active target's; parallel
+  booking remains a per-sender multi-select. Old combination values
+  migrate automatically: split into the active set, the primary is
+  the first entry (ebk before sparky before firefly).
+- **Assignment filters**: above the sender table sit two filters - a
+  text input for senders (case-insensitive substring) and a
+  multi-select dropdown over the active targets (OR logic: a sender
+  shows if ANY selected target is part of its effective set). Filters
+  only show/hide the existing rows, so unsaved assignments stay
+  untouched; both filters combine with AND. The filter controls sit
+  as the table's first row - the sender input directly over the
+  sender column, the target multi-select over the target column -
+  and share a uniform 34 px height with the dropdown buttons.
+- **Digest and error mails: SMTP login fixed**: when the dedicated
+  smtp_user/smtp_pass fields were left empty (the common case - the
+  same login serves IMAP and SMTP), the digest and error-notify mails
+  silently skipped the SMTP login and the server rejected the mail
+  with "530 Authentication required". The mail bridge now falls back
+  to the shared mailbox login (mail_user/mail_pass) exactly like the
+  setup page's test mail and the IMAP import already do; explicit
+  smtp_* fields still take precedence.
+- **Digest test button honors the checkboxes**: the "send info mail now
+  (test)" button sent the mail with "(no building block activated)"
+  regardless of the checked boxes - the setup server process only
+  sees the saved DIGEST_* values after a service restart. The test
+  request now carries the current checkbox state and the mail is
+  built from exactly those selections; the scheduled (real) mails
+  continue to use the saved configuration.
+- **Digest test button: fallback to the saved configuration**: if the
+  test request carries no checkbox state (an outdated, still-open
+  browser page after an update sends no flags), the test now falls
+  back to the SAVED section configuration instead of mailing "(no
+  building block activated)". The on-screen checkboxes still win
+  when present.
+- **Internal sender database**: every mail the import looks at now
+  records its sender in a new `mail_senders` table in the state
+  database - including ignored mails and mails without an invoice.
+  "Detect senders" reads it, so senders can be assigned to
+  categories/targets before anything has ever been booked and
+  without Paperless-ngx.
+- **Assigned senders stay visible**: senders with a stored assignment
+  (category map) remain in the per-sender table even when their
+  source disappears - Paperless-ngx deactivated, the correspondent
+  deleted, or the list rebuilt from the mailbox only.
+- **Analysis button fixed (regression from 0.1.0at)**: "Analyse last
+  mails (without booking)" crashed with "'NoneType' object has no
+  attribute 'remember_sender'" - the analysis deliberately runs
+  without the state database and stays truly read-only; the sender
+  database is only filled by real import runs.
+- **ezBookkeeping tags showed "# <ID>" instead of the name**: the tag
+  ID from the create response could not be resolved by the backend
+  when booking (the web UI then displays the raw ID). After creating
+  a tag, the bridge now verifies the ID against the tag LIST - the
+  same authoritative source the web UI reads - and uses that ID;
+  deviations are logged. The tag list parsing also understands
+  nested shapes (tag groups). Existing bookings keep their broken
+  tag references; new bookings get correct ones.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added
@@ -947,7 +1403,8 @@ and this project adheres to
   light/dark/system theme.
 - README (EN/DE), `env.example`, LICENSE, NOTICE, alpha disclaimer.
 
-[Unreleased]: https://github.com/Athanasie/paperledger/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Athanasie/paperledger/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/Athanasie/paperledger/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Athanasie/paperledger/compare/v0.0.9...v0.1.0
 [0.0.9]: https://github.com/Athanasie/paperledger/compare/v0.0.8...v0.0.9
 [0.0.8]: https://github.com/Athanasie/paperledger/compare/v0.0.7...v0.0.8

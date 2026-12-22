@@ -9,6 +9,12 @@ APP_DIR="/opt/paperledger"
 ENV_FILE="$APP_DIR/.env"
 TOKEN_FILE="/root/.paperledger_github_token"
 CHANNEL="$(grep '^UPDATE_CHANNEL=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+# Ohne .env (Reset/Ersteinrichtung): die Kanal-Datei uebernimmt den
+# Kanal - sie ueberlebt den Reset, damit die Konsole im unkonfigurierten
+# Zustand weiterhin den richtigen Zweig zieht.
+if [ -z "$CHANNEL" ] && [ -f "$APP_DIR/update-channel" ]; then
+  CHANNEL="$(tr -d '[:space:]' < "$APP_DIR/update-channel")"
+fi
 case "$CHANNEL" in
   nightly) ;;
   *) CHANNEL="main" ;;
@@ -130,6 +136,41 @@ if [ "$CHANNEL" = "nightly" ] && dl VERSION "main" "$TMP/VERSION.main"; then
   fi
 fi
 
+# Self-Heal VOR dem Version-Abgleich-Exit: poppler-utils nachziehen
+# (pdftoppm rendert Rechnungs-PDFs zu PNG fuer die Buchungsbelege bei
+# ezBookkeeping - EBK nimmt nur Bilder). Laeuft bei JEDEM update-Aufruf,
+# auch ohne neue Version - der Bootstrap des Belege-Features ging mit
+# aelteren update-Befehlen ohne diesen Block. Best effort: schlaegt es
+# fehl, bucht die Bruecke weiterhin, nur ohne Beleg.
+if ! command -v pdftoppm >/dev/null 2>&1; then
+  echo "  installing poppler-utils (receipt rendering) ..."
+  apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq poppler-utils >/dev/null 2>&1 \
+    && echo "  poppler-utils installed." \
+    || echo "  NOTE: poppler-utils could not be installed - bookings work, but no receipts are attached to ezBookkeeping bookings."
+fi
+
+# OS-Sicherheitsupdates: unattended-upgrades (nur Security-Updates)
+# sicherstellen - laeuft bei JEDEM update-Aufruf. Der Rest des OS bleibt
+# sonst auf dem Stand der Container-Erstellung; hier wird nur nachgezogen,
+# was Debian als Sicherheitsupdate einsortiert (kein normales Upgrade).
+# Best effort: schlaegt es fehl, aendert das am Dienst nichts.
+if [ ! -f /var/log/dpkg/status ] || ! dpkg -s unattended-upgrades >/dev/null 2>&1; then
+  echo "  installing unattended-upgrades (OS security updates) ..."
+  apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq unattended-upgrades >/dev/null 2>&1 \
+    && echo "  unattended-upgrades installed." \
+    || echo "  NOTE: unattended-upgrades could not be installed - run 'apt-get install unattended-upgrades' manually."
+fi
+if dpkg -s unattended-upgrades >/dev/null 2>&1; then
+  cat >/etc/apt/apt.conf.d/20auto-upgrades <<'AU_EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+AU_EOF
+  unattended-upgrade --help >/dev/null 2>&1 || true
+  apt-get -qq update >/dev/null 2>&1 && unattended-upgrade -d --apt-options='-o Dpkg::Options::=--force-confold' >/dev/null 2>&1 \
+    && echo "  OS security updates applied (unattended-upgrade)." \
+    || echo "  NOTE: unattended-upgrade run failed - security updates will still apply via the daily timer."
+fi
+
 if [ "$REMOTE_VER" = "$LOCAL_VER" ]; then
   echo "Already up to date ($LOCAL_VER, channel $CHANNEL)."
   exit 0
@@ -188,21 +229,65 @@ install -m 0644 "$TMP/VERSION" "$APP_DIR/VERSION"
 
 echo "  restarting services ..."
 systemctl daemon-reload 2>/dev/null || true
-systemctl restart paperledger || { rollback; echo "ERROR: service restart failed - rolled back to $LOCAL_VER."; exit 1; }
-systemctl restart paperledger-setup 2>/dev/null || true
+# Unkonfigurierter Zustand (Reset/Ersteinrichtung, .env fehlt): die
+# Bruecke kann ohne Konfiguration nicht starten - dann nur den
+# Setup-Server neu starten und im Healthcheck gegen Port 8081 pruefen.
+UNCONFIGURED=0
+[ -f "$ENV_FILE" ] || UNCONFIGURED=1
+# Gesundheit der Bruecke VOR dem Update festhalten: War sie schon
+# vorher krank (z. B. Konfigurationsfehler, Restart-Schleife), wuerde
+# der Healthcheck auch nach einem erfolgreichen Update fehlschlagen
+# und jede neue Version endlos zurueckrollen. In dem Fall behalten wir
+# die neue Version und protokollieren deutlich.
+HC_BEFORE_OK=1
+if [ "$UNCONFIGURED" = "0" ]; then
+  if ! HC_URL="http://127.0.0.1:8080/healthz" python3 - <<'HCPYEOF'
+import os, sys, urllib.request
+try:
+    with urllib.request.urlopen(os.environ["HC_URL"], timeout=10) as r:
+        r.read()
+    sys.exit(0)
+except Exception:
+    sys.exit(1)
+HCPYEOF
+  then
+    HC_BEFORE_OK=0
+  fi
+fi
+if [ "$UNCONFIGURED" = "1" ]; then
+  echo "  no .env yet (first-run after install or reset) - skipping the bridge service."
+  systemctl restart paperledger-setup 2>/dev/null || true
+else
+  systemctl restart paperledger || { rollback; echo "ERROR: service restart failed - rolled back to $LOCAL_VER."; exit 1; }
+  systemctl restart paperledger-setup 2>/dev/null || true
+fi
 
 sleep 2
 echo "  health check ..."
-if python3 - <<'HCPYEOF'
-import sys, urllib.request
+if [ "$UNCONFIGURED" = "1" ]; then
+  HC_URL="http://127.0.0.1:8081/"
+else
+  HC_URL="http://127.0.0.1:8080/healthz"
+fi
+HC_OK=1
+if ! HC_URL="$HC_URL" python3 - <<'HCPYEOF'
+import os, sys, urllib.request
 try:
-    with urllib.request.urlopen("http://127.0.0.1:8080/healthz", timeout=10) as r:
+    with urllib.request.urlopen(os.environ["HC_URL"], timeout=10) as r:
         r.read()
     sys.exit(0)
 except Exception:
     sys.exit(1)
 HCPYEOF
 then
+  HC_OK=0
+fi
+if [ "$HC_OK" = "0" ] && [ "$HC_BEFORE_OK" = "0" ]; then
+  echo "NOTE: the bridge was already unhealthy BEFORE the update - the failure is not caused by the new version."
+  echo "      Keeping the new version; check the configuration with 'journalctl -u paperledger' (e.g. a missing booking category)."
+  HC_OK=1
+fi
+if [ "$HC_OK" = "1" ]; then
   if [ -n "$NEW_UPDATE" ]; then
     install -m 0755 "$NEW_UPDATE" /usr/local/bin/update 2>/dev/null \
       && echo "  update command refreshed."

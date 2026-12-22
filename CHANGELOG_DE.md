@@ -8,6 +8,488 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.1.0/),
 und dieses Projekt folgt
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-23
+
+### Hinzugefügt
+- **Firefly III ist live in der UI**: die Buchungsziel-Liste erhaelt
+  die freigeschaltete Option "Firefly III (API-Token)" und "alle drei
+  (parallel buchen)". Die Firefly-Sektion (URL, Personal Access Token,
+  live Verbindungstest) erscheint in der Ersteinrichtung und unter
+  Einstellungen -> Buchhaltung; der Test laedt die Asset-Konten und
+  Kategorien in die Auswahllisten (Konto fuer Ausgaben,
+  Standard-Kategorie). Die Absender-Tabelle erhaelt "Firefly III" und
+  "alle drei" in der Ziel-Spalte. Alles landet in der .env (FIREFLY_URL,
+  FIREFLY_TOKEN, FIREFLY_ACCOUNT_ID, FIREFLY_DEFAULT_CATEGORY). Actual
+  Budget bleibt als "kommt bald" gesperrt.
+- Nebenbei gefixt: die Sparky-Kontoauswahl wurde beim
+  Seiten-Neuladen nicht wiederhergestellt (sparky_account_id fehlte in
+  der State-Konfiguration).
+- Info-Button ganz unten auf der Hauptseite: oeffnet ein 'Ueber
+  Paperledger'-Modal mit Version und Kanal (dynamisch), Links zum
+  Repository und zur Discord-Community, der Datenschutzerklaerung
+  (alles bleibt lokal, kein Tracking), dem Beta-Status-Hinweis und
+  den Lizenzen (MIT fuer Paperledger, PSF fuer die
+  Python-Standardbibliothek, GPL-2.0 fuer poppler-utils,
+  Unabhaengigkeitshinweis fuer die angebundenen Dienste,
+  KI-Erstellungs-Hinweis). Zweisprachig (DE/EN).
+- Mail-Buchungen landen nicht mehr auf 00:00 Uhr: enthaelt der
+  Mailtext keine Uhrzeit (wie bei PayPal-Belegen), gilt die
+  Empfangszeit aus dem Date-Kopf der Mail. Eine im Rechnungstext
+  gefundene Uhrzeit schlaegt weiterhin; die Datum-Logik ist
+  unveraendert (Rechnungsdatum zuerst, Maildatum als Fallback).
+- Formulierung: der Absender-Button heisst jetzt "Absender erkennen",
+  und der Hinweis erklaert, dass die Absender aus allen Quellen kommen
+  (Korrespondenten aus Paperless-ngx und Absender bereits
+  verarbeiteter Mails) - der Endpunkt machte genau das schon, das
+  Label behauptete bisher nur Paperless.
+- Die Absender-Tabelle (Kategorie, Konto und Ziel je Absender) ist von
+  der Paperless-ngx-Einstellungsseite auf die Seite Buchhaltung
+  umgezogen - nach der Ersteinrichtung war sie praktisch versteckt
+  (nur im Paperless-Tab sichtbar UND nur bei eingeschaltetem
+  Paperless). Absender neu zuordnen geht jetzt dort, wo es hingehoert:
+  Einstellungen -> Buchhaltung, Button "Absender aus Paperless-ngx
+  laden". Der Lade-Aufruf greift auf die gespeicherten
+  Paperless-Zugangsdaten zurueck, wenn die URL-/Token-Felder nicht auf
+  der aktuellen Seite liegen.
+- **Kategorie-Heuristik**: passt keine Absender-Regel, wird die
+  Kategorie jetzt aus dem Kontext erkannt - bekannte Absender
+  (Super- und Diskonter wie Lidl, REWE, Netto, Aldi, Edeka, Penny,
+  Kaufland -> Lebensmittel; Flaschenpost -> Getränke; Drogerien,
+  Tankstellen, Mobilfunk, Kleidungslaeden, Apotheken, Technik,
+  Buchhaendler) und ersatzweise Inhalts-Keywords aus Betreff und Text
+  (Shirt, Jeans, Jacke -> Kleidung; Brot, Milch, Gemuese -> Lebensmittel;
+  Bier, Cola -> Getraenke; Tanken -> Kraftstoff ...). Der Intent wird
+  gegen die tatsaechlichen Kategorienamen des jeweiligen Ziels
+  (ezBookkeeping, SparkyBudget, Firefly III) aufgeloest - ohne Treffer
+  gilt weiterhin die Standardkategorie. Explizite Absender-Regeln
+  schlagen die Heuristik immer; jede Erkennung wird protokolliert;
+  abschaltbar ueber CATEGORY_HINTS=false. Funktioniert fuer Dokumente
+  und Mails, im Probelauf und in der echten Buchung.
+- Behoben: Syntaxfehler auf der Einstellungsseite (seit 0.1.0i) - die
+  SparkyBudget-Hinweistexte (DE und EN) enthielten unescapepte
+  doppelte Anfuehrungszeichen in doppelten JavaScript-Strings; der
+  Browser brach das Parsen des gesamten Skripts ab ("missing } after
+  property list") und die Seite blieb leer. Die Anfuehrungszeichen
+  sind jetzt einfache. Zusaetzlich scannt die Release-Pipeline jeden
+  Uebersetzungswert vor dem Ausliefern auf unescapepte innere
+  Anfuehrungszeichen.
+- Mail-Import: Betreffs mit MIME encoded-words (=?UTF-8?B?...?=,
+  Base64 - z.B. PayPal-Belege) werden VOR der Betreff-Keyword-Pruefung
+  dekodiert. Zuvor wurde der rohe kodierte Betreff geprueft - die
+  Keywords konnten nicht passen und die Mail wurde mit "passt nicht zu
+  den Regeln" uebersprungen; Protokoll und Analyse-Tabelle zeigten die
+  Kodierbloecke. Q-kodierte Betreffs (bei denen die Keywords als
+  lesbares ASCII erhalten blieben) funktionierten zufaellig - beide
+  Kodierungen werden jetzt dekodiert, Protokoll/UI zeigen den
+  lesbaren Betreff.
+- Protokoll-Ansicht: journalds eigenes Meta-Rauschen wird gefiltert - das Abfragen der transienten Update-Unit (paperledger-update existiert nur WAEHREND eines Web-Updates) liess journald bei jedem Seitenaufruf 'Failed to open /run/systemd/transient/...' ins Journal schreiben, auf Instanzen ohne jemals gelaufenes Web-Update. Nur kosmetisch, aber verwirrend.
+- UI (WIP, gesperrt): die Einstellungsseite Mail-Import zeigt
+  'Direkt-Import (PDF/Foto)' und 'Nextcloud-Import' mit deaktivierten
+  Feldern (kommt bald); die Buchungsziel-Liste erhält neben Firefly III
+  eine gesperrte Option 'Actual Budget'.
+- Direkt-Import (Skelett): die Brücke akzeptiert POST /import/doc
+  (X-Webhook-Token wie beim Webhook, roher Body bis 10 MB, Dateiname via
+  X-Filename) und protokolliert SHA256 und Empfang - die Verarbeitung
+  durch die Buchungs-Pipeline folgt beim Entsperren des Features.
+- Sicherheit: der update-Befehl aktiviert unattended-upgrades im
+  Container (nur OS-Sicherheitsupdates) - zuvor wurde nur der Dienst
+  selbst aktualisiert, das OS blieb auf dem Stand der
+  Container-Erstellung.
+- UI: die Buchungsziel-Liste auf der Einstellungsseite Buchhaltung
+  zeigt 'Firefly III' als gesperrte, mit 'Kommt bald (Work in
+  Progress)' markierte Option; ein Hinweis listet die laufenden
+  Features (Firefly III, Actual Budget, Nextcloud, direkter
+  PDF-/Foto-Import). Solange die Integrationen in Arbeit sind,
+  lassen sich die Felder nicht auswählen.
+- Firefly III als Buchungsziel (Backend): BOOKING_TARGET erhält die
+  Werte 'firefly' und 'all' (ezBookkeeping + SparkyBudget + Firefly
+  parallel; 'both' bleibt EBK + Sparky). Ausgaben werden über die
+  Firefly-REST-API v1 mit einem Personal Access Token gebucht - als
+  Withdrawal mit dem Konto FIREFLY_ACCOUNT_ID als Quelle, dem Absender
+  als Gegenkonto (legt Firefly bei Bedarf selbst an), der Kategorie
+  nach Namen und dem üblichen Tag. Funktioniert für Dokumente und
+  Mail-Import; Absender-Regeln unterstützen firefly_category /
+  firefly_account_id / Ziel 'firefly' und 'all' bereits. Konfiguration
+  per .env (siehe env.example: FIREFLY_URL, FIREFLY_TOKEN,
+  FIREFLY_ACCOUNT_ID, FIREFLY_DEFAULT_CATEGORY) oder headless-Installer
+  (--env-file) - die Einstellungs-UI für Firefly folgt im nächsten
+  Nightly.
+
+- FAQ: drei neue Einträge im README (EN + DE) - parallele Buchung in
+  ezBookkeeping und SparkyBudget ("both", Teilerfolg bleibt erhalten,
+  Wiederholungen erzeugen nie Doppelungen), das Buchungsziel je Absender
+  und wie der SparkyBudget-Login ohne API-Token funktioniert.
+
+### Geändert
+- **Zwei Tags je Buchung**: Jede Buchung trägt jetzt den Basis-Tag
+  `paperledger` (Standard von `EBK_TAG_NAME`) plus einen Quellen-Tag -
+  `paperless` für Webhook-Dokumente oder `mail` für Mail-Buchungen.
+  Zuvor bekam jede Buchung pauschal das einzelne Tag "Paperless",
+  egal aus welcher Quelle sie stammte. Der alte Standard wird
+  automatisch migriert (ein gespeichertes `Paperless` wird zu
+  `paperledger`); bestehende Buchungen behalten ihre alten Tags.
+  Auch Firefly-III-Buchungen erhalten beide Tags; SparkyBudget hat
+  keine Tags.
+### Hinzugefügt
+- **Info-Mail (Protokoll)**: Unter Einstellungen -> Mail kann
+  Paperledger jetzt periodisch eine Info-Mail an die Adresse aus
+  "Fehler-Mail an" senden - niemals / täglich / wöchentlich /
+  monatlich. Vier Checkboxen wählen den Inhalt aus: Protokoll der
+  seit der letzten Mail gebuchten Rechnungen, Statistiken,
+  durchgeführte und ausstehende Updates (Version, Kanal, letztes
+  Update, Update-Journal) sowie wichtige Log-Einträge (Warnungen
+  und Fehler). Ein Nightly-Testbutton versendet die Mail sofort,
+  ohne den Zeitplan zu beeinflussen.
+### Behoben
+- **Ignorierte Mails bleiben ungelesen**: Der Mail-Import rief Mails
+  per RFC822-IMAP-Fetch ab, den die meisten Server implizit als
+  gelesen markieren - am Ende war jede Mail im Posteingang gelesen,
+  auch keine-Rechnung-Mails, die korrekt verworfen wurden. Der
+  Import liest jetzt per BODY.PEEK; nur wirklich gebuchte oder
+  hochgeladene Mails werden markiert, ignorierte und übersprungene
+  behalten ihren ungelesenen Zustand.
+### Behoben
+- **Absturz-Schleife nach schneller Einrichtung**: Die Bruecke
+  verweigerte den Start mit "Weder EBK_DEFAULT_CATEGORY noch
+  CATEGORY_MAP konfiguriert" - selbst dann, wenn ezBookkeeping
+  gar nicht Teil des Buchungsziels war. Die Kategorie-Pflicht gilt
+  jetzt nur, wenn ezBookkeeping ein aktives Ziel ist (ebk/both/all);
+  SparkyBudget und Firefly III starten auch ohne. Der
+  Einrichtungsserver lehnt eine Speicherung ab, die diesen kaputten
+  Zustand fuer ein ezBookkeeping-Ziel erzeugen wuerde - mit Hinweis
+  auf die Kategorie-Auswahl.
+- **Endlose Update-Rollbacks bei bereits kaputter Konfiguration**:
+  War die Bruecke schon VOR dem Update krank (z. B.
+  Konfigurationsfehler), schlug der Healthcheck auch nach einem
+  erfolgreichen Update fehl und jede neue Version wurde ewig
+  zurueckgerollt. Das Update merkt sich den Zustand vorher: Ein
+  Fehler, der schon bestand, wird klar protokolliert ("nicht durch
+  die neue Version verursacht") und das Update bleibt installiert
+  statt zurueckgerollt zu werden.
+### Behoben
+- Der Update-Kanal ueberlebt jetzt einen Reset: Der Kanal-Wechsel auf
+  der Einrichtungsseite funktioniert auch ohne abgeschlossene
+  Konfiguration (nach "Zuruecksetzen auf Werkseinstellungen" blieb die
+  Auswahl still auf "main" stehen). Ohne .env schreibt der Server den
+  Kanal in die Datei `update-channel`, die vom Reset verschont wird -
+  die Versionspruefung, das Update von der Seite und der Konsolen-Befehl
+  greifen darauf zurueck. Ein Konsolen-Update im unkonfigurierten
+  Zustand downgraded nicht mehr auf main und rollt zurueck: der
+  Bruecken-Neustart entfaellt, der Healthcheck prueft stattdessen den
+  Einrichtungsserver.
+### Geändert
+- **Auswahl-Seite überarbeitet**: Sie ist in "Quellen" (Paperless-ngx,
+  Mail-Import) und "Ziele" (ezBookkeeping, SparkyBudget, Firefly III)
+  aufgeteilt. Die Buchungsziele sind Checkboxen statt Radio-Buttons -
+  mehrere angekreuzte Ziele buchen automatisch parallel. Neuer
+  Hinweis über dem Speichern-Button: Die Buchungsziele erhalten die
+  erkannten Buchungen aus den ausgewählten Quellen; beim Umschalten
+  bleiben die Zugangsdaten aller Dienste erhalten. Der Assistent
+  nutzt dieselbe Struktur.
+- **Dienst-Tabs reagieren sofort**: Ein frisch angekreuzter Dienst in
+  der Auswahl zeigt seine Unterseite sofort (auch vor dem Speichern)
+  und kann direkt konfiguriert werden - zuvor ließ sich ein neu
+  aktiviertes Paperless-ngx nirgends konfigurieren und das Speichern
+  scheiterte an "Missing value: paperless_url".
+- "Zuordnung" steht im Untermenü direkt hinter "Auswahl". Die
+  ausgegrauten "Kommt bald"-Tabs für Actual Budget, Nextcloud und den
+  direkten PDF-/Foto-Import sind weg - Work in Progress wird nur auf
+  der Auswahl-Seite erwähnt.
+- Speichern ohne ein einziges Buchungsziel wird mit klarer Meldung
+  abgewiesen, bevor es den Server erreicht.
+### Geändert
+- **Einstellungs-Menü umgebaut**: Die Reiter sind jetzt Allgemein -
+  Account - Mail - Dienste - Backups - Updates. Alles Dienst-Bezogene
+  liegt unter "Dienste" mit Untermenü: "Auswahl" (Dienst-Schalter und
+  Buchungsziel an einem Ort), je aktiver Dienst eine Unterseite
+  (Mail-Import, Paperless-ngx, ezBookkeeping, SparkyBudget, Firefly
+  III) plus eine "Zuordnung"-Seite für die Absender-Tabelle
+  (Kategorien & Ziele). Inaktive Dienste behalten ihre Zugangsdaten
+  und verschwinden aus dem Untermenü, bis sie wieder aktiviert werden;
+  Work-in-Progress-Dienste (Actual Budget, Nextcloud, direkter
+  PDF-/Foto-Import) erscheinen ausgegraut als "Kommt bald"-Einträge
+  mit gesperrten Feldern. Der Reset-Button ist auf die Backups-Seite
+  gewandert, das Buchungs-Verhalten (Zeitzone, Maximalbetrag, Dry-Run,
+  strenge Beträge, Beleg-Anhänge) auf Allgemein.
+- Das Speichern einer Einstellungs-Seite schickt nur noch die Felder,
+  die auf dieser Seite existieren - der Server behält für alles andere
+  den gespeicherten Wert (zuvor setzte z. B. das Speichern der
+  Paperless-Seite still den Dry-Run-Schalter und den Maximalbetrag
+  auf die Defaults zurück).
+### Behoben
+- Die Buchungsziele "Firefly III" und "alle drei" ließen sich nicht
+  speichern: Der Einrichtungsserver lehnte sie mit "booking_target
+  must be 'ebk', 'sparky' or 'both'" ab, obwohl die UI sie anbietet.
+  Beide Ziele sind jetzt gültig, die nötigen Zugangsdaten werden je
+  aktivem Ziel geprüft und die Firefly-URL bekommt dieselben
+  TLS-Korrekturen wie die anderen.
+- Die Firefly-III-Sektion wurde auf der Buchhaltungs-Seite doppelt
+  gerendert.
+### Behoben
+- Die Buchungs-Backends werden jetzt nach den vorhandenen Zugangsdaten
+  gebaut statt nur nach dem globalen Buchungsziel. Zuvor konnte eine
+  Absender-Regel ein Ziel wählen, dessen Backend nicht konstruiert
+  wurde (z. B. global 'ebk' mit Absender-Regel auf 'sparky') - diese
+  Buchung lief dann gegen ein nicht vorhandenes Backend.
+- Sparky Budget: Konto je Absender. Die Absender-Tabelle auf der
+  Einstellungsseite 'Buchhaltung' erhält die Spalte "Konto
+  (SparkyBudget)" (sichtbar, sobald SparkyBudget als Buchungsziel aktiv
+  ist). Die Auswahl wird je Regel als sparky_account_id gespeichert und
+  der Brückendienst bucht den Absender in das gewählte Sparky-Konto
+  statt in das globale (SPARKY_ACCOUNT_ID). Bereits gespeicherte Regeln
+  behalten ihre Werte; Absender ohne Auswahl buchen weiter auf das
+  Standardkonto.
+- Nightly-only Test-Button auf der Mail-Import-Seite: "ALLE Mails
+  verarbeiten" arbeitet jedes Mail im Postfach erneut ab - bewusst
+  OHNE Dubletten-Schutz (Message-ID-Sperre und Unseen-Filter werden
+  uebergangen), mit echten Buchungen. Zum Testen (z.B. der Belege);
+  ein Bestaetigungsdialog warnt vor den Doppelten Buchungen. Nur im
+  Nightly-Kanal sichtbar; wie der Webhook token-geschuetzt, der Lauf
+  passiert im Brueckendienst selbst.
+
+- Belege an ezBookkeeping-Buchungen: Das Rechnungs-PDF (Dokumente und
+  Mail-Anhänge, bis zu 3 Seiten) bzw. ein Rendering der Mail (Betreff,
+  Absender, Datum, Text) wird als Bild hochgeladen und an die Buchung
+  angehängt (EBK nimmt nur Bilder - PDFs werden im Container per
+  poppler-utils/pdftoppm zu PNG gerendert; Installer und update-Befehl
+  installieren es mit). Schalter auf der Einstellungs-Seite 'Buchung';
+  erfordert eine https-Adresse von ezBookkeeping - unverschlüsselt
+  werden keine Belege versendet. Best effort: bei jedem Fehler wird
+  ohne Beleg gebucht.
+
+### Geändert
+- Formulierungen generalisiert: Texte, die nur von Paperless-ngx und
+  ezBookkeeping sprachen, nennen SparkyBudget jetzt gleichberechtigt mit -
+  der Protokoll-Hinweis und die Verlauf-/Log-Docstrings ("keine Daten
+  aus den angebundenen Diensten"), der Mail-Import-Hinweis (bucht ins
+  Buchungsziel; der englische Text beschrieb noch die Phase-1-Whitelist),
+  die Zielwechsel-Notiz ("Zugangsdaten aller Dienste"), der
+  Mail-Verbindungstest und der Downgrade-Dialog. Die systemd-Unit
+  beschreibt sich als "automatic bookings (documents and mails)" und
+  Installer-Kopf und -Zusammenfassung nennen beide Buchungsziele.
+
+### Behoben
+### Behoben
+- Der Mail-Import ignorierte den Paperless-ngx-Ein-/Aus-Schalter: Im
+  Modus "Auto" und "Nur PDF" wurde jeder PDF-Anhang hochgeladen, auch
+  bei PAPERLESS_ENABLED=false. Bei deaktiviertem Paperless-ngx
+  verarbeitet die Bruecke das PDF jetzt selbst: Betrag und Datum
+  werden aus dem PDF-Text gelesen (pdftotext aus poppler-utils), der
+  Anhang wird als Beleg an die Buchung angehaengt - genau ein Weg je
+  Mail. Ohne Text im PDF (Scans) faellt "Auto" auf den Mailtext
+  zurueck, "Nur PDF" ueberspringt die Mail (Grund: no_pdf_text); die
+  Modus-Tooltips beschreiben das Verhalten. Der Analyse-Button
+  bildet den Schalter ebenfalls ab.
+
+- Beleg-Upload: Der ezBookkeeping-Endpunkt lautet /api/v1/transaction/
+  pictures/upload.json (SINGULAER 'transaction', lt. ezBookkeeping-
+  Quelle) - die erste Implementierung nutzte 'transactions' und
+  bekam bei jedem Upload ein 404. Die 404-Warnung nennt jetzt auch
+  die zweite Ursache: Transaktionsbilder muessen in der
+  ezbookkeeping.ini aktiviert sein ([features]
+  enable_transaction_picture = true - Standard ist aus).
+
+- Beleg-Uploads scheiterten an Proxys mit kleinem Body-Limit: Als
+  120-DPI-PNGs sind gescannte Seiten schnell groesser als 1 MB (nginx-
+  Standard client_max_body_size) - der Proxy bricht die Verbindung
+  mitten im Upload ab, was clientseitig als irrefuehrender SSL-EOF-
+  Fehler erscheint. Belege werden jetzt als JPEG gerendert (Qualitaet
+  85, 110 DPI), typischerweise 5-10x kleiner; die Warnung loggt die
+  Bildgroesse und den HTTP-Status (eine 413 wird mit dem Hinweis auf
+  client_max_body_size ausdruecklich benannt).
+
+### Behoben
+- Belege-Bootstrap: Der update-Befehl installiert poppler-utils jetzt
+  bei JEDEM Aufruf - auch bei 'Already up to date'. Die mit 0.1.0c
+  ausgelieferte Installation lief nur beim Einspielen einer neuen
+  Version, aber der update-Befehl wird ja erst AM ENDE eines Updates
+  ersetzt - das erste Update auf 0.1.0c lief somit noch mit dem alten
+  Befehl ohne den Block, der Container blieb ohne pdftoppm.
+
+- Backups: Die Spalte "Erstellt" zeigte die Container-Zeit (UTC) - die
+  Zeitstempel werden jetzt in der konfigurierten Zeitzone formatiert
+  (EBK_TIMEZONE, wie beim Auto-Update-Timer) und entsprechen der
+  lokalen Zeit.
+- Docs: Die Firefly-III-Token-Anleitung (Hinweis auf der
+  Einstellungsseite und in beiden READMEs) nannte einen Menuepfad, den
+  aktuelle Firefly-III-Versionen nicht mehr haben ("Profile -> OAuth ->
+  Personal Access Tokens"). Korrekt ist: Benutzermenue oben rechts ->
+  "Remote access and tokens" -> im Abschnitt "Personal Access Tokens"
+  "Create new token" (der Token wird nur einmal angezeigt).
+- **Absender-Zuordnung mit Firefly III**: Der Button "Absender erkennen"
+  verweigerte den Dienst, solange die ezBookkeeping-Verbindung nicht
+  getestet war - selbst wenn ezBookkeeping gar nicht Teil des
+  Buchungsziels war ("Zuerst beide Verbindungen testen"). Der Gate
+  prueft jetzt nur die Kategorienlisten der AKTIVEN Ziele
+  (ezBookkeeping, SparkyBudget, Firefly III - je nach Haken). Die
+  Absender-Tabelle erhaelt zudem die Spalten "Kategorie (Firefly III)"
+  und "Konto (Firefly III)", sobald Firefly III ein aktives Ziel ist -
+  mit dem gleichen Vorschlags-Ranking wie bei den anderen Zielen,
+  Wiederherstellung aus gespeicherten Regeln und Schreiben von
+  firefly_category / firefly_account_id in die Absender-Regeln (die
+  Bruecke verstand beide bereits).
+- **Lokalisierte Server-Fehlermeldungen**: Bekannte Backend-Fehler
+  (z. B. die ezBookkeeping-Meldung "No expense sub-category found ..."
+  aus dem Verbindungstest, SparkyBudget-Login-/Konto-Fehler,
+  fehlgeschlagene Testbuchungen) erschienen unabhaengig von der
+  UI-Sprache auf Englisch. Das Frontend uebersetzt die bekannten
+  Meldungen jetzt zentral in der API-Schicht; unbekannte Meldungen
+  werden unveraendert durchgereicht.
+- **Verbindungstest bucht auf die aktiven Ziele**: Der Button
+  "Verbindungstest ausfuehren (0,01-EUR-Testbuchung)" buchte immer auf
+  ezBookkeeping, egal welches Buchungsziel konfiguriert war - ein
+  Firefly-only-Setup scheiterte mit einem ezBookkeeping-
+  Unterkategorie-Fehler. Der Test folgt jetzt BOOKING_TARGET:
+  'firefly' bucht eine 0,01-EUR-Testbuchung (Withdrawal) auf
+  FIREFLY_ACCOUNT_ID (ohne Haken wird sie ueber den Firefly-III-
+  Loesch-Endpunkt wieder entfernt), 'all' testet ezBookkeeping,
+  SparkyBudget und Firefly III nacheinander und stoppt beim ersten
+  Fehler mit Nennung des betroffenen Ziels.
+- **Paperless-Verbindungstest nach Seiten-Reload**: Das Token-Feld
+  zeigt nach dem Speichern nur einen Platzhalter ("gespeichert - leer
+  lassen zum Beibehalten"), und der Verbindungstest schickte das leere
+  Feld - ein simpler Reload (F5) machte aus einer funktionierenden
+  Einrichtung "Token rejected (HTTP 401)". Der serverseitige Check
+  faellt jetzt bei fehlender URL/Token im Request auf die gespeicherten
+  .env-Werte zurueck, wie es die Checks fuer ezBookkeeping,
+  SparkyBudget, Firefly III und die Absender bereits taten.
+- **Verbindungstest kann nicht mehr still haengen**: Der Test bricht
+  nach 120 s ohne Antwort mit klarer Meldung ab, Netzwerk-/JS-Fehler
+  erscheinen ebenfalls in der Statuszeile - vorher blieb der Stand
+  endlos bei "Verbindungstest laeuft ...".
+- **"Dry-Run" heisst jetzt "Demo-Modus"**: Der Anzeigename des Modus
+  ist ueberall in UI und READMEs "Demo-Modus"; der Haken unter
+  Einstellungen -> Allgemein -> Buchungs-Verhalten liest sich jetzt
+  "Demo-Modus (DRY_RUN=true): nur loggen, keine echten Buchungen" -
+  damit ist auch klar, dass er sich AUSSERHALB des Assistenten
+  ein- und ausschalten laesst. Die .env-Variable bleibt DRY_RUN.
+- **Sonderzeichen im Speichern-Button**: Der Button auf der
+  Allgemein-Seite zeigte roh "Speichern &amp; Dienst neu starten" -
+  das Label wurde per textContent gesetzt, das HTML-Entities nicht
+  dekodiert. Label (plus Wizard-Schritttitel und zugehoeriger Hinweis)
+  verwenden jetzt ein normales "&".
+- **Crash im Verbindungstest (Browser: "NetworkError")**: Ein nicht
+  konfiguriertes ezBookkeeping liess den Test-Handler abstuerzen -
+  das HTTP-Request-Objekt lag AUSSERHALB des try-Blocks des API-
+  Helfers, eine leere EBK_URL warf also eine unbehandelte ValueError,
+  der Handler-Thread starb und der Browser sah eine abgebrochene
+  Verbindung. Der Request-Aufbau liegt jetzt im try, und der Test
+  meldet "ezBookkeeping ist nicht konfiguriert (EBK_URL)".
+- **Parallele Ziele ohne ezBookkeeping**: Die Checkbox-Kombinationen
+  SparkyBudget + Firefly III und ezBookkeeping + Firefly III hatten
+  keinen BOOKING_TARGET-Wert - die UI speicherte still "sparky"
+  bzw. "ebk", alle Firefly-Buchungen fielen weg. Neue Werte:
+  ebk_firefly und sparky_firefly (Bridge-Validierung, Absender-
+  Ziel-Aufloesung, Verbindungstest-Routing, Speicher-Validierung
+  und UI-Mapping verstehen alle beide).
+- **Dropdowns verlieren die Auswahl nicht mehr**: Ein erneuter
+  Verbindungstest fuellte die Konto-/Kategorie-Dropdowns neu, ohne
+  die gewaehlte Option zu erhalten - "Konto fuer Ausgaben" und
+  "Standard-Kategorie" erschienen danach leer. fillSelect bewahrt
+  die vorherige Auswahl, solange die Option noch existiert.
+- **Firefly-III-Buchungs-Crash (der echte "NetworkError")**: Aktuelle
+  Firefly-III-Versionen (v6.x) antworten auf POST /api/v1/transactions
+  mit der angelegten Transaktion als OBJEKT im Feld "data" - der Parser
+  erwartete eine Liste, stuerzte mit KeyError: 0 ab und riss den
+  Request-Handler mit (Browser: "NetworkError when attempting to fetch
+  resource"); dieselbe Auswertung stand in der Bruecke und machte JEDE
+  echte Firefly-Buchung unbrauchbar. Beide Parser akzeptieren jetzt
+  beide Formate - live gegen eine Firefly-III-v6.7.20-Testinstanz
+  verifiziert (Testbuchung angelegt und geloescht).
+- **Sicherheitsnetz im Einrichtungsserver**: Unbehandelte Exceptions
+  in einem POST-Endpoint töteten den Handler-Thread und schlossen die
+  Verbindung still - der Browser sah nur "NetworkError", die Ursache
+  war unsichtbar. Jeder POST-Endpoint liefert jetzt stattdessen einen
+  JSON-Fehler mit Traceback (und loggt ihn).
+- **Absender-Tabelle: Ziel-Mehrfachauswahl**: Die Spalte "Ziel" je
+  Absender war ein Einzeldropdown mit allen Diensten samt der alten
+  Kombos "beide" und "alle drei" - inklusive inaktiver, nicht
+  konfigurierter Ziele. Sie ist jetzt eine Checkbox-Mehrfachauswahl
+  ueber die AKTIVEN Buchungsziele; mehrere angekreuzte Ziele werden
+  als kombinierter Ziel-Wert gespeichert (ebk+sparky = "both",
+  sparky+firefly = "sparky_firefly", ...). Kategorie- und Konto-
+  Felder erscheinen je Absender passend zur Auswahl - nicht
+  ausgewaehlte Ziele zeigen einen Platzhalter. Eine Auswahl
+  identisch zum globalen Standard wird als "wie Standard" gesichert;
+  gespeicherte Regeln mit inzwischen inaktiven Zielen fallen beim
+  erneuten Speichern der Tabelle auf den Standard zurueck.
+- **Absender-Tabelle: eine Zeile je Ziel statt Spalten-Paare**: Bei
+  mehreren aktiven Zielen stauchten die Kategorie-/Konto-Spalten die
+  Tabelle (bei drei Zielen sechs enge Spalten). Die dritte Spalte
+  stapelt jetzt eine Zeile je ausgewaehltem Ziel - Zielname, daneben
+  Kategorie- und Konto-Dropdown. Labels gekuerzt:
+  "wie Standard"/"(Standardkategorie)"/"(Standardkonto)" heissen
+  jetzt alle "Standard"/"(Standard)".
+- **Hauptziel-Modell**: Bei mehreren aktiven Zielen verlangt der
+  Auswahl-Tab ein Hauptziel (Radio-Gruppe unter den Ziel-Checkboxen) -
+  das Standard-Ziel fuer Absender ohne eigene Zuordnung. BOOKING_TARGET
+  speichert das Hauptziel, die neue .env-Variable ACTIVE_TARGETS den
+  kommagetrennten aktiven Satz; jedes aktive Ziel muss vollstaendig
+  konfiguriert sein (es ist in der Zuordnung anwaehlbar). Die
+  Zuordnung zeigt bei "Standard"-Absendern nur noch die Felder des
+  HAUPTZIELS statt aller aktiven Ziele; paralleles Bucken bleibt die
+  Mehrfachauswahl je Absender. Alte Kombinations-Werte migrieren
+  automatisch: in den aktiven Satz zerlegt, Hauptziel ist der erste
+  Eintrag (ebk vor sparky vor firefly).
+- **Filter in der Zuordnung**: Ueber der Absender-Tabelle sitzen zwei
+  Filter - ein Textfeld fuer Absender (Gross-/Kleinschreibung egal)
+  und ein Mehrfachauswahl-Dropdown ueber die aktiven Ziele (OR-Logik:
+  ein Absender erscheint, wenn IRGENDEIN gewaehltes Ziel Teil seiner
+  effektiven Auswahl ist). Filter blenden nur Zeilen ein/aus -
+  ungespeicherte Zuordnungen bleiben unberuehrt; beide Filter
+  kombinieren sich mit UND. Die Filter-Steuerlemente sitzen als erste
+  Zeile der Tabelle - das Absender-Feld direkt ueber der Absender-
+  Spalte, die Ziel-Mehrfachauswahl ueber der Ziel-Spalte - und haben
+  eine einheitliche Hoehe von 34 px wie die Dropdown-Buttons.
+- **Digest- und Fehler-Mails: SMTP-Login gefixt**: Waren die eigenen
+  smtp_user/smtp_pass-Felder leer gelassen (der Regelfall - dasselbe
+  Login bedient IMAP und SMTP), uebersprangen die Digest- und
+  Fehler-Mails den SMTP-Login still, und der Server wies die Mail mit
+  "530 Authentication required" ab. Die Mail-Bruecke faellt jetzt auf
+  das gemeinsame Postfach-Login (mail_user/mail_pass) zurueck -
+  exakt wie der Testbrief der Einrichtungsseite und der IMAP-Import
+  es bereits tun; explizite smtp_*-Felder haben weiterhin Vorrang.
+- **Digest-Testbutton beachtet die Checkboxen**: Der Button
+  "Info-Mail jetzt senden (Test)" schickte die Mail unabhaengig von
+  den angehakten Bausteinen als "(Kein Baustein aktiviert)" los -
+  der Setup-Server-Prozess sieht die gespeicherten DIGEST_*-Werte
+  erst nach einem Dienst-Neustart. Der Test-Request fuehrt jetzt den
+  aktuellen Checkbox-Stand mit, und die Mail entsteht genau aus
+  dieser Auswahl; die regelmaessigen (echten) Mails nutzen weiterhin
+  die gespeicherte Konfiguration.
+- **Digest-Testbutton: Fallback auf die gespeicherte Konfiguration**:
+  Enthaelt der Test-Request keinen Checkbox-Stand (eine veraltete,
+  nach einem Update noch offene Browser-Seite schickt keine Werte
+  mit), faellt der Test jetzt auf die GESPEICHERTE Baustein-
+  Konfiguration zurueck, statt "(Kein Baustein aktiviert)" zu
+  mailen. Die Checkboxen auf dem Bildschirm haben weiterhin
+  Vorrang, wenn sie mitgesendet werden.
+- **Interne Absender-Datenbank**: Jede beim Import gesehene Mail
+  traegt ihren Absender ab sofort in eine neue `mail_senders`-Tabelle
+  der state.db ein - auch ignorierte Mails und Mails ohne Rechnung.
+  'Absender erkennen' liest daraus, sodass sich Absender Kategorien/
+  Zielen zuordnen lassen, bevor ueberhaupt etwas gebucht wurde und
+  ohne Paperless-ngx.
+- **Zugeordnete Absender bleiben sichtbar**: Absender mit
+  gespeicherter Zuordnung (Kategorie-Zuordnung) verschwinden nicht
+  mehr aus der Absender-Tabelle, wenn ihre Quelle wegfällt -
+  Paperless-ngx deaktiviert, Korrespondent geloescht oder die Liste
+  nur aus dem Postfach gespeist wird.
+- **Analyse-Button gefixt (Regression aus 0.1.0at)**: 'Letzte Mails
+  analysieren (ohne Buchung)' brach mit "'NoneType' object has no
+  attribute 'remember_sender'" ab - die Analyse laeuft bewusst ohne
+  state.db und bleibt damit echt read-only; die Absender-Datenbank
+  fuellen nur echte Import-Laefe.
+- **ezBookkeeping-Tags zeigten '# <ID>' statt des Namens**: Der Tag-ID
+  aus der Anlege-Antwort liess sich beim Buchen vom Backend nicht
+  aufloesen (die Weboberflaeche zeigt dann die rohe ID). Die Bruecke
+  verifiziert den ID nach dem Anlegen gegen die Tag-LISTE - dieselbe
+  autoritative Quelle, aus der die Weboberflaeche liest - und nutzt
+  diesen ID; Abweichungen werden protokolliert. Das Tag-Listen-Parsing
+  versteht ausserdem verschachtelte Formen (Tag-Gruppen). Bestehende
+  Buchungen behalten ihre kaputten Tag-Verweise; neue Buchungen
+  erhalten korrekte.
+
 ## [0.1.0] - 2026-12-20
 
 ### Hinzugefügt
@@ -1032,7 +1514,8 @@ und dieses Projekt folgt
   hell/dunkel/System.
 - README (EN/DE), `env.example`, LICENSE, NOTICE, Alpha-Disclaimer.
 
-[Unreleased]: https://github.com/Athanasie/paperledger/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Athanasie/paperledger/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/Athanasie/paperledger/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Athanasie/paperledger/compare/v0.0.9...v0.1.0
 [0.0.9]: https://github.com/Athanasie/paperledger/compare/v0.0.8...v0.0.9
 [0.0.8]: https://github.com/Athanasie/paperledger/compare/v0.0.7...v0.0.8
