@@ -3474,6 +3474,13 @@ ul.wfkv li{font-family:ui-monospace,Consolas,monospace;font-size:13px;margin:2px
       <button class="sec" id="updGo" disabled></button>
     </div>
   </div>
+  <div class="modal hidden" id="aboutModal">
+    <div class="mcard">
+      <h2 id="aboutTitle"></h2>
+      <div id="aboutBody" style="max-height:60vh;overflow:auto;font-size:0.95em"></div>
+      <button class="sec" id="aboutClose"></button>
+    </div>
+  </div>
   <div class="modal hidden" id="rstModal">
     <div class="mcard">
       <h2 id="rstTitle"></h2>
@@ -3852,6 +3859,10 @@ de: {
   nc_hint: "Kommt bald (Work in Progress) - Felder sind gesperrt. Überwachter Nextcloud-Ordner als weitere Bezugsquelle für Rechnungs-PDFs (WebDAV).",
   nc_url_lbl: "Nextcloud-URL",
   nc_folder_lbl: "Ordner",
+  about_btn: "Info",
+  about_close: "Schließen",
+  about_title: "Über Paperledger",
+  about_body: "<b>Version:</b> {version} (Kanal: {channel})<br><b>Code &amp; Dokumentation:</b> <a href='https://github.com/Athanasie/paperledger' target='_blank'>github.com/Athanasie/paperledger</a><br><b>Community &amp; Support:</b> <a href='https://discord.gg/xyuwy6znat' target='_blank'>discord.gg/xyuwy6znat</a><hr><b>Datenschutz:</b> Alle Daten bleiben im Container. Es gibt keine Verbindung zu Entwicklern oder Dritten - die einzige Kommunikation läuft zwischen deinen eigenen Diensten (Paperless-ngx, Buchhaltung, Mailserver). Kein Tracking, keine Fehlerberichte nach außen.<br><br><b>Status:</b> Beta-Software. Die Kernfunktionen stehen, aber es können falsche, fehlende oder doppelte Buchungen entstehen - prüfe die Buchungen mit dem Tag 'Paperless', bevor du den Monat abschließt. Keine Garantie; Details in der LICENSE-Datei.<br><br><b>Lizenzen und Danksagung:</b><ul><li>Paperledger (paperledger.py, Installer, Tests, Dokumentation): MIT-Lizenz, Copyright (c) 2026 Athanasie - vollständiger Text in der LICENSE-Datei im Repository</li><li>Python-Standardbibliothek: PSF-Lizenz, Python Software Foundation</li><li>poppler-utils (PDF-Verarbeitung im Container): GPL-2.0, The Poppler Developers</li><li>ezBookkeeping, SparkyBudget, Paperless-ngx, Firefly III, Nextcloud sind eigenständige Projekte ihrer jeweiligen Inhaber; Paperledger ist nicht mit ihnen verbunden</li><li>Der gesamte Code und die gesamte Dokumentation dieses Projekts wurden vollständig von einem KI-Assistenten erstellt (Mistral AI, Agent 'Mistral Vibe'); Details in der NOTICE-Datei im Repository</li></ul>",
   mi_forced: "{n} Mail(s) geprüft, {m} gebucht.",
   mi_tested: "{n} Mail(s) analysiert - nichts wurde gebucht, keine Flags gesetzt.",
   mi_notready: "Achtung: Das Postfach (IMAP) ist nicht eingerichtet - zuerst auf der Unterseite 'Mail' konfigurieren.",
@@ -4207,6 +4218,10 @@ en: {
   nc_hint: "Coming soon (work in progress) - fields are locked. A watched Nextcloud folder as another source for invoice PDFs (WebDAV).",
   nc_url_lbl: "Nextcloud URL",
   nc_folder_lbl: "Folder",
+  about_btn: "Info",
+  about_close: "Close",
+  about_title: "About Paperledger",
+  about_body: "<b>Version:</b> {version} (channel: {channel})<br><b>Code &amp; documentation:</b> <a href='https://github.com/Athanasie/paperledger' target='_blank'>github.com/Athanasie/paperledger</a><br><b>Community &amp; support:</b> <a href='https://discord.gg/xyuwy6znat' target='_blank'>discord.gg/xyuwy6znat</a><hr><b>Privacy:</b> All data stays in the container. There is no connection to developers or third parties - the only communication runs between your own services (Paperless-ngx, bookkeeping, mail server). No tracking, no outbound error reports.<br><br><b>Status:</b> Beta software. The core features work, but wrong, missing or duplicate bookings can occur - review the bookings with the tag 'Paperless' before closing the month. No warranty; see the LICENSE file.<br><br><b>Licenses and credits:</b><ul><li>Paperledger (paperledger.py, installer, tests, documentation): MIT license, Copyright (c) 2026 Athanasie - full text in the LICENSE file in the repository</li><li>Python standard library: PSF license, Python Software Foundation</li><li>poppler-utils (PDF processing in the container): GPL-2.0, The Poppler Developers</li><li>ezBookkeeping, SparkyBudget, Paperless-ngx, Firefly III, Nextcloud are independent projects of their respective owners; Paperledger is not affiliated with them</li><li>All code and documentation in this project were written entirely by an AI assistant (Mistral AI, agent 'Mistral Vibe'); details in the NOTICE file in the repository</li></ul>",
   mi_forced: "{n} mail(s) checked, {m} booked.",
   mi_tested: "{n} mail(s) analysed - nothing was booked, no flags set.",
   mi_notready: "Note: the mailbox (IMAP) is not configured - set it up on the 'Mail' sub-page first.",
@@ -4376,6 +4391,8 @@ function applyI18n(){
   document.getElementById("buRestoreLast").textContent = t("bu_restore_last");
   document.getElementById("miHint").innerHTML = t("mi_hint");
   document.getElementById("diTitle").textContent = t("di_title");
+  document.getElementById("aboutTitle").textContent = t("about_title");
+  document.getElementById("aboutClose").textContent = t("about_close");
   document.getElementById("diHint").textContent = t("di_hint");
   document.getElementById("diBtn").textContent = t("di_btn");
   document.getElementById("ncTitle").textContent = t("nc_title");
@@ -5384,6 +5401,7 @@ function render(){
      ' <button class="sec hidden" id="logRefresh" style="margin-top:10px">' + t("log_refresh") + '</button>' +
      ' <button class="sec" id="logExport" title="' + t("log_export_hint") + '">' + t("log_export") + '</button>' +
      '<div id="logOut" class="status"></div>' +
+     '<button class="sec" id="infoBtn" style="margin-top:10px">' + t("about_btn") + '</button>' +
      '</div>';
   }
   app.innerHTML = html + (svcPerm && !configured ? stepNav(3) : "");
@@ -5476,6 +5494,17 @@ function render(){
     document.getElementById("logBtn").onclick = loadLog;
     document.getElementById("logRefresh").onclick = loadLog;
     document.getElementById("logExport").onclick = exportLog;
+    document.getElementById("infoBtn").onclick = function(){
+      const ch = ((((data.state || {}).config) || {}).update_channel)
+                  || PAGE_CHANNEL || "main";
+      document.getElementById("aboutBody").innerHTML = tf("about_body", {
+        version: PAGE_VERSION,
+        channel: (ch === "nightly" ? "Nightly" : "Main")});
+      document.getElementById("aboutModal").classList.remove("hidden");
+    };
+    document.getElementById("aboutClose").onclick = function(){
+      document.getElementById("aboutModal").classList.add("hidden");
+    };
     loadStats();
     if (configured && svcPerm){
       document.getElementById("histBtn").onclick = loadHistory;

@@ -10,6 +10,13 @@ and this project adheres to
 
 ### Added
 ### Added
+- Info button at the bottom of the main page: opens an "About
+  Paperledger" modal with the version and channel (dynamic), links to
+  the repository and the Discord community, the privacy statement
+  (everything stays local, no tracking), the beta status disclaimer
+  and the licenses (MIT for Paperledger, PSF for the Python standard
+  library, GPL-2.0 for poppler-utils, independence notice for the
+  connected services, AI-creation note). Bilingual (DE/EN).
 - Mail bookings no longer land on 00:00: when the mail text contains
   no time (like PayPal receipts), the arrival time from the mail's
   Date header is used instead. A time found in the invoice text still

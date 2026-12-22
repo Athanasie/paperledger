@@ -12,6 +12,14 @@ und dieses Projekt folgt
 
 ### Hinzugefügt
 ### Hinzugefügt
+- Info-Button ganz unten auf der Hauptseite: oeffnet ein 'Ueber
+  Paperledger'-Modal mit Version und Kanal (dynamisch), Links zum
+  Repository und zur Discord-Community, der Datenschutzerklaerung
+  (alles bleibt lokal, kein Tracking), dem Beta-Status-Hinweis und
+  den Lizenzen (MIT fuer Paperledger, PSF fuer die
+  Python-Standardbibliothek, GPL-2.0 fuer poppler-utils,
+  Unabhaengigkeitshinweis fuer die angebundenen Dienste,
+  KI-Erstellungs-Hinweis). Zweisprachig (DE/EN).
 - Mail-Buchungen landen nicht mehr auf 00:00 Uhr: enthaelt der
   Mailtext keine Uhrzeit (wie bei PayPal-Belegen), gilt die
   Empfangszeit aus dem Date-Kopf der Mail. Eine im Rechnungstext
