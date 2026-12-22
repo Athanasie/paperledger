@@ -438,6 +438,16 @@ and this project adheres to
   back to the SAVED section configuration instead of mailing "(no
   building block activated)". The on-screen checkboxes still win
   when present.
+- **Internal sender database**: every mail the import looks at now
+  records its sender in a new `mail_senders` table in the state
+  database - including ignored mails and mails without an invoice.
+  "Detect senders" reads it, so senders can be assigned to
+  categories/targets before anything has ever been booked and
+  without Paperless-ngx.
+- **Assigned senders stay visible**: senders with a stored assignment
+  (category map) remain in the per-sender table even when their
+  source disappears - Paperless-ngx deactivated, the correspondent
+  deleted, or the list rebuilt from the mailbox only.
 
 ## [0.1.0] - 2026-12-20
 

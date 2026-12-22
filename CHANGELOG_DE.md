@@ -464,6 +464,17 @@ und dieses Projekt folgt
   Konfiguration zurueck, statt "(Kein Baustein aktiviert)" zu
   mailen. Die Checkboxen auf dem Bildschirm haben weiterhin
   Vorrang, wenn sie mitgesendet werden.
+- **Interne Absender-Datenbank**: Jede beim Import gesehene Mail
+  traegt ihren Absender ab sofort in eine neue `mail_senders`-Tabelle
+  der state.db ein - auch ignorierte Mails und Mails ohne Rechnung.
+  'Absender erkennen' liest daraus, sodass sich Absender Kategorien/
+  Zielen zuordnen lassen, bevor ueberhaupt etwas gebucht wurde und
+  ohne Paperless-ngx.
+- **Zugeordnete Absender bleiben sichtbar**: Absender mit
+  gespeicherter Zuordnung (Kategorie-Zuordnung) verschwinden nicht
+  mehr aus der Absender-Tabelle, wenn ihre Quelle wegfällt -
+  Paperless-ngx deaktiviert, Korrespondent geloescht oder die Liste
+  nur aus dem Postfach gespeist wird.
 
 ## [0.1.0] - 2026-12-20
 

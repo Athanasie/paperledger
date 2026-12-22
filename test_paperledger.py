@@ -375,6 +375,37 @@ def main():
                 os.unlink(_db)
             except OSError:
                 pass
+
+        # 8. Interne Absender-Datenbank: JEDE gesehene Mail traegt ihren
+        #    Absender ein - auch mehrfach gesehene genau einmal, leere
+        #    Absender gar nicht.
+        _db2 = os.path.join(_tfmod.gettempdir(), "pl_test_senders.db")
+        _st2 = pl_mod.State(_db2)
+        try:
+            _st2.remember_sender("shop@example.com")
+            _st2.remember_sender("shop@example.com")
+            _st2.remember_sender("")
+            _st2.remember_sender(None)
+            _rows = _st2.conn.execute(
+                "SELECT sender, first_seen, last_seen "
+                "FROM mail_senders").fetchall()
+            check("Absender-DB: jeder Absender genau einmal",
+                  len(_rows) == 1 and _rows[0][0] == "shop@example.com",
+                  str(_rows))
+            check("Absender-DB: first_seen und last_seen gefuellt",
+                  bool(_rows) and bool(_rows[0][1]) and bool(_rows[0][2]),
+                  str(_rows))
+        except Exception as e:
+            check("Absender-DB: jeder Absender genau einmal", False, str(e))
+        finally:
+            try:
+                _st2.conn.close()
+            except Exception:
+                pass
+            try:
+                os.unlink(_db2)
+            except OSError:
+                pass
     finally:
         bridge.terminate()
         try:

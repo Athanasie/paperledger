@@ -1350,6 +1350,18 @@ class State:
                 " name TEXT PRIMARY KEY,"
                 " value INTEGER)"
             )
+            # Interne Absender-Datenbank: JEDE beim Import gesehene Mail
+            # traegt ihren Absender hier ein - auch ignorierte und
+            # nicht gebuchte. 'Absender erkennen' auf der Einrichtungs-
+            # Seite liest daraus, damit sich Zuordnungen auch ohne
+            # Paperless-ngx und ohne bereits gebuchte Mails anlegen
+            # lassen.
+            self.conn.execute(
+                "CREATE TABLE IF NOT EXISTS mail_senders ("
+                " sender TEXT PRIMARY KEY,"
+                " first_seen TEXT,"
+                " last_seen TEXT)"
+            )
             self.conn.commit()
 
     def already_booked(self, paperless_id: int) -> bool:
@@ -1376,6 +1388,28 @@ class State:
                 "SELECT ebk_transaction_id FROM bookings "
                 "WHERE paperless_id = ?", (paperless_id,)).fetchone()
         return unpack_txids(row[0]) if row else {}
+
+    def remember_sender(self, from_addr: str) -> None:
+        """Traegt den Absender in die interne Absender-Datenbank ein
+        (first_seen bleibt beim ersten Sehen, last_seen wird je Lauf
+        aktualisiert). Idempotent und bewusst still: ein Fehler hier
+        darf den Import-Lauf nie abbrechen."""
+        addr = (from_addr or "").strip()
+        if not addr:
+            return
+        now = datetime.now().isoformat(timespec="seconds")
+        try:
+            with self.lock:
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO mail_senders "
+                    "(sender, first_seen, last_seen) VALUES (?, ?, ?)",
+                    (addr, now, now))
+                self.conn.execute(
+                    "UPDATE mail_senders SET last_seen = ? WHERE sender = ?",
+                    (now, addr))
+                self.conn.commit()
+        except sqlite3.Error:
+            pass
 
     def mail_already_booked(self, message_id: str) -> bool:
         with self.lock:
@@ -2618,6 +2652,11 @@ def mail_run_once(cfg: Config, state: State, backends, mark_seen: bool = True,
             from_addr = email_utils.parseaddr(str(msg.get("From") or ""))[1]
             subject = re.sub(r"[\r\n]+", " ",
                      decode_mime_header(str(msg.get("Subject") or ""))).strip()
+            # Interne Absender-Datenbank: JEDE gesehene Mail traegt ihren
+            # Absender ein - auch Mails, die gleich darauf ignoriert
+            # werden. So lassen sich Zuordnungen anlegen, bevor ueberhaupt
+            # etwas gebucht wurde (und ohne Paperless-ngx).
+            state.remember_sender(from_addr)
             if not mc.matches(from_addr, subject):
                 results.append({"status": "ignored", "subject": subject,
                                 "from": from_addr})

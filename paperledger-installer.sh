@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.0as"
+VERSION="0.1.0at"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -2361,6 +2361,18 @@ class State:
                 " name TEXT PRIMARY KEY,"
                 " value INTEGER)"
             )
+            # Interne Absender-Datenbank: JEDE beim Import gesehene Mail
+            # traegt ihren Absender hier ein - auch ignorierte und
+            # nicht gebuchte. 'Absender erkennen' auf der Einrichtungs-
+            # Seite liest daraus, damit sich Zuordnungen auch ohne
+            # Paperless-ngx und ohne bereits gebuchte Mails anlegen
+            # lassen.
+            self.conn.execute(
+                "CREATE TABLE IF NOT EXISTS mail_senders ("
+                " sender TEXT PRIMARY KEY,"
+                " first_seen TEXT,"
+                " last_seen TEXT)"
+            )
             self.conn.commit()
 
     def already_booked(self, paperless_id: int) -> bool:
@@ -2387,6 +2399,28 @@ class State:
                 "SELECT ebk_transaction_id FROM bookings "
                 "WHERE paperless_id = ?", (paperless_id,)).fetchone()
         return unpack_txids(row[0]) if row else {}
+
+    def remember_sender(self, from_addr: str) -> None:
+        """Traegt den Absender in die interne Absender-Datenbank ein
+        (first_seen bleibt beim ersten Sehen, last_seen wird je Lauf
+        aktualisiert). Idempotent und bewusst still: ein Fehler hier
+        darf den Import-Lauf nie abbrechen."""
+        addr = (from_addr or "").strip()
+        if not addr:
+            return
+        now = datetime.now().isoformat(timespec="seconds")
+        try:
+            with self.lock:
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO mail_senders "
+                    "(sender, first_seen, last_seen) VALUES (?, ?, ?)",
+                    (addr, now, now))
+                self.conn.execute(
+                    "UPDATE mail_senders SET last_seen = ? WHERE sender = ?",
+                    (now, addr))
+                self.conn.commit()
+        except sqlite3.Error:
+            pass
 
     def mail_already_booked(self, message_id: str) -> bool:
         with self.lock:
@@ -3629,6 +3663,11 @@ def mail_run_once(cfg: Config, state: State, backends, mark_seen: bool = True,
             from_addr = email_utils.parseaddr(str(msg.get("From") or ""))[1]
             subject = re.sub(r"[\r\n]+", " ",
                      decode_mime_header(str(msg.get("Subject") or ""))).strip()
+            # Interne Absender-Datenbank: JEDE gesehene Mail traegt ihren
+            # Absender ein - auch Mails, die gleich darauf ignoriert
+            # werden. So lassen sich Zuordnungen anlegen, bevor ueberhaupt
+            # etwas gebucht wurde (und ohne Paperless-ngx).
+            state.remember_sender(from_addr)
             if not mc.matches(from_addr, subject):
                 results.append({"status": "ignored", "subject": subject,
                                 "from": from_addr})
@@ -6818,9 +6857,19 @@ def do_correspondents(url="", token=""):
     pp_enabled = (env_read("PAPERLESS_ENABLED") or "true").strip().lower()         not in ("0", "false", "no", "off")
     if not url or not token or not pp_enabled:
         # Ohne Paperless-ngx gibt es trotzdem Absender: die bereits
-        # verarbeiteten Mail-Absender aus der state.db der Bruecke.
+        # verarbeiteten Mail-Absender aus der state.db der Bruecke -
+        # und alle Absender mit gespeicherter Zuordnung (CATEGORY_MAP),
+        # damit einmal konfigurierte Absender nicht aus der Tabelle
+        # verschwinden, nur weil ihre Quelle gerade abgeschaltet ist.
+        items = _mail_senders()
+        seen = {i["name"].lower() for i in items}
+        for name in _mapped_senders():
+            if name.lower() not in seen:
+                items.append({"id": "", "name": name, "source": "map"})
+                seen.add(name.lower())
+        items.sort(key=lambda x: x["name"].lower())
         return {"ok": True, "notes": [], "mail_only": True,
-                "items": _mail_senders()}
+                "items": items}
     url, notes = resolve_tls(url.rstrip("/"))
     items = []
     page = 1
@@ -6847,31 +6896,83 @@ def do_correspondents(url="", token=""):
     known = {str(i["name"]).lower() for i in items}
     for sender in _mail_senders():
         if sender["name"].lower() not in known:
-            items.append({"id": "", "name": sender["name"], "source": "mail"})
+            items.append({"id": "", "name": sender["name"],
+                          "source": "mail"})
             known.add(sender["name"].lower())
+    # Absender mit gespeicherter Zuordnung bleiben ebenfalls sichtbar -
+    # auch wenn der Paperless-Korrespondent (zwischenzeitlich) geloescht
+    # wurde.
+    for name in _mapped_senders():
+        if name.lower() not in known:
+            items.append({"id": "", "name": name, "source": "map"})
+            known.add(name.lower())
     items.sort(key=lambda x: x["name"].lower())
     return {"ok": True, "notes": notes, "items": items}
 
 
 def _mail_senders():
-    """Bereits verarbeitete Mail-Absender aus der state.db der Bruecke -
-    die Absender-Liste ergaenzt sich so aus dem Mail-Import."""
+    """Bereits gesehene Mail-Absender aus der state.db der Bruecke - die
+    Absender-Liste ergaenzt sich so aus dem Mail-Import. Zwei Quellen:
+    die interne Absender-Datenbank (mail_senders, JEDE gesehene Mail -
+    auch ignorierte) und die Absender bereits gebuchter Mails
+    (mail_bookings) fuer Bestaende aelterer Installationen."""
     out = []
+    seen = set()
     try:
         sdb = os.path.join(APP_DIR, env_read("STATE_DB") or "state.db")
         if os.path.exists(sdb):
             conn = sqlite3.connect(sdb)
-            rows = conn.execute(
-                "SELECT DISTINCT from_addr FROM mail_bookings "
-                "WHERE from_addr != ''").fetchall()
-            conn.close()
-            for (sender,) in rows:
-                sender = str(sender).strip()
-                if sender:
-                    out.append({"id": "", "name": sender, "source": "mail"})
+            try:
+                for tbl, col in (("mail_senders", "sender"),
+                                 ("mail_bookings", "from_addr")):
+                    try:
+                        rows = conn.execute(
+                            "SELECT DISTINCT %s FROM %s "
+                            "WHERE %s != ''" % (col, tbl, col)).fetchall()
+                    except sqlite3.OperationalError:
+                        # Tabelle existiert (noch) nicht - aeltere
+                        # state.db oder Bruecke noch nicht gestartet.
+                        continue
+                    for (sender,) in rows:
+                        sender = str(sender).strip()
+                        if sender and sender.lower() not in seen:
+                            seen.add(sender.lower())
+                            out.append({"id": "", "name": sender,
+                                        "source": "mail"})
+            finally:
+                conn.close()
     except Exception:
         pass
     return out
+
+
+def _mapped_senders():
+    """Absender mit gespeicherter Zuordnung (CATEGORY_MAP) - sie bleiben
+    in der Zuordnungs-Tabelle sichtbar, auch wenn ihre Quelle wegfaellt
+    (Paperless deaktiviert oder Korrespondent geloescht). Unterstuetzt
+    beide Speicherformate: Liste von Regeln (aktuell) und das alte
+    Dict-Format (Kategorie -> Treffer)."""
+    names = []
+    try:
+        data = json.loads(env_read("CATEGORY_MAP") or "[]")
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return names
+    if isinstance(data, dict):
+        data = [{"category": cat, "match": matches}
+                for cat, matches in data.items()]
+    if not isinstance(data, list):
+        return names
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        matches = entry.get("match") or []
+        if isinstance(matches, str):
+            matches = [matches]
+        for m in matches:
+            m = str(m).strip()
+            if m:
+                names.append(m)
+    return names
 
 
 def do_check_ebk(url, token):
@@ -8410,7 +8511,7 @@ de: {
   defcat_lbl: "Standardkategorie f\u00fcr nicht zugeordnete Absender",
   cat_lbl: "Kategorie je Absender (statt CATEGORY_MAP-JSON)",
   cat_load: "Absender erkennen",
-  cat_hint2: "Die Absender werden aus allen Quellen erkannt - Korrespondenten aus Paperless-ngx und Absender bereits verarbeiteter Mails. Die Kategorie wird anhand des Namens automatisch vorgeschlagen und kann je Absender umgestellt werden. Zusätzlich kann hier je Absender ein abweichendes ezBookkeeping-Konto gewählt werden - Absender ohne Konto-Auswahl werden auf das oben gewhlte Standardkonto gebucht. Je Absender l\u00e4sst sich auch ein abweichendes SparkyBudget-Konto w\u00e4hlen (Spalte 'Konto (SparkyBudget)'). (Bestehende manuelle Regeln aus der gespeicherten Kategorie-Zuordnung werden beim Laden automatisch angewendet.)",
+  cat_hint2: "Die Absender werden aus allen Quellen erkannt - Korrespondenten aus Paperless-ngx und Absender bereits gesehener Mails (auch ignorierte und nicht gebuchte). Die Kategorie wird anhand des Namens automatisch vorgeschlagen und kann je Absender umgestellt werden. Zusätzlich kann hier je Absender ein abweichendes ezBookkeeping-Konto gewählt werden - Absender ohne Konto-Auswahl werden auf das oben gewhlte Standardkonto gebucht. Je Absender l\u00e4sst sich auch ein abweichendes SparkyBudget-Konto w\u00e4hlen (Spalte 'Konto (SparkyBudget)'). (Bestehende manuelle Regeln aus der gespeicherten Kategorie-Zuordnung werden beim Laden automatisch angewendet.)",
   cat_std: "(Standard)",
   cat_col_corr: "Absender",
   acc_std: "(Standard)",
@@ -8816,7 +8917,7 @@ en: {
   defcat_lbl: "Default category for unmatched senders",
   cat_lbl: "Category per correspondent (instead of the CATEGORY_MAP JSON)",
   cat_load: "Detect senders",
-  cat_hint2: "The senders are detected from all sources - correspondents from Paperless-ngx and the senders of already processed mails. The category is suggested automatically by name and can be changed per correspondent. Additionally a different ezBookkeeping account can be selected per correspondent - correspondents without an account selection are booked to the default account chosen above. A different SparkyBudget account can be selected per correspondent as well (column 'Account (SparkyBudget)'). (Existing manual rules from the stored category map are applied automatically when loading.)",
+  cat_hint2: "The senders are detected from all sources - correspondents from Paperless-ngx and the senders of already seen mails (including ignored ones). The category is suggested automatically by name and can be changed per correspondent. Additionally a different ezBookkeeping account can be selected per correspondent - correspondents without an account selection are booked to the default account chosen above. A different SparkyBudget account can be selected per correspondent as well (column 'Account (SparkyBudget)'). (Existing manual rules from the stored category map are applied automatically when loading.)",
   cat_std: "(Standard)",
   cat_col_corr: "Correspondent",
   acc_std: "(Standard)",
@@ -12954,7 +13055,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.0as' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.0at' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by
