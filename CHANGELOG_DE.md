@@ -335,6 +335,16 @@ und dieses Projekt folgt
   UI-Sprache auf Englisch. Das Frontend uebersetzt die bekannten
   Meldungen jetzt zentral in der API-Schicht; unbekannte Meldungen
   werden unveraendert durchgereicht.
+- **Verbindungstest bucht auf die aktiven Ziele**: Der Button
+  "Verbindungstest ausfuehren (0,01-EUR-Testbuchung)" buchte immer auf
+  ezBookkeeping, egal welches Buchungsziel konfiguriert war - ein
+  Firefly-only-Setup scheiterte mit einem ezBookkeeping-
+  Unterkategorie-Fehler. Der Test folgt jetzt BOOKING_TARGET:
+  'firefly' bucht eine 0,01-EUR-Testbuchung (Withdrawal) auf
+  FIREFLY_ACCOUNT_ID (ohne Haken wird sie ueber den Firefly-III-
+  Loesch-Endpunkt wieder entfernt), 'all' testet ezBookkeeping,
+  SparkyBudget und Firefly III nacheinander und stoppt beim ersten
+  Fehler mit Nennung des betroffenen Ziels.
 
 ## [0.1.0] - 2026-12-20
 

@@ -316,6 +316,15 @@ and this project adheres to
   failures) were displayed in English regardless of the UI language.
   The frontend now translates the known messages centrally in the API
   layer; unknown messages pass through unchanged.
+- **Connection test books to the active target(s)**: the "Run connection
+  test (0.01 EUR test booking)" button always booked against
+  ezBookkeeping, no matter which booking target was configured - a
+  Firefly-only setup failed with an ezBookkeeping sub-category error.
+  The test now follows BOOKING_TARGET: 'firefly' books a 0.01 EUR
+  withdrawal to FIREFLY_ACCOUNT_ID (deleted again unless "keep" is
+  checked, via the Firefly III delete endpoint), 'all' tests ezBookkeeping,
+  SparkyBudget and Firefly III one after the other and stops at the
+  first failure naming the affected target.
 
 ## [0.1.0] - 2026-12-20
 

@@ -3143,12 +3143,69 @@ def do_test(keep):
     target = (env_read("BOOKING_TARGET") or "ebk").strip().lower()
     if target == "sparky":
         return do_test_sparky(result, keep)
+    if target == "firefly":
+        return do_test_firefly(result, keep)
     if target == "both":
         result = do_test_ebk(result, keep)
         if not result.get("error"):
             result = do_test_sparky(result, keep)
         return result
+    if target == "all":
+        # Parallele Ziele: alle drei testen; beim ersten Fehler stoppen
+        # (die Meldung nennt das betroffene Ziel).
+        for fn in (do_test_ebk, do_test_sparky, do_test_firefly):
+            result = fn(result, keep)
+            if result.get("error"):
+                return result
+        return result
     return do_test_ebk(result, keep)
+
+
+def do_test_firefly(result, keep):
+    """Firefly-III-Verbindungstest: 0.01 EUR-Testbuchung (Withdrawal)
+    auf FIREFLY_ACCOUNT_ID. Ohne 'keep' wird sie sofort wieder
+    geloescht (Firefly III bietet DELETE /transactions/{id}).
+    Fehlende Kategorie legt Firefly III selbst an."""
+    url = env_read("FIREFLY_URL")
+    token = env_read("FIREFLY_TOKEN")
+    acc = env_read("FIREFLY_ACCOUNT_ID")
+    if not url or not token:
+        result["error"] = ("Firefly III is not configured "
+                           "(FIREFLY_URL/FIREFLY_TOKEN)")
+        return result
+    if not acc:
+        result["error"] = "No expense account configured (FIREFLY_ACCOUNT_ID)"
+        return result
+    auth = {"Authorization": "Bearer " + token}
+    cat = (env_read("FIREFLY_DEFAULT_CATEGORY")
+           or env_read("EBK_DEFAULT_CATEGORY"))
+    tx = {"type": "withdrawal",
+          "date": time.strftime("%Y-%m-%dT%H:%M:%S"),
+          "amount": "0.01",
+          "description": "paperledger connection test",
+          "source_id": acc,
+          "destination_name": "Paperledger",
+          "tags": ["paperledger"]}
+    if cat:
+        tx["category_name"] = cat
+    st, body = call_api("POST", url + "/api/v1/transactions", auth,
+                        {"transactions": [tx]})
+    data = (body.get("data") or []) if isinstance(body, dict) else []
+    first = data[0] if data and isinstance(data[0], dict) else {}
+    txid = first.get("id")
+    if st != 200 or not txid:
+        detail = ""
+        if isinstance(body, dict):
+            detail = str(body.get("message") or "")[:200]
+        result["error"] = ("Test booking failed (HTTP %s)%s"
+                           % (st, ": " + detail if detail else ""))
+        return result
+    result["firefly_booked_id"] = str(txid)
+    if not keep:
+        st, _ = call_api("DELETE",
+                         url + "/api/v1/transactions/" + str(txid), auth)
+        result["deleted"] = bool(st in (200, 204))
+    return result
 
 
 def do_test_ebk(result, keep):
@@ -3911,6 +3968,8 @@ de: {
   err_testbook_http: "Testbuchung fehlgeschlagen (HTTP {s})",
   err_testbook_http_d: "Testbuchung fehlgeschlagen (HTTP {s}): {d}",
   err_paperless_http: "Paperless konnte nicht gelesen werden (HTTP {s})",
+  err_firefly_nocfg: "Firefly III ist nicht konfiguriert (FIREFLY_URL/FIREFLY_TOKEN)",
+  err_firefly_noacc: "Kein Ausgaben-Konto konfiguriert (FIREFLY_ACCOUNT_ID)",
   sp_acc_lbl: "Konto f\u00fcr Ausgaben (SPARKY_ACCOUNT_ID)",
   sp_defcat_lbl: "Standard-Unterkategorie (SparkyBudget)",
   sparky: "SparkyBudget",
@@ -4314,6 +4373,8 @@ en: {
   err_testbook_http: "Test booking failed (HTTP {s})",
   err_testbook_http_d: "Test booking failed (HTTP {s}): {d}",
   err_paperless_http: "Paperless read failed (HTTP {s})",
+  err_firefly_nocfg: "Firefly III is not configured (FIREFLY_URL/FIREFLY_TOKEN)",
+  err_firefly_noacc: "No expense account configured (FIREFLY_ACCOUNT_ID)",
   sp_acc_lbl: "Account for expenses (SPARKY_ACCOUNT_ID)",
   sp_defcat_lbl: "Default sub-category (SparkyBudget)",
   sparky: "SparkyBudget",
@@ -4619,7 +4680,9 @@ function locErr(s){
   const exact = {
     "No expense sub-category found in ezBookkeeping. Bookings require a sub-category (e.g. 'Ausgaben > Verschiedenes' below a primary category) - create one in ezBookkeeping first.": t("err_no_subcat"),
     "SparkyBudget is not configured (SPARKY_URL)": t("err_sparky_nocfg"),
-    "No booking account configured (SPARKY_ACCOUNT_ID)": t("err_sparky_noacc")
+    "No booking account configured (SPARKY_ACCOUNT_ID)": t("err_sparky_noacc"),
+    "Firefly III is not configured (FIREFLY_URL/FIREFLY_TOKEN)": t("err_firefly_nocfg"),
+    "No expense account configured (FIREFLY_ACCOUNT_ID)": t("err_firefly_noacc")
   };
   if (exact[s]) return exact[s];
   let r = s;
@@ -6722,10 +6785,12 @@ async function ctest(){
   let msg = "";
   if (r.paperless_read !== null && r.paperless_read !== undefined)
     msg += t("ct_pp") + ": " + (r.paperless_read ? t("ct_ok") : t("ct_fail")) + " | ";
-  const bid = r.booked_id || r.sparky_booked_id;
+  const bid = r.booked_id || r.sparky_booked_id || r.firefly_booked_id;
   msg += t("ct_book") + ": " + (bid ? tf("ct_created", {i: bid}) : t("ct_fail"));
   if (r.booked_id && r.sparky_booked_id)
     msg += " | SparkyBudget: " + tf("ct_created", {i: r.sparky_booked_id});
+  if ((r.booked_id || r.sparky_booked_id) && r.firefly_booked_id)
+    msg += " | Firefly III: " + tf("ct_created", {i: r.firefly_booked_id});
   if (r.deleted !== undefined) msg += " | " + (r.deleted ? t("ct_del") : t("ct_nodel"));
   if (r.no_delete) msg += " | " + t("ct_sparky_nodel");
   msg += extra;
