@@ -401,6 +401,18 @@ und dieses Projekt folgt
   Verbindung still - der Browser sah nur "NetworkError", die Ursache
   war unsichtbar. Jeder POST-Endpoint liefert jetzt stattdessen einen
   JSON-Fehler mit Traceback (und loggt ihn).
+- **Absender-Tabelle: Ziel-Mehrfachauswahl**: Die Spalte "Ziel" je
+  Absender war ein Einzeldropdown mit allen Diensten samt der alten
+  Kombos "beide" und "alle drei" - inklusive inaktiver, nicht
+  konfigurierter Ziele. Sie ist jetzt eine Checkbox-Mehrfachauswahl
+  ueber die AKTIVEN Buchungsziele; mehrere angekreuzte Ziele werden
+  als kombinierter Ziel-Wert gespeichert (ebk+sparky = "both",
+  sparky+firefly = "sparky_firefly", ...). Kategorie- und Konto-
+  Felder erscheinen je Absender passend zur Auswahl - nicht
+  ausgewaehlte Ziele zeigen einen Platzhalter. Eine Auswahl
+  identisch zum globalen Standard wird als "wie Standard" gesichert;
+  gespeicherte Regeln mit inzwischen inaktiven Zielen fallen beim
+  erneuten Speichern der Tabelle auf den Standard zurueck.
 
 ## [0.1.0] - 2026-12-20
 

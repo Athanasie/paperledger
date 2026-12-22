@@ -379,6 +379,17 @@ and this project adheres to
   browser saw only "NetworkError" and the cause was invisible. Every
   POST endpoint now returns a JSON error with the traceback instead
   (and logs it), making such failures diagnosable from the UI.
+- **Sender table: multi-select target**: the per-sender "Target" column
+  was a single dropdown listing every service plus the legacy combos
+  "both" and "all three" - including inactive, unconfigured targets.
+  It is now a checkbox multi-select over the ACTIVE booking targets
+  only; a selection of several targets is stored as the combined
+  target value (ebk+sparky = "both", sparky+firefly =
+  "sparky_firefly", ...). Category and account fields appear per
+  sender depending on the selection - unselected targets show a
+  placeholder. A selection equal to the global default is saved as
+  "like default"; saved rules with now-inactive targets fall back to
+  the default when the table is re-saved.
 
 ## [0.1.0] - 2026-12-20
 
