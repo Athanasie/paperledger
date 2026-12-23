@@ -11,6 +11,32 @@ und dieses Projekt folgt
 ## [Unreleased]
 
 ### Behoben
+- **Security-Fixes aus dem Sunfire-Depth-Scan - UNGETESTET freigegeben;
+  vor dem naechsten Main-Release ist ein manueller Durchgang durch
+  Login-/Reset-/Konten-Seiten und die Absender-Zuordnung noetig**:
+  - **Drei XSS-Loecher geschlossen.** Der esc()-Helfer der Seite
+    escaped jetzt auch Anfuehrungszeichen (gespeicherte Payloads in
+    HTML-Attributen brechen nicht mehr aus); die Konto-Buttons rufen
+    ihre Handler per Index auf statt der E-Mail im onclick-Attribut
+    (Entity-Escaping schuetzt JS-in-Attribut nicht); das
+    Passwort-Reset-Token wird unicode-escaped eingebettet - ein
+    praeparierter Reset-Link kann nicht mehr aus dem Script-Block der
+    Seite ausbrechen.
+  - **Fehlendes Rechte-Gate:** /api/check/firefly verlangt jetzt die
+    Dienste-Berechtigung wie seine Paperless-/ezBookkeeping-/Sparky-
+    Geschwister - vorher konnte jede angemeldete Sitzung darueber
+    beliebige URLs ansteuern.
+  - **Sessions nach Passwort-Reset:** der Reset leert jetzt auch die
+    persistierte Session-Datei - ein Dienst-Neustart belebt die alten
+    Tokens nicht wieder auf (CWE-613).
+  - **Update-Hinweis wegklicken** verlangt jetzt die
+    Updates-Berechtigung.
+  - **Multipart-Upload gehaertet:** Steuerzeichen und Quotes fallen
+    aus Anhang-Dateinamen, bevor sie in den Part-Header des Uploads
+    gehen (CRLF-Injection, CWE-113).
+  - **Begrenztes HTML-Parsing:** Mail-HTML wird vor dem
+    Script-/Style-Strip-Regex auf 1 MB gekappt (ReDoS-artiger
+    quadratischer Worst Case bei crafteten Riesenmails, CWE-1333).
 - **Security-Haertung (aus dem Security-Review)**:
   Konfigurationswerte mit Zeilenumbruechen werden auf allen
   Schreibwegen abgewiesen (vollstaendiges .env-Speichern, chirurgische

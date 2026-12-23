@@ -91,7 +91,7 @@ done
 # ---------------------------------------------------------------------------
 # Banner + BETA notice - this project is in beta
 # ---------------------------------------------------------------------------
-VERSION="0.1.1a"
+VERSION="0.1.1b"
 echo
 echo -e "${GN}"
 cat <<'BANNER'
@@ -2148,9 +2148,13 @@ class Paperless:
         die konfigurierten Workflows uebernehmen danach das Weitere -
         der Webhook feuert und die Bruecke bucht wie gewohnt."""
         boundary = "paperledger-%s" % hashlib.sha1(data).hexdigest()[:20]
+        # Dateinamen fuer den Part-Header haerten: Quotes brechen das
+        # Content-Disposition-Feld auf, CR/LF injizieren weitere Header
+        # (CWE-113) - Steuerzeichen und Quotes fallen ersatzlos weg.
+        safe_name = re.sub(r'[\"\r\n\x00-\x1f\x7f]', "", str(filename or "beleg.pdf")) or "beleg.pdf"
         head = ("--%s\r\nContent-Disposition: form-data; name=\"document\"; "
                 "filename=\"%s\"\r\nContent-Type: application/pdf\r\n\r\n"
-                % (boundary, filename.replace('"', ""))).encode("utf-8")
+                % (boundary, safe_name)).encode("utf-8")
         tail = ("\r\n--%s--\r\n" % boundary).encode("utf-8")
         req = urlreq.Request(
             self.base + "/api/documents/post_document/",
@@ -3054,8 +3058,14 @@ def _html_to_text(h: str) -> str:
     """HTML grob zu Text: Skripte/Styles raus, Block-Enden zu Zeilen,
     Zellen-/Inline-Tags zu Leerzeichen, Entities dekodiert
     (&nbsp; brechen die Betragssuche sonst). Kein volles HTML-Framework -
-    bewusst stdlib-only und fehlertolerant."""
-    h = _HTML_SCRIPT_STYLE_RE.sub(" ", h or "")
+    bewusst stdlib-only und fehlertolerant.
+    Eingabe begrenzt: der Script-/Style-Stripper arbeitet mit
+    nicht-greedyem Suchmuster ueber den Text - eine craftete Riesenmail
+    mit vielen oeffnenden <script-Tags ohne Ende trieb das ins
+    Quadratische (ReDoS-artig, CWE-1333). 1 MB HTML reichen fuer jede
+    Rechnung; dahinter steht kein Betrag mehr, der buchungsrelevant waere."""
+    h = (h or "")[:1000000]
+    h = _HTML_SCRIPT_STYLE_RE.sub(" ", h)
     h = _HTML_BLOCK_END_RE.sub("\n", h)
     h = _HTML_CELL_END_RE.sub(" ", h)
     h = re.sub(r"<[^>]+>", " ", h)
@@ -9284,7 +9294,7 @@ applyTheme();
 window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", applyTheme);
 function warnDays(){ const v = parseInt(localStorage.getItem("pl_warn_days") || "14", 10); return isNaN(v) ? 14 : v; }
 
-function esc(s){const d=document.createElement("div");d.textContent=s==null?"":s;return d.innerHTML;}
+function esc(s){const d=document.createElement("div");d.textContent=s==null?"":s;return d.innerHTML.replace(/"/g,"&quot;").replace(/'/g,"&#39;");}
 
 async function api(path, body) {
   const res = await fetch(path, {
@@ -9746,6 +9756,7 @@ function readPerms(prefix){
 }
 function acctPre(email){ return "pa_" + String(email).replace(/[^a-z0-9]/gi, "") + "_"; }
 let delArm = null;
+let ACCT_CACHE = [];
 async function loadAccountList(){
   const admin = document.getElementById("acctAdmin");
   const out = document.getElementById("acctList");
@@ -9753,17 +9764,21 @@ async function loadAccountList(){
   admin.classList.remove("hidden");
   const r = await api("/api/accounts");
   if (r.error){ out.className = "status err"; out.textContent = r.error; return; }
+  ACCT_CACHE = r.accounts || [];
   let html = "";
-  (r.accounts || []).forEach(a => {
+  // Buttons rufen per INDEX auf, nie mit der E-Mail im onclick-
+  // Attribut: Entity-Escaping schuetzt JS-in-Attribut nicht (der
+  // HTML-Parser dekodiert Entities VOR dem JS) - der Index ist Zahl.
+  ACCT_CACHE.forEach((a, i) => {
     const pre = acctPre(a.email);
     html += '<div class="hint" style="margin-top:8px"><b>' + esc(a.email) + "</b> " +
       (a.totp ? '<span class="tag">' + t("acct_2fa") + "</span> " : "") +
       (a.self ? '<span class="tag">' + t("acct_you") + "</span>" : "") +
       '<div class="permrow" style="margin-top:6px">' + permBoxesHtml(pre, a.perms) + "</div>";
     if (!a.self){
-      html += '<div style="margin-top:6px"><button class="sec" style="margin:0" onclick="acctSavePerms(\'' +
-        esc(a.email) + '\')">' + t("acct_save") + "</button> " +
-        '<button class="sec" style="margin:0" onclick="acctDel(\'' + esc(a.email) + '\')">' +
+      html += '<div style="margin-top:6px"><button class="sec" style="margin:0" onclick="acctSavePerms(' +
+        i + ')">' + t("acct_save") + "</button> " +
+        '<button class="sec" style="margin:0" onclick="acctDel(' + i + ')">' +
         t("acct_del") + "</button></div>";
     }
     html += "</div>";
@@ -9777,14 +9792,20 @@ async function loadAccountList(){
     });
   });
 }
-window.acctSavePerms = async email => {
+window.acctSavePerms = async idx => {
+  const a = ACCT_CACHE[+idx];
+  if (!a) return;
+  const email = a.email;
   const st = document.getElementById("acctStatus");
   const r = await api("/api/accountmod", {email: email, perms: readPerms(acctPre(email))});
   if (r.error){ st.className = "status err"; st.textContent = r.error; return; }
   st.className = "status ok"; st.textContent = t("acct_saved");
   loadAccountList();
 };
-window.acctDel = async email => {
+window.acctDel = async idx => {
+  const a = ACCT_CACHE[+idx];
+  if (!a) return;
+  const email = a.email;
   const st = document.getElementById("acctStatus");
   if (delArm !== email){
     delArm = email;
@@ -12335,10 +12356,16 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         elif self.path.startswith("/reset"):
             # public: password reset page. The token is embedded as a
-            # JSON string - json.dumps() defuses any injected characters.
+            # JSON string - json.dumps() defuses quotes and backslashes,
+            # but NOT '<' and '/': a token containing '</script>' would
+            # break out of the script block (reflected XSS). The unicode
+            # escapes close that gap without changing the value.
             token = urllib.parse.parse_qs(
                 urllib.parse.urlsplit(self.path).query).get("token", [""])[0]
-            body = RESET_PAGE.replace("__TOKEN__", json.dumps(token)).encode("utf-8")
+            tok_js = json.dumps(token) \
+                .replace("<", "\\u003c").replace(">", "\\u003e") \
+                .replace("&", "\\u0026")
+            body = RESET_PAGE.replace("__TOKEN__", tok_js).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -12697,6 +12724,11 @@ class Handler(BaseHTTPRequestHandler):
             write_auth(rec[0], password)
             with SESSIONS_LOCK:
                 SESSIONS.clear()
+                # Auch die PERSISTIERTEN Sessions loeschen: sonst laedt
+                # ein Dienst-Neustart die alten Tokens aus der
+                # sessions.json zurueck, und eine zurueckgesetzte
+                # Anmeldung lebt weiter (CWE-613).
+                sessions_save_locked()
             LOG("Password reset completed - all sessions invalidated")
             self._json(200, {"ok": True})
             return
@@ -12733,6 +12765,13 @@ class Handler(BaseHTTPRequestHandler):
                                             payload.get("user", ""),
                                             payload.get("password", "")))
         elif self.path == "/api/check/firefly":
+            # Gleiches Rechte-Gate wie die Paperless-/EBK-/Sparky-Checks:
+            # ein Test-Endpoint mit URL-/Token-Parametern gehoert hinter
+            # die Dienste-Berechtigung, sonst kann JEDE angemeldete
+            # Sitzung beliebige URLs ansteuern lassen.
+            if not self._perm("services"):
+                self._json(403, {"error": "no permission for the service configuration"})
+                return
             self._json(200, do_check_firefly(payload.get("url", ""),
                                              payload.get("token", "")))
         elif self.path == "/api/save":
@@ -13104,7 +13143,12 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/updatenotice":
             # Update-PopUp weggeklickt -> Marker-Datei loeschen und die
             # Fallback-Erkennung quittieren (sonst erscheint das PopUp
-            # beim naechsten Laden wieder)
+            # beim naechsten Laden wieder). Wie alle Update-Aktionen
+            # hinter der updates-Berechtigung - sonst klickt jedes
+            # Konto das PopUp fuer alle anderen weg.
+            if not self._perm("updates"):
+                self._json(403, {"error": "no permission for updates"})
+                return
             try:
                 os.remove(os.path.join(APP_DIR, "update-notice"))
                 LOG("Update notice dismissed")
@@ -13168,7 +13212,7 @@ if __name__ == "__main__":
 SETUP_PY_EOF
 
 
-printf '%s\n' '0.1.1a' > "$TMP/stage/VERSION"
+printf '%s\n' '0.1.1b' > "$TMP/stage/VERSION"
 
 
 # Settings file for the setup page (hand-editable; [mail] is managed by

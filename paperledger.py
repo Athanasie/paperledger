@@ -1137,9 +1137,13 @@ class Paperless:
         die konfigurierten Workflows uebernehmen danach das Weitere -
         der Webhook feuert und die Bruecke bucht wie gewohnt."""
         boundary = "paperledger-%s" % hashlib.sha1(data).hexdigest()[:20]
+        # Dateinamen fuer den Part-Header haerten: Quotes brechen das
+        # Content-Disposition-Feld auf, CR/LF injizieren weitere Header
+        # (CWE-113) - Steuerzeichen und Quotes fallen ersatzlos weg.
+        safe_name = re.sub(r'[\"\r\n\x00-\x1f\x7f]', "", str(filename or "beleg.pdf")) or "beleg.pdf"
         head = ("--%s\r\nContent-Disposition: form-data; name=\"document\"; "
                 "filename=\"%s\"\r\nContent-Type: application/pdf\r\n\r\n"
-                % (boundary, filename.replace('"', ""))).encode("utf-8")
+                % (boundary, safe_name)).encode("utf-8")
         tail = ("\r\n--%s--\r\n" % boundary).encode("utf-8")
         req = urlreq.Request(
             self.base + "/api/documents/post_document/",
@@ -2043,8 +2047,14 @@ def _html_to_text(h: str) -> str:
     """HTML grob zu Text: Skripte/Styles raus, Block-Enden zu Zeilen,
     Zellen-/Inline-Tags zu Leerzeichen, Entities dekodiert
     (&nbsp; brechen die Betragssuche sonst). Kein volles HTML-Framework -
-    bewusst stdlib-only und fehlertolerant."""
-    h = _HTML_SCRIPT_STYLE_RE.sub(" ", h or "")
+    bewusst stdlib-only und fehlertolerant.
+    Eingabe begrenzt: der Script-/Style-Stripper arbeitet mit
+    nicht-greedyem Suchmuster ueber den Text - eine craftete Riesenmail
+    mit vielen oeffnenden <script-Tags ohne Ende trieb das ins
+    Quadratische (ReDoS-artig, CWE-1333). 1 MB HTML reichen fuer jede
+    Rechnung; dahinter steht kein Betrag mehr, der buchungsrelevant waere."""
+    h = (h or "")[:1000000]
+    h = _HTML_SCRIPT_STYLE_RE.sub(" ", h)
     h = _HTML_BLOCK_END_RE.sub("\n", h)
     h = _HTML_CELL_END_RE.sub(" ", h)
     h = re.sub(r"<[^>]+>", " ", h)

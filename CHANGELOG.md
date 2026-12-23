@@ -9,6 +9,30 @@ and this project adheres to
 ## [Unreleased]
 
 ### Fixed
+- **Security fixes from the Sunfire depth scan - RELEASED UNTESTED, needs a
+  manual pass over the login/reset/accounts pages and the sender
+  assignment before the next main release**:
+  - **Three XSS holes closed.** The page's esc() helper now also
+    escapes quotes (stored payloads in HTML attributes no longer break
+    out); the account buttons call their handlers by index instead of
+    embedding the e-mail in an onclick attribute (entity escaping does
+    not protect JS-in-attribute); the password-reset token is embedded
+    unicode-escaped, so a crafted reset link can no longer break out of
+    the page's script block.
+  - **Missing permission gate:** /api/check/firefly now requires the
+    "services" permission like its Paperless/ezBookkeeping/Sparky
+    siblings - any logged-in account could previously probe arbitrary
+    URLs through it.
+  - **Sessions after a password reset:** the reset now also clears the
+    persisted sessions file, so a service restart no longer revives
+    the old tokens (CWE-613).
+  - **Update notice dismissal** now requires the "updates" permission.
+  - **Multipart upload hardening:** control characters and quotes are
+    stripped from attachment filenames before they enter the upload
+    part header (CRLF injection, CWE-113).
+  - **Bounded HTML parsing:** mail HTML is capped at 1 MB before the
+    script/style stripping regex runs (ReDoS-shaped quadratic
+    worst case on crafted giant mails, CWE-1333).
 - **Security hardening (from the security review)**: configuration
   values containing line breaks are now rejected on every write path
   (.env full save, surgical single-key writes and the setup.ini mail
