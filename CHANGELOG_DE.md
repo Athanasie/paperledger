@@ -46,6 +46,50 @@ und dieses Projekt folgt
   Umgebung laedt. Der 2FA-Verify-Endpunkt (aktivieren/deaktivieren)
   hat jetzt dieselbe Fehler-Bremse wie der Login: 5 falsche Codes
   sperren den Endpunkt fuer diesen Account fuer 15 Minuten.
+- **Mail-Import: Die Analyse auf der Einrichtungsseite („Letzte Mails
+  analysieren") hat die gespeicherten Regeln ignoriert.** Der
+  Setup-Prozess laedt die .env nie in seine Umgebung
+  (`load_env_file` laeuft nur im `main()` der Bruecke) - die Analyse
+  filterte daher mit den Standard-Betreff-Keywords statt mit den
+  gespeicherten: manuell eingetragene Betreff-Keywords und die
+  Absender-Blacklist wurden nicht angewendet. `MailImportConfig`
+  nimmt jetzt einen Konfigurations-Leser entgegen, `mail_run_once`
+  eine fertige Regel-Konfiguration; die Einrichtungsseite uebergibt
+  einen Leser, der die .env direkt befragt. Nebenbei behoben: die
+  Kategorie-Heuristik brach den Analyse-Lauf mit `AttributeError` ab,
+  sobald ein Intent erkannt wurde (backends=None).
+- **Mail-Import: PayPal-Mails werden jetzt anhand des echten
+  Empfaengers kategorisiert statt pauschal ueber den Absender.** Bei
+  Zahlungsdienstleistern (paypal.de/paypal.com) greifen die
+  Absender-Hints (REWE, LIDL, ...) zusaetzlich auf den Mailtext - der
+  erkannte Haendler wird als Payee (Sparky/Firefly) uebernommen und
+  im Buchungskommentar vermerkt („Empfaenger: ..."). Unbekannte
+  Empfaenger werden weiter nicht geraten; explizite CATEGORY_MAP-
+  Regeln haben weiterhin Vorrang.
+- **Mail-Import: „bestellt" ist jetzt ein Standard-Betreff-Keyword.**
+  Amazon-Bestellbestaetigungen („Bestellt: ...") passten auf keines
+  der Standard-Keywords („bestellung" ist kein Substring von
+  „bestellt") und wurden ignoriert. „versendet" (Versandmails) ist
+  bewusst NICHT aufgenommen - beides zu buchen birgt
+  Dubletten-Risiko. Hinweis: Eigene Keyword-Listen ersetzen die
+  Standards, bestehende eigene Listen muessen „bestellt" von Hand
+  ergaenzen.
+- **Mail-Import: Zahlungsdienstleister bekommen auf der
+  Einrichtungsseite keine geratene Kategorie mehr, die
+  Händler-Erkennung gilt jetzt auch für Klarna und Wero.** Die
+  Absender-Tabelle wählte bisher eine Namens-Ähnlichkeits-Suggestion
+  vor (aus „service@paypal.de“ wurde „Servicegebühr“), die beim
+  Speichern eine explizite CATEGORY_MAP-Regel wurde und alles
+  übersteuerte. Provider-Absender (Domain enthält paypal/klarna/wero,
+  inkl. Subdomains) bekommen jetzt keine Suggestion; stattdessen
+  bieten die Kategorie-Dropdowns „Händler automatisch erkennen“ (bei
+  Providern vorausgewählt), gespeichert als Sentinel-Kategorie
+  `@auto-merchant`. Die Bridge behandelt den Sentinel als „keine
+  feste Kategorie - die Heuristik entscheidet“: bei Provider-Mails
+  wird der Händler aus dem Mailtext gelesen (Kategorie + Payee).
+  Explizit gewählte Kategorien behalten Vorrang. Bestehende falsche
+  Regeln (z. B. paypal -> Servicegebühr) müssen einmal von Hand auf
+  die neue Option umgestellt werden.
 
 ## [0.1.1] - 2026-12-23
 

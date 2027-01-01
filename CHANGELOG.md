@@ -41,6 +41,45 @@ and this project adheres to
   environment. The 2FA verify endpoint (enable/disable) now has the
   same brute-force brake as the login: 5 wrong codes lock the
   endpoint for that account for 15 minutes.
+- **Mail-Import: the analysis on the setup page ("Letzte Mails
+  analysieren") ignored the saved rules.** The setup process never
+  loads the .env into its environment (`load_env_file` runs only in
+  the bridge's `main()`), so the analysis filtered with the default
+  subject keywords instead of the saved ones - manually entered
+  subject keywords and the sender blacklist were not applied.
+  `MailImportConfig` now accepts a config reader and `mail_run_once`
+  a ready-made rule config; the setup page passes a reader that
+  queries the .env directly. Fixed along the way: the category
+  heuristic crashed the analysis run with an `AttributeError` whenever
+  an intent was detected (backends=None).
+- **Mail-Import: PayPal mails are now categorized by the actual
+  recipient instead of the sender address.** For payment providers
+  (paypal.de/paypal.com) the sender hints (REWE, LIDL, ...) are
+  additionally matched against the mail text - the recognized
+  merchant is used as payee (Sparky/Firefly) and noted in the booking
+  comment ("Empfänger: ..."). Unknown recipients are still not
+  guessed; explicit CATEGORY_MAP rules keep their precedence.
+- **Mail-Import: "bestellt" is now a default subject keyword.**
+  Amazon order confirmations ("Bestellt: ...") matched none of the
+  default keywords ("bestellung" is not a substring of "bestellt")
+  and were ignored. "versendet" (shipping notices) is deliberately
+  NOT added - booking both would risk duplicates. Note: custom
+  keyword lists replace the defaults, so existing custom lists need
+  "bestellt" added by hand.
+- **Mail-Import: payment providers no longer get a guessed category in
+  the setup page, and merchant detection now covers Klarna and Wero.**
+  The per-sender table used to pre-select a name-similarity suggestion
+  ("service@paypal.de" -> "Servicegebühr"), which became an explicit
+  CATEGORY_MAP rule on save and overrode everything. Provider senders
+  (domain contains paypal/klarna/wero, incl. subdomains) now get no
+  suggestion; instead the category dropdowns offer "Detect merchant
+  automatically" (pre-selected for providers), stored as the sentinel
+  category `@auto-merchant`. The bridge treats that sentinel as "no
+  fixed category - the heuristic decides": for provider mails the
+  merchant is read from the mail text (category + payee). Explicitly
+  chosen categories keep their precedence. Existing wrong rules
+  (e.g. paypal -> Servicegebühr) must be switched to the new option
+  once by hand.
 
 ## [0.1.1] - 2026-12-23
 

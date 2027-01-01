@@ -264,7 +264,7 @@ class Config:
 
     def match_category(self, haystack: str) -> str:
         """Liefert den Kategorienamen fuer einen Absender-/Titeltext oder ''."""
-        return self.match_rule(haystack).get("category", "")
+        return _rule_category(self.match_rule(haystack), "category")
 
     def match_account_id(self, haystack: str) -> str:
         """Konto je Absender aus der Regel oder '' (-> EBK_ACCOUNT_ID)."""
@@ -292,24 +292,31 @@ def booking_targets(cfg, rule: dict) -> list:
     return ["ebk"]
 
 
+def _rule_category(rule: dict, key: str) -> str:
+    """Kategorie aus einer Regel; der Auto-Merchant-Sentinel zaehlt als
+    'keine feste Kategorie' - die Heuristik darf dann entscheiden."""
+    value = str((rule or {}).get(key) or "")
+    return "" if value == AUTO_MERCHANT_CATEGORY else value
+
+
 def booking_fields(cfg, rule: dict, target: str):
     """(Kategorie, Konto) fuer ein Buchungsziel: Absender-Regel vor den
     Standardwerten des jeweiligen Ziels."""
     if target == "sparky":
-        category = (rule.get("sparky_category")
+        category = (_rule_category(rule, "sparky_category")
                     or getattr(cfg, "sparky_default_category", "")
                     or cfg.default_category) or ""
         account = (rule.get("sparky_account_id")
                    or cfg.sparky_account_id) or ""
         return category, account
     if target == "firefly":
-        category = (rule.get("firefly_category")
+        category = (_rule_category(rule, "firefly_category")
                     or getattr(cfg, "firefly_default_category", "")
                     or cfg.default_category) or ""
         account = (rule.get("firefly_account_id")
                    or getattr(cfg, "firefly_account_id", "")) or ""
         return category, account
-    category = (rule.get("category") or cfg.default_category) or ""
+    category = _rule_category(rule, "category") or cfg.default_category or ""
     account = (rule.get("account_id") or cfg.ebk_account_id) or ""
     return category, account
 
@@ -389,15 +396,66 @@ def _intent_from_haystacks(haystacks, table):
     return ""
 
 
+# Zahlungsdienstleister: Bei diesen Absendern steht der eigentliche
+# Geldempfaenger (Haendler) im Mailtext statt im Absender. Erkannt wird
+# ueber Schluesselwoerter in der Absender-Domain - das deckt alle TLDs
+# und Subdomains ab (paypal.de, mail.klarna.com, ...). Die
+# Absender-Hints greifen dort zusaetzlich auf den Mailtext, und der
+# erkannte Haendler wird als Payee uebernommen. Die Einrichtungsseite
+# nutzt dieselben Konstanten (einzige Quelle: diese Datei).
+PAYMENT_PROVIDER_KEYWORDS = ("paypal", "klarna", "wero")
+
+# Sentinel-Kategorie in CATEGORY_MAP-Regeln: "keine feste Kategorie -
+# die Heuristik entscheidet" (bei Zahlungsdienstleistern: Haendler aus
+# dem Mailtext). Die Einrichtungsseite speichert ihn ueber die Option
+# "Haendler automatisch erkennen".
+AUTO_MERCHANT_CATEGORY = "@auto-merchant"
+
+
+def _sender_domain(sender: str) -> str:
+    addr = (sender or "").strip().lower()
+    return addr.rsplit("@", 1)[-1] if "@" in addr else addr
+
+
+def is_payment_provider(sender) -> bool:
+    """True, wenn der Absender ein Zahlungsdienstleister ist (Domain
+    enthaelt eines der Provider-Schluesselwoerter)."""
+    domain = _sender_domain(sender)
+    return any(k in domain for k in PAYMENT_PROVIDER_KEYWORDS)
+
+
 def infer_intent(sender, title, text):
-    """(Intent, Quelle) - Absender-Muster gehen vor Inhalts-Keywords."""
+    """(Intent, Quelle) - Absender-Muster gehen vor Inhalts-Keywords.
+    Bei Zahlungsdienstleistern (PayPal & Co.) steht der Haendler im
+    Mailtext: die Absender-Muster greifen dort zusaetzlich auf den Text,
+    bevor die allgemeinen Inhalts-Keywords geprueft werden."""
     intent = _intent_from_haystacks([sender], SENDER_HINTS)
     if intent:
         return intent, "sender"
+    if is_payment_provider(sender):
+        intent = _intent_from_haystacks([text], SENDER_HINTS)
+        if intent:
+            return intent, "content-merchant"
     intent = _intent_from_haystacks([title, text], CONTENT_HINTS)
     if intent:
         return intent, "content"
     return "", ""
+
+
+def extract_payee_name(sender, text):
+    """Bei Zahlungsdienstleistern (z.B. PayPal) steht der eigentliche
+    Geldempfaenger im Mailtext. Liefert den bekannten Haendler-Namen so,
+    wie er im Text steht (z.B. 'REWE'), oder '' - unbekannte Empfaenger
+    werden bewusst nicht geraten, dafuer bleibt der Absender als Payee."""
+    if not is_payment_provider(sender):
+        return ""
+    text = text or ""
+    low = text.lower()
+    for pattern, _intent in SENDER_HINTS:
+        m = re.search(r"(?<![a-z0-9&])%s(?![a-z0-9&])" % re.escape(pattern), low)
+        if m:
+            return text[m.start():m.end()]
+    return ""
 
 
 def resolve_intent_category(intent, names):
@@ -417,9 +475,9 @@ def enrich_rule_with_hints(cfg, backends, rule, todo, sender, title, text):
     if not getattr(cfg, "category_hints", True):
         return rule
     explicit = {
-        "ebk": (rule or {}).get("category", ""),
-        "sparky": (rule or {}).get("sparky_category", ""),
-        "firefly": (rule or {}).get("firefly_category", ""),
+        "ebk": _rule_category(rule, "category"),
+        "sparky": _rule_category(rule, "sparky_category"),
+        "firefly": _rule_category(rule, "firefly_category"),
     }
     missing = [t for t in (todo or []) if not explicit.get(t)]
     if not missing:
@@ -427,6 +485,9 @@ def enrich_rule_with_hints(cfg, backends, rule, todo, sender, title, text):
     intent, source = infer_intent(sender, title, text)
     if not intent:
         return rule
+    # Der Analyse-Test der Einrichtungsseite arbeitet ohne Backends
+    # (backends=None) - die Heuristik darf dort nicht abbrechen.
+    backends = backends or {}
     pools = {}
     if "ebk" in missing and backends.get("ebk"):
         pools["ebk"] = backends["ebk"].categories().keys()
@@ -1964,15 +2025,22 @@ def _ini_mail_section() -> dict:
 
 
 DEFAULT_SUBJECTS = ("rechnung", "invoice", "zahlung", "bestellung",
-                    "auftrag", "beleg", "abrechnung", "statement")
+                    "auftrag", "beleg", "abrechnung", "statement",
+                    "bestellt")
 
 
 class MailImportConfig:
     """Regeln und Zugangsdaten des Mail-Imports. Regeln stehen in der
     .env (MAILIMPORT_*), Zugangsdaten in der setup.ini ([mail])."""
 
-    def __init__(self) -> None:
-        env = os.environ.get
+    def __init__(self, env=None) -> None:
+        # env: Zugriff auf die Konfigurationswerte (Standard: os.environ).
+        # Die Einrichtungsseite uebergibt hier einen Leser, der die .env
+        # direkt befragt - ihr Prozess laedt die .env nie in os.environ
+        # (load_env_file laeuft nur im main() der Bruecke). Ohne das
+        # wuerde die Analyse der Einrichtungsseite mit den Default-Regeln
+        # statt mit den gespeicherten Regeln arbeiten.
+        env = env or os.environ.get
         self.enabled = env("MAILIMPORT_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
         try:
             self.interval = max(60, int(env("MAILIMPORT_INTERVAL", "300")))
@@ -2498,6 +2566,9 @@ def process_mail(cfg: Config, state: State, backends, msg,
             # Modus 'auto' ohne PDF-Text: weiter mit dem Mailtext unten.
     if not text:
         text = mail_body_text(msg)
+    # Bei Zahlungsdienstleistern (PayPal & Co.) steht der eigentliche
+    # Geldempfaenger im Mailtext - als Payee und im Kommentar uebernehmen.
+    payee_name = extract_payee_name(from_addr, text)
     rule = enrich_rule_with_hints(cfg, backends, rule, todo,
                                   from_addr, subject, text)
     amount_cents = extract_amount_cents(text, strict=cfg.strict_amount)
@@ -2539,6 +2610,8 @@ def process_mail(cfg: Config, state: State, backends, msg,
     comment = "Mail: %s | %s" % (subject or "(ohne Betreff)", from_addr)
     if invoice_no:
         comment += " | Nr: %s" % invoice_no
+    if payee_name:
+        comment += " | Empfänger: %s" % payee_name
     if dup_hint:
         comment += " | identischer Betrag bereits am %s" % dup_hint
     if dry:
@@ -2609,7 +2682,7 @@ def process_mail(cfg: Config, state: State, backends, msg,
                                 "gebucht.", category_name)
                 txids["sparky"] = backends["sparky"].add_expense(
                     amount_cents=amount_cents, when=when,
-                    payee=from_addr or subject or "unbekannter Absender",
+                    payee=payee_name or from_addr or subject or "unbekannter Absender",
                     description=subject or "(ohne Betreff)", memo=comment,
                     subcategory=category_name or "",
                     account_id=account_id,
@@ -2625,7 +2698,7 @@ def process_mail(cfg: Config, state: State, backends, msg,
                     category_name=category_name,
                     account_id=account_id,
                     description=subject or "(ohne Betreff)",
-                    payee=from_addr or subject or "unbekannter Absender",
+                    payee=payee_name or from_addr or subject or "unbekannter Absender",
                     comment=comment,
                     tags=[cfg.tag_name, "mail"])
             booked_now.append(tgt)
@@ -2659,13 +2732,15 @@ def mail_connect(mc: MailImportConfig):
 
 def mail_run_once(cfg: Config, state: State, backends, mark_seen: bool = True,
                   dry: bool = False, readonly: bool = False, limit: int = 0,
-                  force: bool = False) -> dict:
+                  force: bool = False, mc: MailImportConfig = None) -> dict:
     """Ein Abruf: Mails im Postfach pruefen, passende buchen.
     Test-Modus: readonly, nichts buchen (dry), nichts markieren.
     `force`: auch bereits verarbeitete Mails (Seen-Flag und Message-ID-
     Sperre ignorieren) erneut verarbeiten - Test-Button der Einrichtungs-
-    seite, erzeugt bewusst Doppelte Buchungen."""
-    mc = MailImportConfig()
+    seite, erzeugt bewusst Doppelte Buchungen.
+    `mc`: fertige Mail-Regeln uebergeben (Einrichtungsseite: Regeln aus
+    der .env); ohne Angabe werden sie aus os.environ gebaut."""
+    mc = mc or MailImportConfig()
     if not mc.ready:
         return {"error": "mail account not configured (IMAP host/user/password)"}
     im = mail_connect(mc)
@@ -2936,6 +3011,82 @@ def selftest() -> int:
     os.environ["MAILIMPORT_MODE"] = "unsinn"
     check("Mail-Modus: ungueltig -> auto", MailImportConfig().mode, "auto")
     os.environ.pop("MAILIMPORT_MODE", None)
+
+    # Mail-Regeln ueber injizierten Leser: Die Einrichtungsseite liest so
+    # die .env, die ihr Prozess nie in os.environ laedt (load_env_file
+    # laeuft nur im main() der Bruecke). os.environ dient hier als Koeder,
+    # um zu zeigen, dass tatsaechlich der Leser befragt wird.
+    os.environ["MAILIMPORT_SUBJECTS"] = "newsletter"
+    os.environ["MAILIMPORT_BLOCKED"] = ""
+    _env_file = {"MAILIMPORT_SUBJECTS": "bestellbestätigung",
+                 "MAILIMPORT_BLOCKED": "spam.example"}
+    mc_env = MailImportConfig(env=lambda k, d="": _env_file.get(k) or d)
+    check("Mail-Regel: injizierter Leser schlaegt os.environ (Keyword)",
+          mc_env.matches("noreply@koro.com", "Bestellbestätigung #1"), True)
+    check("Mail-Regel: Koeder in os.environ entscheidet anders",
+          MailImportConfig().matches("noreply@koro.com", "Bestellbestätigung #1"), False)
+    check("Mail-Regel: injizierter Leser (Blacklist)",
+          mc_env.matches("x@spam.example", "Bestellbestätigung #1"), False)
+    os.environ.pop("MAILIMPORT_SUBJECTS", None)
+    os.environ.pop("MAILIMPORT_BLOCKED", None)
+
+    # Zahlungsdienstleister (PayPal & Co.): der Haendler steht im Mailtext
+    _pp_text = ("Sie haben eine Zahlung gesendet.\n"
+                "Empfänger: REWE Markt GmbH\n"
+                "Betrag: 24,90 EUR\n")
+    check("PayPal: Intent aus dem Mailtext (REWE -> food)",
+          infer_intent("service@paypal.de", "Zahlung gesendet", _pp_text),
+          ("food", "content-merchant"))
+    check("PayPal: Payee aus dem Mailtext (Originalschreibweise)",
+          extract_payee_name("service@paypal.de", _pp_text), "REWE")
+    check("PayPal: LIDL wird ebenfalls erkannt",
+          extract_payee_name("service@paypal.com", "Zahlung an LIDL gesendet"), "LIDL")
+    check("PayPal ohne bekannten Haendler: kein Payee",
+          extract_payee_name("service@paypal.de", "Zahlung an Unbekannt GmbH"), "")
+    check("PayPal ohne bekannten Haendler: kein Intent",
+          infer_intent("service@paypal.de", "Zahlung", "Zahlung an Unbekannt GmbH"),
+          ("", ""))
+    check("Kein Provider: Absender-Hints unveraendert",
+          infer_intent("news@rewe.de", "Angebot", "irgendwas"),
+          ("food", "sender"))
+    check("Kein Provider: kein Payee aus dem Text",
+          extract_payee_name("news@rewe.de", _pp_text), "")
+    check("Heuristik ohne Backends (Analyse-Test) bricht nicht ab",
+          enrich_rule_with_hints(object(), None, {}, ["ebk"],
+                                 "service@paypal.de", "Zahlung", _pp_text),
+          {})
+
+    # Auto-Merchant-Sentinel und Provider-Erkennung (Klarna, Wero, ...)
+    check("Provider: paypal.de erkannt",
+          is_payment_provider("service@paypal.de"), True)
+    check("Provider: Subdomain mail.klarna.com erkannt",
+          is_payment_provider("news@mail.klarna.com"), True)
+    check("Provider: wero-Domain erkannt",
+          is_payment_provider("no-reply@wero-wallet.eu"), True)
+    check("Provider: normaler Absender nicht erkannt",
+          is_payment_provider("rechnung@stadtwerke.de"), False)
+    _auto_rule = {"category": AUTO_MERCHANT_CATEGORY,
+                  "match": ["service@paypal.de"]}
+    _old_defcat = cfg.default_category
+    cfg.default_category = "Standard"
+    check("Sentinel: booking_fields faellt auf Standard zurueck",
+          booking_fields(cfg, _auto_rule, "ebk"), ("Standard", "1"))
+    cfg.default_category = _old_defcat
+
+    class _FakeEbk:
+        def categories(self):
+            return {"Lebensmittel": 1, "Servicegebühr": 2}
+    _enriched = enrich_rule_with_hints(
+        cfg, {"ebk": _FakeEbk()}, dict(_auto_rule), ["ebk"],
+        "service@paypal.de", "Zahlung", _pp_text)
+    check("Sentinel: Heuristik ueberschreibt ihn mit Haendler-Kategorie",
+          _enriched.get("category"), "lebensmittel")
+    _explicit = enrich_rule_with_hints(
+        cfg, {"ebk": _FakeEbk()},
+        {"category": "Servicegebühr", "match": ["service@paypal.de"]},
+        ["ebk"], "service@paypal.de", "Zahlung", _pp_text)
+    check("Explizite Regel bleibt trotz Heuristik unveraendert",
+          _explicit.get("category"), "Servicegebühr")
 
     # setup.ini mit '%' im Passwort: configparser darf nicht
     # interpolieren (ein InterpolationSyntaxError haette hier frueher
@@ -3295,6 +3446,31 @@ def selftest() -> int:
             check("Belege: JPEG-Signatur (SOI)", pics[0][1][:3], b"\xff\xd8\xff")
     else:
         print("SKIP  Belege: pdftoppm nicht vorhanden (Container-Test)")
+
+    # Amazon 'Bestellt:'-Keyword (Default): Bestellbestaetigungen mit
+    # dem Betreff 'Bestellt: "..."' sollen erkannt werden; 'Versendet:'
+    # bleibt bewusst draussen (Dubletten-Risiko zur Bestellbestaetigung).
+    _saved_subj = os.environ.get("MAILIMPORT_SUBJECTS")
+    _saved_block = os.environ.get("MAILIMPORT_BLOCKED")
+    os.environ.pop("MAILIMPORT_SUBJECTS", None)
+    os.environ.pop("MAILIMPORT_BLOCKED", None)
+    mc_def = MailImportConfig()
+    check("Amazon: 'Bestellt:' wird mit Default-Keywords erkannt",
+          mc_def.matches("versandbestaetigung@amazon.de",
+                         'Bestellt: "Hama Politurpaste"'), True)
+    check("Amazon: Case-insensitiv ('BESTELLT:')",
+          mc_def.matches("versandbestaetigung@amazon.de", 'BESTELLT: "X"'), True)
+    check("Amazon: 'Versendet:' bleibt abgelehnt",
+          mc_def.matches("versandbestaetigung@amazon.de",
+                         'Versendet: "Hama Politurpaste"'), False)
+    if _saved_subj is None:
+        os.environ.pop("MAILIMPORT_SUBJECTS", None)
+    else:
+        os.environ["MAILIMPORT_SUBJECTS"] = _saved_subj
+    if _saved_block is None:
+        os.environ.pop("MAILIMPORT_BLOCKED", None)
+    else:
+        os.environ["MAILIMPORT_BLOCKED"] = _saved_block
 
     if failures:
         print("\n%d Test(s) fehlgeschlagen." % len(failures))

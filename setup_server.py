@@ -1185,6 +1185,17 @@ def current_channel():
     return ch if ch in ("main", "nightly") else "main"
 
 
+def _page_provider_constants():
+    """(Auto-Merchant-Sentinel, Provider-Schluesselwoerter) fuer die
+    Seiten-JS - einzige Quelle ist paperledger.py; Fallback fuer den
+    Fall, dass das Modul im Setup-Kontext nicht importierbar ist."""
+    try:
+        import paperledger as pl
+        return pl.AUTO_MERCHANT_CATEGORY, list(pl.PAYMENT_PROVIDER_KEYWORDS)
+    except Exception:
+        return "@auto-merchant", ["paypal", "klarna", "wero"]
+
+
 def tag_name_read():
     """Basis-Tag fuer Buchungen: 'paperledger'. Der fruehere Standard
     'Paperless' (altes Ein-Tag-Schema) wird als Altlast migriert -
@@ -1613,7 +1624,8 @@ def paperledger_defaults():
         return pl.DEFAULT_SUBJECTS
     except ImportError:
         return ("rechnung", "invoice", "zahlung", "bestellung",
-                "auftrag", "beleg", "abrechnung", "statement")
+                "auftrag", "beleg", "abrechnung", "statement",
+                "bestellt")
 
 
 def mailimport_rules():
@@ -1749,9 +1761,14 @@ def do_mailimport_test(limit=10):
     except ImportError:
         return {"error": "paperledger.py not found next to setup_server.py"}
     cfg = _mailimport_cfg()
+    # Mail-Regeln aus der .env statt aus os.environ: Der Setup-Prozess
+    # laedt die .env nie in seine Umgebung (load_env_file laeuft nur im
+    # main() der Bruecke) - ohne diesen Leser wuerde die Analyse mit den
+    # Default-Regeln statt mit den gespeicherten Regeln arbeiten.
+    mc = pl.MailImportConfig(env=lambda key, default="": env_read(key) or default)
     try:
         return pl.mail_run_once(cfg, None, None, mark_seen=False, dry=True,
-                                readonly=True, limit=limit)
+                                readonly=True, limit=limit, mc=mc)
     except Exception as exc:
         return {"error": str(exc)}
 
@@ -4081,6 +4098,10 @@ const PAGE_VERSION = "__PL_VERSION__";
 // Version): Nightly-Instanzen zeigen oben ein NIGHTLY-Banner statt des
 // Beta-Banners, damit sofort sichtbar ist, dass eine Test-Version laeuft.
 const PAGE_CHANNEL = "__PL_CHANNEL__";
+// Auto-Merchant-Sentinel und Provider-Schluesselwoerter (ersetzt der
+// Server beim Abruf wie die Version; einzige Quelle: paperledger.py).
+const AUTO_MERCHANT = "__PL_AUTO_MERCHANT__";
+const PROVIDER_KEYWORDS = __PL_PROVIDER_KEYWORDS__;
 
 const I18N = {
 de: {
@@ -4272,7 +4293,7 @@ de: {
   defcat_lbl: "Standardkategorie f\u00fcr nicht zugeordnete Absender",
   cat_lbl: "Kategorie je Absender (statt CATEGORY_MAP-JSON)",
   cat_load: "Absender erkennen",
-  cat_hint2: "Die Absender werden aus allen Quellen erkannt - Korrespondenten aus Paperless-ngx und Absender bereits gesehener Mails (auch ignorierte und nicht gebuchte). Die Kategorie wird anhand des Namens automatisch vorgeschlagen und kann je Absender umgestellt werden. Zusätzlich kann hier je Absender ein abweichendes ezBookkeeping-Konto gewählt werden - Absender ohne Konto-Auswahl werden auf das oben gewhlte Standardkonto gebucht. Je Absender l\u00e4sst sich auch ein abweichendes SparkyBudget-Konto w\u00e4hlen (Spalte 'Konto (SparkyBudget)'). (Bestehende manuelle Regeln aus der gespeicherten Kategorie-Zuordnung werden beim Laden automatisch angewendet.)",
+  cat_hint2: "Die Absender werden aus allen Quellen erkannt - Korrespondenten aus Paperless-ngx und Absender bereits gesehener Mails (auch ignorierte und nicht gebuchte). Die Kategorie wird anhand des Namens automatisch vorgeschlagen und kann je Absender umgestellt werden. Zusätzlich kann hier je Absender ein abweichendes ezBookkeeping-Konto gewählt werden - Absender ohne Konto-Auswahl werden auf das oben gewhlte Standardkonto gebucht. Je Absender l\u00e4sst sich auch ein abweichendes SparkyBudget-Konto w\u00e4hlen (Spalte 'Konto (SparkyBudget)'). (Bestehende manuelle Regeln aus der gespeicherten Kategorie-Zuordnung werden beim Laden automatisch angewendet.) Bei Zahlungsdienstleistern (PayPal, Klarna, Wero u. a.) wird keine Kategorie geraten - dort ist „Händler automatisch erkennen“ vorausgewählt: die Kategorie wird dann aus dem Händler im Mailtext abgeleitet.",
   cat_std: "(Standard)",
   cat_col_corr: "Absender",
   acc_std: "(Standard)",
@@ -4280,6 +4301,8 @@ de: {
   cat_none: "Keine Absender gefunden (weder Paperless-ngx noch bereits verarbeitete Mails).",
   cat_need: "Zuerst die Verbindungen der aktiven Ziele testen (Schritt 1), dann die Absender laden.",
   cat_sugg: "Vorschläge",
+  cat_auto: "Händler automatisch erkennen",
+  cat_auto_hint: "Keine feste Kategorie: Bei Zahlungsdienstleistern wird der Händler aus dem Mailtext gelesen und die Kategorie daran ausgerichtet.",
   cat_all: "Alle Kategorien",
   tag_lbl: "Tag f\u00fcr automatische Buchungen",
   tag_hint: "Basis-Tag aller Buchungen. Jede Buchung erh\u00e4lt zus\u00e4tzlich automatisch den Quellen-Tag: paperless oder mail.",
@@ -4678,7 +4701,7 @@ en: {
   defcat_lbl: "Default category for unmatched senders",
   cat_lbl: "Category per correspondent (instead of the CATEGORY_MAP JSON)",
   cat_load: "Detect senders",
-  cat_hint2: "The senders are detected from all sources - correspondents from Paperless-ngx and the senders of already seen mails (including ignored ones). The category is suggested automatically by name and can be changed per correspondent. Additionally a different ezBookkeeping account can be selected per correspondent - correspondents without an account selection are booked to the default account chosen above. A different SparkyBudget account can be selected per correspondent as well (column 'Account (SparkyBudget)'). (Existing manual rules from the stored category map are applied automatically when loading.)",
+  cat_hint2: "The senders are detected from all sources - correspondents from Paperless-ngx and the senders of already seen mails (including ignored ones). The category is suggested automatically by name and can be changed per correspondent. Additionally a different ezBookkeeping account can be selected per correspondent - correspondents without an account selection are booked to the default account chosen above. A different SparkyBudget account can be selected per correspondent as well (column 'Account (SparkyBudget)'). (Existing manual rules from the stored category map are applied automatically when loading.) For payment providers (PayPal, Klarna, Wero et al.) no category is guessed - there "Detect merchant automatically" is pre-selected: the category is then derived from the merchant in the mail text.",
   cat_std: "(Standard)",
   cat_col_corr: "Correspondent",
   acc_std: "(Standard)",
@@ -4686,6 +4709,8 @@ en: {
   cat_none: "No senders found (neither Paperless-ngx nor processed mails).",
   cat_need: "Test the connections of your active targets first (step 1), then load the correspondents.",
   cat_sugg: "Suggestions",
+  cat_auto: "Detect merchant automatically",
+  cat_auto_hint: "No fixed category: for payment providers the merchant is read from the mail text and the category is derived from it.",
   cat_all: "All categories",
   tag_lbl: "Tag for automatic bookings",
   tag_hint: "Base tag for every booking. Each booking additionally gets the automatic source tag: paperless or mail.",
@@ -6676,6 +6701,15 @@ function suggestCat(corrName){
   return suggestRanked(corrName)[0] || "";
 }
 
+function isProviderSender(name){
+  // Zahlungsdienstleister: Domain enthaelt ein Provider-Schluesselwort
+  // (dieselbe Liste wie die Bruecke, per __PL_PROVIDER_KEYWORDS__).
+  const n = String(name || "").toLowerCase();
+  const at = n.lastIndexOf("@");
+  const domain = at >= 0 ? n.slice(at + 1) : n;
+  return PROVIDER_KEYWORDS.some(k => domain.includes(String(k).toLowerCase()));
+}
+
 // Ziel-Mehrfachauswahl: nur die AKTIVEN Ziele stehen zur Auswahl
 // ('' = wie das globale Buchungsziel). Kombinationen werden als
 // kombinierte Ziel-Werte gespeichert (both / ebk_firefly / ...).
@@ -6753,13 +6787,21 @@ function renderCatRows(){
         rule = r; break;
       }
     }
-    // ezBookkeeping: Kategorie (mit Vorschlags-Ranking) + Konto
-    const ranked = suggestRanked(c.name);
-    let sel = ranked[0] || "";
+    // ezBookkeeping: Kategorie (mit Vorschlags-Ranking) + Konto.
+    // Zahlungsdienstleister bekommen KEINE Namens-Suggestion (sie wuerde
+    // z.B. 'service@paypal.de' faelschlich als 'Servicegebuehr' deuten) -
+    // stattdessen ist 'Haendler automatisch erkennen' vorausgewaehlt.
+    const provider = isProviderSender(c.name);
+    const ranked = provider ? [] : suggestRanked(c.name);
+    let sel = provider ? AUTO_MERCHANT : (ranked[0] || "");
     let acsel = "";
     if (rule && rule.category){
-      const cat = (data.categories || []).find(x => x.bare === rule.category);
-      if (cat){ sel = String(cat.id); if (!ranked.includes(sel)) ranked.unshift(sel); }
+      if (rule.category === AUTO_MERCHANT){
+        sel = AUTO_MERCHANT;
+      } else {
+        const cat = (data.categories || []).find(x => x.bare === rule.category);
+        if (cat){ sel = String(cat.id); if (!ranked.includes(sel)) ranked.unshift(sel); }
+      }
       acsel = String(rule.account_id || "");
       if (acsel && !(data.accounts || []).some(a => String(a.id) === acsel))
         acsel = "";
@@ -6769,13 +6811,21 @@ function renderCatRows(){
     // SparkyBudget: Unterkategorie (Ranking gegen die Sparky-Liste)
     let spsel = "";
     if (rule && rule.sparky_category){
-      const sc = (data.spCategories || [])
-        .find(x => x.bare === rule.sparky_category);
-      if (sc) spsel = String(sc.id);
+      if (rule.sparky_category === AUTO_MERCHANT){
+        spsel = AUTO_MERCHANT;
+      } else {
+        const sc = (data.spCategories || [])
+          .find(x => x.bare === rule.sparky_category);
+        if (sc) spsel = String(sc.id);
+      }
     }
     if (!spsel && tgtSparky && (data.spCategories || []).length){
-      const sr = suggestRanked(c.name, data.spCategories);
-      spsel = sr[0] || "";
+      if (provider){
+        spsel = AUTO_MERCHANT;
+      } else {
+        const sr = suggestRanked(c.name, data.spCategories);
+        spsel = sr[0] || "";
+      }
     }
     data.spCatAssign[c.name] = spsel;
     // SparkyBudget: Konto je Absender aus der gespeicherten Regel
@@ -6789,13 +6839,21 @@ function renderCatRows(){
     // Firefly III: Kategorie (Ranking gegen die Firefly-Liste) + Konto
     let ffsel = "";
     if (rule && rule.firefly_category){
-      const fc = (data.ffCategories || [])
-        .find(x => x.bare === rule.firefly_category);
-      if (fc) ffsel = String(fc.id);
+      if (rule.firefly_category === AUTO_MERCHANT){
+        ffsel = AUTO_MERCHANT;
+      } else {
+        const fc = (data.ffCategories || [])
+          .find(x => x.bare === rule.firefly_category);
+        if (fc) ffsel = String(fc.id);
+      }
     }
     if (!ffsel && tgtFirefly && (data.ffCategories || []).length){
-      const fr = suggestRanked(c.name, data.ffCategories);
-      ffsel = fr[0] || "";
+      if (provider){
+        ffsel = AUTO_MERCHANT;
+      } else {
+        const fr = suggestRanked(c.name, data.ffCategories);
+        ffsel = fr[0] || "";
+      }
     }
     data.ffCatAssign[c.name] = ffsel;
     // Firefly III: Konto je Absender aus der gespeicherten Regel
@@ -6829,6 +6887,13 @@ function renderCatRows(){
       "<option value='" + esc(String(x.id)) + "'" +
       (String(x.id) === String(selId) ? " selected" : "") +
       ">" + esc(x.name) + "</option>";
+    // Option "Haendler automatisch erkennen" (Sentinel; die Bruecke
+    // behandelt ihn als 'keine feste Kategorie - Heuristik entscheidet').
+    const autoOpt = selId =>
+      "<option value='" + esc(AUTO_MERCHANT) + "'" +
+      (String(selId) === AUTO_MERCHANT ? " selected" : "") +
+      " title='" + esc(t("cat_auto_hint")) + "'>" +
+      esc(t("cat_auto")) + "</option>";
     const msBtnLabel = tgtSet.length
       ? tgtSet.map(k => TGT_LABELS[k]).join(" + ")
       : t("tgt_std");
@@ -6861,6 +6926,7 @@ function renderCatRows(){
         TGT_LABELS.ebk + '</span>' +
         '<select class="catSel" data-idx="' + i + '">' +
         "<option value=''>" + esc(t("cat_std")) + "</option>" +
+        autoOpt(sel) +
         (sugg.length ? "<optgroup label='" + esc(t("cat_sugg")) + "'>" +
           sugg.map(x => opt(x, sel)).join("") + "</optgroup>" : "") +
         "<optgroup label='" + esc(t("cat_all")) + "'>" +
@@ -6872,7 +6938,7 @@ function renderCatRows(){
         '</select></div>');
     }
     if (tgtSparky && effSet.includes("sparky")){
-      const spSugg = suggestRanked(c.name, data.spCategories)
+      const spSugg = (provider ? [] : suggestRanked(c.name, data.spCategories))
         .map(id => (data.spCategories || [])
           .find(x => String(x.id) === String(id)))
         .filter(Boolean);
@@ -6883,6 +6949,7 @@ function renderCatRows(){
         TGT_LABELS.sparky + '</span>' +
         '<select class="spCatSel" data-idx="' + i + '">' +
         "<option value=''>" + esc(t("cat_std")) + "</option>" +
+        autoOpt(spsel) +
         (spSugg.length ? "<optgroup label='" + esc(t("cat_sugg")) + "'>" +
           spSugg.map(x => opt(x, spsel)).join("") + "</optgroup>" : "") +
         "<optgroup label='" + esc(t("cat_all")) + "'>" +
@@ -6897,7 +6964,7 @@ function renderCatRows(){
         '</select></div>');
     }
     if (tgtFirefly && effSet.includes("firefly")){
-      const ffSugg = suggestRanked(c.name, data.ffCategories)
+      const ffSugg = (provider ? [] : suggestRanked(c.name, data.ffCategories))
         .map(id => (data.ffCategories || [])
           .find(x => String(x.id) === String(id)))
         .filter(Boolean);
@@ -6908,6 +6975,7 @@ function renderCatRows(){
         TGT_LABELS.firefly + '</span>' +
         '<select class="ffCatSel" data-idx="' + i + '">' +
         "<option value=''>" + esc(t("cat_std")) + "</option>" +
+        autoOpt(ffsel) +
         (ffSugg.length ? "<optgroup label='" + esc(t("cat_sugg")) + "'>" +
           ffSugg.map(x => opt(x, ffsel)).join("") + "</optgroup>" : "") +
         "<optgroup label='" + esc(t("cat_all")) + "'>" +
@@ -7049,22 +7117,29 @@ function buildCatMap(){
     const spaid = (data.spAcctAssign || {})[corr.name] || "";
     const ffid = (data.ffCatAssign || {})[corr.name] || "";
     const ffaid = (data.ffAcctAssign || {})[corr.name] || "";
-    const cat = (data.categories || []).find(x => String(x.id) === String(id));
-    const spcat = (data.spCategories || [])
+    const autoCat = id === AUTO_MERCHANT;
+    const autoSp = spid === AUTO_MERCHANT;
+    const autoFf = ffid === AUTO_MERCHANT;
+    const cat = autoCat ? null :
+      (data.categories || []).find(x => String(x.id) === String(id));
+    const spcat = autoSp ? null : (data.spCategories || [])
       .find(x => String(x.id) === String(spid));
-    const ffcat = (data.ffCategories || [])
+    const ffcat = autoFf ? null : (data.ffCategories || [])
       .find(x => String(x.id) === String(ffid));
     // Ziel je Absender aus der Mehrfachauswahl; entspricht die Auswahl
     // dem globalen Standard, wird sie als '' (wie Standard) gespeichert.
     let tgt = tgtValueFromSet((data.tgtSets || {})[corr.name] || []);
     if (tgt === bookingTarget()) tgt = "";
-    if (!cat && !spcat && !ffcat && !tgt) continue;
-    const rule = {category: cat ? cat.bare : "", match: [corr.name]};
+    if (!cat && !spcat && !ffcat && !tgt && !autoCat && !autoSp && !autoFf) continue;
+    const rule = {category: autoCat ? AUTO_MERCHANT : (cat ? cat.bare : ""),
+                  match: [corr.name]};
     const aid = data.acctAssign[corr.name];
     if (aid) rule.account_id = aid;
     if (spcat) rule.sparky_category = spcat.bare;
+    else if (autoSp) rule.sparky_category = AUTO_MERCHANT;
     if (spaid) rule.sparky_account_id = spaid;
     if (ffcat) rule.firefly_category = ffcat.bare;
+    else if (autoFf) rule.firefly_category = AUTO_MERCHANT;
     if (ffaid) rule.firefly_account_id = ffaid;
     if (tgt) rule.target = tgt;
     rules.push(rule);
@@ -7992,8 +8067,15 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/" or self.path.startswith("/index"):
             # __PL_CHANNEL__: Kanal dieser Instanz - Nightly-Instanzen zeigen
             # im Banner oben NIGHTLY statt BETA (siehe applyBanner in PAGE).
-            body = PAGE.replace("__PL_VERSION__", app_version()).replace(
-                "__PL_CHANNEL__", current_channel()).encode("utf-8")
+            # __PL_AUTO_MERCHANT__ / __PL_PROVIDER_KEYWORDS__: Sentinel und
+            # Provider-Liste fuer die Absender-Tabelle (Quelle: paperledger.py).
+            auto_merchant, provider_keywords = _page_provider_constants()
+            body = (PAGE.replace("__PL_VERSION__", app_version())
+                    .replace("__PL_CHANNEL__", current_channel())
+                    .replace("__PL_AUTO_MERCHANT__", auto_merchant)
+                    .replace("__PL_PROVIDER_KEYWORDS__",
+                             json.dumps(provider_keywords))
+                    .encode("utf-8"))
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
